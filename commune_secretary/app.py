@@ -178,7 +178,9 @@ class App:
         # /test_* вне тестового режима/чата — как неизвестная команда (не молчание)
         if (msg.get("text") or "").startswith("/test_"):
             await self.api.send_message(
-                chat_id, "Команды: /start — регистрация. Всё остальное — кнопками."
+                chat_id,
+                "Команды: /start — регистрация. Всё остальное — кнопками.",
+                message_thread_id=(msg.get("message_thread_id") or self.settings.target_thread_id),
             )
             return
 
@@ -231,10 +233,12 @@ class App:
         if text.startswith("/test_") and user_id == self.settings.test_initiator_id:
             await self._handle_test_command(text, chat_id, user_id)
             return
-        # посторонний / чужие команды в тестовом чате — стандартный ответ
+        # посторонний / чужие команды в тестовом чате — стандартный ответ в тестовый топик
         if text.startswith("/"):
             await self.api.send_message(
-                chat_id, "Команды: /start — регистрация. Всё остальное — кнопками."
+                chat_id,
+                "Команды: /start — регистрация. Всё остальное — кнопками.",
+                message_thread_id=self.settings.test_thread_id,
             )
             return
 
@@ -339,9 +343,11 @@ class App:
         """/test_start и /test_finish: только настроенный тестовый чат + инициатор.
 
         При выключенном тестовом режиме команда выглядит как неизвестная —
-        в обычном чате коммуны она недоступна вовсе.
+        в обычном чате коммуны она недоступна вовсе. Ответы всегда идут в
+        тестовый топик (message_thread_id), а не в General.
         """
         s = self.settings
+        thread = s.test_thread_id
         if not s.test_mode_enabled or chat_id != s.test_chat_id or user_id != s.test_initiator_id:
             await self.api.send_message(
                 chat_id, "Команды: /start — регистрация. Всё остальное — кнопками."
@@ -358,7 +364,8 @@ class App:
         except Exception as exc:
             log.exception("тестовая команда %s не удалась", cmd)
             reply = f"Ошибка тестовой команды: {exc}"
-        await self.api.send_message(chat_id, reply)
+        # ответ строго в тестовый топик (реальный дефект: reply уходил в General)
+        await self.api.send_message(chat_id, reply, message_thread_id=thread)
 
     async def _send_screen(
         self,

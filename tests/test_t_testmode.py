@@ -273,3 +273,73 @@ async def test_t10_llm_error_visible_in_reply(tmp_path):
     assert sess.llm_mode == "mock_fallback", "подмена журналирована"
     kinds = [e["kind"] for e in repo.last_log(10)]
     assert "analysis_done" in kinds
+
+
+# ==== задача 3: ответы команд уходят в тестовый топик, а не в General ====
+
+
+async def test_t11_command_reply_goes_to_test_thread(tmp_path):
+    """Ответ /test_start и /test_finish приходит в тестовый топик (thread_id)."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    from tests.fake_env import mk_member
+
+    repo.upsert_member(mk_member(USER, "Влад", "vlad"), clock.now())
+    await send_test_protocol(app, PROTOCOL, mid=300)
+
+    call = await send_cmd(app, "/test_start", mid=901)
+    assert call.payload.get("message_thread_id") == TEST_THREAD, (
+        "ответ /test_start — в тестовый топик"
+    )
+    assert "Тест-анализ" in call.payload["text"]
+
+    call = await send_cmd(app, "/test_finish", mid=902)
+    assert call.payload.get("message_thread_id") == TEST_THREAD, (
+        "ответ /test_finish — в тестовый топик"
+    )
+
+
+async def test_t12_error_reply_in_test_thread(tmp_path):
+    """Сообщение об ошибке тестовой команды тоже в тестовый топик."""
+    app, repo, clock, api = make_tapp(tmp_path)
+
+    class BoomLLM(MockLLM):
+        @property
+        def mode(self):
+            return "real"
+
+        async def classify_blocks(self, blocks, refs):
+            from commune_secretary.llm.base import LLMError
+
+            raise LLMError("routerai: 500 boom")
+
+    app.flow.llm = BoomLLM()
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    # analysis_done не случится: run_analysis поймает LLMError? Проверяем факт:
+    call = await send_cmd(app, "/test_start", mid=901)
+    assert call.payload.get("message_thread_id") == TEST_THREAD
+    # если это ответ ошибки — он всё равно в тестовом топике
+    assert call.payload["text"]
+
+
+async def test_t13_unknown_test_command_in_thread(tmp_path):
+    """Неизвестная /test_x команда — ответ в тестовый топик."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    upd = make_message(
+        "/test_unknown", user_id=INITIATOR, chat_id=TEST_CHAT, thread_id=TEST_THREAD, message_id=910
+    )
+    await app.handle_update(upd)
+    call = api.calls[-1]
+    assert call.method == "sendMessage"
+    assert call.payload.get("message_thread_id") == TEST_THREAD
+    assert "Неизвестная тестовая команда" in call.payload["text"]
+
+
+async def test_t14_foreign_command_reply_in_test_thread(tmp_path):
+    """Команда постороннего в тестовом чате — ответ тоже в тестовый топик."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    upd = make_message(
+        "/start", user_id=5002, chat_id=TEST_CHAT, thread_id=TEST_THREAD, message_id=911
+    )
+    await app.handle_update(upd)
+    call = api.calls[-1]
+    assert call.payload.get("message_thread_id") == TEST_THREAD

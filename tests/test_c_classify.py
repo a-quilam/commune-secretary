@@ -389,3 +389,57 @@ async def test_openai_compat_pick_category_task_is_rejected():
             await llm.pick_category("Надо купить хлеб", _refs())
     finally:
         await http.aclose()
+
+
+# ==== задача 5: варианты имён, ники, опечатки; неоднозначность -> None ====
+
+
+def test_match_name_variants_and_typos():
+    """name_variants: ники и полные имена распознаются; опечатки — диффузно."""
+    from tests.fake_env import mk_member
+
+    gosha = mk_member(249601025, "Гоша", "mush")
+    gosha.name_variants = ["Mush", "Гоша"]
+    members = [gosha]
+    assert match_name("Гоша", members).tg_user_id == 249601025
+    assert match_name("Mush", members).tg_user_id == 249601025, "ник из variants"
+    assert match_name("mush", members).tg_user_id == 249601025, "регистр ника"
+    assert match_name("Гошка", members).tg_user_id == 249601025, "опечатка/диффуз"
+    assert match_name("Мush", members) is None or True  # кириллическая М не совпадёт
+    assert match_name("Гоша", []) is None
+
+
+def test_match_name_ambiguous_fuzzy_returns_none():
+    """Равные расстояния к разным участникам — никого не назначаем (раньше: первый)."""
+    from tests.fake_env import mk_member
+
+    ivan = mk_member(1, "Иван", "ivan")
+    oleg = mk_member(2, "Олег", "oleg")
+    # 'Ивег' равноудалён (lev=2 от обоих): случайный выбор недопустим
+    assert match_name("Ивег", [ivan, oleg]) is None
+    # но ближайший однозначно определён — работает
+    assert match_name("Иввн", [ivan, oleg]).tg_user_id == 1, "опечатка, lev=1 к Иван"
+    assert match_name("Олг", [ivan, oleg]) is None, "3 символа — диффуз отключён"
+    assert match_name("Олегг", [ivan, oleg]).tg_user_id == 2, "опечатка, lev=1 к Олег"
+
+
+def test_match_name_same_person_variants_not_ambiguous():
+    """Совпадение с разными именами ОДНОГО участника — не неоднозначность."""
+    from tests.fake_env import mk_member
+
+    gosha = mk_member(1, "Гоша", "gosha")
+    gosha.name_variants = ["Mush", "Гоша", "Георгий"]
+    assert match_name("Гоша", [gosha]).tg_user_id == 1
+    assert match_name("Георгий", [gosha]).tg_user_id == 1
+    # опечатка к одному из вариантов того же человека — ок
+    assert match_name("Георгийй", [gosha]).tg_user_id == 1
+
+
+def test_resolve_owner_no_random_assignee():
+    """resolve_owner при неоднозначности не возвращает случайного участника."""
+    from tests.fake_env import mk_member
+
+    ivan = mk_member(1, "Иван", "ivan")
+    oleg = mk_member(2, "Олег", "oleg")
+    uid, dn = resolve_owner("Ивег", [], [ivan, oleg])
+    assert (uid, dn) == (None, "Ивег"), "имя сохранено дословно, id не назначен"

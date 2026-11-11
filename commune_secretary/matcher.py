@@ -63,16 +63,26 @@ def match_name(name: str, members: Sequence[Any]) -> MemberRef | None:
             c = _norm(cand)
             if min(len(c), len(n)) >= 3 and (c.startswith(n) or n.startswith(c)):
                 return m
-    # 3) диффузное совпадение: Левенштейн ≤ 2, оба имени длиной ≥ 4
+    # 3) диффузное совпадение: Левенштейн ≤ 2, оба имени длиной ≥ 4.
+    # Неоднозначность: при равных минимальных расстояниях к РАЗНЫМ участникам
+    # не назначаем никого (иначе выбор фактически случаен и вопрос уйдёт не тому).
     best: tuple[int, Any] | None = None
+    ambiguous = False
     for m in members:
         for cand in _names_of(m):
             c = _norm(cand)
             if len(n) >= 4 and len(c) >= 4:
                 d = _lev(n, c)
-                if d <= 2 and (best is None or d < best[0]):
+                if d > 2:
+                    continue
+                if best is None or d < best[0]:
                     best = (d, m)
-    return best[1] if best else None
+                    ambiguous = False
+                elif d == best[0] and m is not best[1]:
+                    ambiguous = True
+    if best is None or ambiguous:
+        return None
+    return best[1]
 
 
 def resolve_owner(

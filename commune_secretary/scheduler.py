@@ -44,11 +44,20 @@ class SessionFlow:
     # ==== точка входа планировщика ====
     async def tick(self, now: datetime) -> None:
         bounds = compute_cycle(now, self.settings.tz)
-        await self._close_stale(now)
-        session = await self.ensure_session(now, bounds)
-        if session is not None:
-            await self._scheduled_steps(session, now, bounds)
-        await self._flush_outbox()
+        try:
+            await self._close_stale(now)
+        except Exception:
+            log.exception("закрытие прошедшей сессии не удалось (повторится)")
+        try:
+            session = await self.ensure_session(now, bounds)
+            if session is not None:
+                await self._scheduled_steps(session, now, bounds)
+        except Exception:
+            log.exception("шаги текущей сессии не удались")
+        try:
+            await self._flush_outbox()
+        except Exception:
+            log.exception("доставка outbox не удалась (повторится)")
 
     async def ensure_session(self, now: datetime, bounds: CycleBounds | None = None) -> Session | None:
         bounds = bounds or compute_cycle(now, self.settings.tz)
@@ -88,7 +97,12 @@ class SessionFlow:
     def _protocol_candidate(self, session: Session) -> dict | None:
         from .ingest import select_protocol
 
-        return select_protocol(self.repo.list_protocol_messages(session.id))
+        # после анализа основной протокол зафиксирован: смена кандидата
+        # рассинхронизировала бы вопросы и документ
+        return select_protocol(
+            self.repo.list_protocol_messages(session.id),
+            fixed_message_id=session.protocol_message_id if session.analysis_done else None,
+        )
 
     async def on_protocol_saved(self, session: Session, msg: SourceMessage) -> None:
         """Сокращённый цикл: протокол поступил после 12:00 — анализ сразу (идемпотентно)."""
@@ -104,9 +118,15 @@ class SessionFlow:
 
     # ==== анализ протокола ====
     async def run_analysis(self, session: Session, now: datetime) -> dict:
-        """Разбор протокола -> вопросы -> личные опросы. Повторный вызов ничего не меняет."""
+        """Разбор протокола -> вопросы -> личные опросы. Повторный вызов ничего не меняет.
+
+        Устойчив к частичному выполнению: если вопросы вставлены, а состояние
+        не сменилось (краш между шагами), при следующем вызове анализ
+        завершается — существующие вопросы не дублируются, недостающие
+        добавляются, состояние переводится в COLLECTING и опросы рассылаются.
+        """
         session = self.repo.get_session(session.id) or session
-        if session.analysis_done or self.repo.list_questions(session.id):
+        if session.analysis_done:
             return {"created": 0, "skipped": "already_done"}
         candidate = self._protocol_candidate(session)
         if candidate is None:
@@ -138,6 +158,8 @@ class SessionFlow:
             )
 
         items = {i.block: i for i in result.items}
+        # идемпотентная вставка: (session_id, local_no) уникален, дубль не создаётся
+        existing_local = {q.local_no for q in self.repo.list_questions(session.id)}
         created = 0
         local_no = 0
         for b in blocks:
@@ -145,6 +167,8 @@ class SessionFlow:
             if item is None:
                 continue  # шапка/прочее — в документ попадут без маркера
             local_no += 1
+            if local_no in existing_local:
+                continue  # уже вставлены до сбоя — не дублируем
             category = item.category
             if category == Category.TASK:
                 status = Status.NO_ANSWER
@@ -264,6 +288,12 @@ class SessionFlow:
     async def _send_reminder(self, session: Session) -> None:
         from .publisher import enqueue_notice
 
+        # напоминание уже в очереди/доставлено (переживает сбой после отправки)?
+        rows = [r for r in self.repo.outbox_by_session(session.id) if r["kind"] == "reminder"]
+        if any(r["status"] in ("pending", "sent") for r in rows):
+            if any(r["status"] == "sent" for r in rows) and not self.repo.get_session(session.id).reminder_sent:
+                self.repo.update_session(session.id, reminder_sent=True)
+            return
         enqueue_notice(self.repo, session.id, REMINDER_TEXT, kind="reminder")
         ok = await self._deliver_notice(session)
         if ok:
@@ -306,6 +336,12 @@ class SessionFlow:
             snap["protocol_chat_id"] = candidate["chat_id"]
             snap["protocol_message_id"] = candidate["message_id"]
         created = self.repo.save_snapshot(session.id, snap, now)  # один раз (уникальность)
+        if not created:
+            # снимок уже зафиксирован ранее (сбой после 21:30, повтор закрытия):
+            # публикуем ИМЕННО снимок, живые изменения после дедлайна не попадают
+            saved = self.repo.get_snapshot(session.id)
+            if saved is not None:
+                snap = saved
         self.repo.update_session(session.id, snapshot_taken=True)
 
         if candidate is None and not questions:

@@ -77,7 +77,14 @@ def build_final_document(snapshot: dict) -> FinalDoc:
 
     cycle_end = snapshot.get("cycle_end") or ""
     try:
+        from zoneinfo import ZoneInfo
+
+        from .clock import DEFAULT_TZ
+
         cycle_end_dt = datetime.fromisoformat(cycle_end)
+        if cycle_end_dt.tzinfo is not None:
+            # дедлайн вт 21:30 MSK по UTC уже среда: дата заголовка/файла — MSK
+            cycle_end_dt = cycle_end_dt.astimezone(ZoneInfo(DEFAULT_TZ))
         header_date = cycle_end_dt.strftime("%d.%m.%Y")
     except (ValueError, TypeError):
         header_date = cycle_end or ""

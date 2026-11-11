@@ -65,11 +65,15 @@ def is_protocol_candidate(msg: SourceMessage) -> bool:
     return score >= 0.5 and not msg.is_bot and bool((msg.combined_text() or "").strip())
 
 
-def select_protocol(messages: list[dict]) -> dict | None:
+def select_protocol(messages: list[dict], fixed_message_id: int | None = None) -> dict | None:
     """Выбрать актуальный протокол из сохранённых сообщений сессии.
 
-    Приоритет: полноценность (score) -> свежая правка (edit_date) -> поздний message_id.
-    Собственные сообщения бота исключены ещё при сохранении.
+    Если анализ уже выполнен и зафиксирован protocol_message_id, возвращается
+    именно он: вопросы созданы из этого текста, смена «основного» после
+    анализа рассинхронизировала бы документ и статусы. Прочие сообщения
+    (поздние копии, правки) остаются в списке и могут попасть в дополнения.
+    Без фиксации приоритет: полноценность (score) -> свежая правка (edit_date)
+    -> поздний message_id. Собственные сообщения бота исключены при сохранении.
     """
     candidates = [
         m
@@ -80,6 +84,10 @@ def select_protocol(messages: list[dict]) -> dict | None:
     ]
     if not candidates:
         return None
+    if fixed_message_id is not None:
+        for m in candidates:
+            if m["message_id"] == fixed_message_id:
+                return m
 
     def key(m: dict):
         edit = m.get("edit_date") or ""

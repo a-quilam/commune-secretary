@@ -7,21 +7,51 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+class ConfigError(Exception):
+    """Понятная ошибка конфигурации (вместо трейсбека int()/float())."""
+
+
 def _load_dotenv(path: str = ".env") -> None:
     """Мини-парсер .env: KEY=VALUE, комментарии, кавычки. Не переопределяет существующие."""
     p = Path(path)
     if not p.exists():
         return
-    for line in p.read_text(encoding="utf-8").splitlines():
+    # utf-8-sig: BOM в начале файла не ломает первый ключ
+    for line in p.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
         key, value = key.strip(), value.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        # inline-комментарий после значения без кавычек отрезаем
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+def _to_int(e: dict, key: str) -> int | None:
+    raw = (e.get(key) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ConfigError(f"{key}={raw!r}: ожидается целое число") from None
+
+
+def _to_float(e: dict, key: str, default: float) -> float:
+    raw = (e.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ConfigError(f"{key}={raw!r}: ожидается число") from None
 
 
 @dataclass(frozen=True)
@@ -49,18 +79,26 @@ class Settings:
         elif dotenv:
             # для тестов: не трогаем реальный os.environ
             pass
+        llm_mode = (e.get("SECRETARY_LLM_MODE") or "auto").strip().lower()
+        if llm_mode not in ("auto", "real", "mock"):
+            raise ConfigError(
+                f"SECRETARY_LLM_MODE={llm_mode!r}: допустимо auto|real|mock"
+            )
+        use_rich = (e.get("SECRETARY_USE_RICH") or "auto").strip().lower()
+        if use_rich not in ("auto", "on", "off"):
+            raise ConfigError(f"SECRETARY_USE_RICH={use_rich!r}: допустимо auto|on|off")
         return cls(
             bot_token=e.get("SECRETARY_BOT_TOKEN") or None,
-            target_chat_id=int(e["SECRETARY_TARGET_CHAT_ID"]) if e.get("SECRETARY_TARGET_CHAT_ID") else None,
-            target_thread_id=int(e["SECRETARY_TARGET_THREAD_ID"]) if e.get("SECRETARY_TARGET_THREAD_ID") else None,
+            target_chat_id=_to_int(e, "SECRETARY_TARGET_CHAT_ID"),
+            target_thread_id=_to_int(e, "SECRETARY_TARGET_THREAD_ID"),
             db_path=e.get("SECRETARY_DB_PATH") or "data/secretary.db",
             tz=e.get("SECRETARY_TZ") or "Europe/Moscow",
-            llm_mode=(e.get("SECRETARY_LLM_MODE") or "auto").lower(),
+            llm_mode=llm_mode,
             llm_api_base=e.get("SECRETARY_LLM_API_BASE") or "https://api.openai.com/v1",
             llm_api_key=e.get("SECRETARY_LLM_API_KEY") or "",
             llm_model=e.get("SECRETARY_LLM_MODEL") or "gpt-4o-mini",
-            llm_timeout=float(e.get("SECRETARY_LLM_TIMEOUT") or 60),
-            use_rich=(e.get("SECRETARY_USE_RICH") or "auto").lower(),
+            llm_timeout=_to_float(e, "SECRETARY_LLM_TIMEOUT", 60.0),
+            use_rich=use_rich,
             live_confirmed=(e.get("SECRETARY_LIVE") or "").strip().lower() == "yes",
             log_level=e.get("SECRETARY_LOG_LEVEL") or "INFO",
         )

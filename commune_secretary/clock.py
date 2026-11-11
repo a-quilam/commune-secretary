@@ -13,15 +13,18 @@ from zoneinfo import ZoneInfo
 
 DEFAULT_TZ = "Europe/Moscow"
 
-# Границы недельного цикла (время MSK):
+# Границы недельного цикла (время MSK). Значения BELOW читаются в compute_cycle
+# через SESSION_START_TIME/SESSION_END_OFFSET_MIN; остальные зафиксированы
+# комментариями к формулам (reminder = start+8ч = ср 06:00, analysis/deadline
+# производны от end), менять их нужно вместе с формулами и тестами A-группы.
 SESSION_START_WD = 1  # вторник
 SESSION_START_TIME = (22, 0)  # 22:00
 SESSION_END_OFFSET_MIN = 30  # конец: следующий вторник 21:30 = старт + 7д - 30мин
-SESSION_END_TIME = (21, 30)
+SESSION_END_TIME = (21, 30)  # дедлайн = конец цикла (см. CycleBounds.deadline)
 REMINDER_WD = 2  # среда
-REMINDER_TIME = (6, 0)
+REMINDER_TIME = (6, 0)  # = start + 8ч (формула в compute_cycle)
 ANALYSIS_WD = 1  # вторник
-ANALYSIS_TIME = (12, 0)
+ANALYSIS_TIME = (12, 0)  # = end - 9ч30м (формула в compute_cycle)
 DEADLINE_WD = 1
 DEADLINE_TIME = (21, 30)
 
@@ -127,7 +130,11 @@ def compute_cycle(now: datetime, tz_name: str = DEFAULT_TZ) -> CycleBounds:
     Параметр tz_name оставлен для совместимости API, но на результат не влияет:
     расписание по спецификации закреплено за Europe/Moscow, поэтому один и тот же
     момент из любой таймзоны даёт одинаковые границы (проверяется тестом A13).
+    Наивный datetime (без tzinfo) отвергается: иначе границы зависели бы от
+    таймзоны процесса.
     """
+    if now.tzinfo is None:
+        raise ValueError("compute_cycle: ожидается aware datetime (с tzinfo), получен наивный")
     msk_now = now.astimezone(tz_of(DEFAULT_TZ))
     # ближайший вторник 22:00, который мог бы быть стартом текущего цикла
     anchor = msk_now.replace(hour=SESSION_START_TIME[0], minute=SESSION_START_TIME[1], second=0, microsecond=0)

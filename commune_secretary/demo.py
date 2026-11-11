@@ -166,7 +166,6 @@ async def run_demo() -> str:
     )
     if late_q is not None:
         ver = repo.get_question(late_q.id).version
-        api.calls.clear()
         await press(late_user, f"q{late_q.id}:{ver}:st:d", 80001)
         after = repo.get_question(late_q.id)
         say(f"Ответ в 21:30:00 строго после границы: статус вопроса = {after.status.value} (не изменился)")
@@ -186,7 +185,8 @@ async def run_demo() -> str:
         say("=== КОНЕЦ ДОКУМЕНТА ===")
         say("")
         say(f"Отправлен в топик методом: отправок sendMessage={len(api.messages(CHAT_ID, 'sendMessage'))}, "
-            f"sendDocument={len(api.messages(CHAT_ID, 'sendDocument'))}")
+            f"sendDocument={len(api.messages(CHAT_ID, 'sendDocument'))} "
+            f"(outbox: {[(o['kind'], o['status']) for o in doc_rows]})")
     return "\n".join(out)
 
 

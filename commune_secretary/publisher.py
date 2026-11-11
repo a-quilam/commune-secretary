@@ -18,7 +18,12 @@ MAX_ATTEMPTS = 5
 
 
 def enqueue_final(repo, session_id: int, doc: FinalDoc, protocol_message: dict | None = None) -> int | None:
-    """Поставить итоговый документ в очередь. Идемпотентно: одна запись на сессию."""
+    """Поставить итоговый документ в очередь. Идемпотентно: одна запись на сессию.
+
+    Записи 'sent' (уже в Telegram) и 'pending' (ещё не доставлен) блокируют
+    создание новой. 'failed' НЕ блокирует: повторная постановка даёт шанс
+    доставить протокол после починки (дедуп не теряет документ).
+    """
     existing = [
         o
         for o in repo.outbox_by_session(session_id)
@@ -36,9 +41,18 @@ def enqueue_final(repo, session_id: int, doc: FinalDoc, protocol_message: dict |
 
 
 def enqueue_notice(repo, session_id: int, text: str, kind: str = "notice") -> int | None:
-    """kind='reminder' — напоминание о протоколе; kind='notice' — уведомление об отсутствии."""
+    """kind='reminder' — напоминание о протоколе; kind='notice' — уведомление.
+
+    Дедуп по (session, kind, текст): разные уведомления одной сессии не
+    затирают друг друга, но повторный вызов с тем же текстом не создаёт дубль.
+    Записи в статусе 'failed' повтору не мешают.
+    """
     existing = [
-        o for o in repo.outbox_by_session(session_id) if o["kind"] == kind and o["status"] in ("pending", "sent")
+        o
+        for o in repo.outbox_by_session(session_id)
+        if o["kind"] == kind
+        and o["status"] in ("pending", "sent")
+        and (o["payload"].get("text") or "") == text
     ]
     if existing:
         return int(existing[0]["id"])
@@ -61,16 +75,35 @@ async def deliver_one(repo, api, row: dict, chat_id: int, thread_id: int | None,
         )
     except Exception as exc:  # сеть/Telegram/неизвестное: остаётся pending для повтора
         log.warning("outbox #%s доставка не удалась: %s", row["id"], exc)
-        repo.mark_outbox(int(row["id"]), "pending", error=str(exc))
+        _mark_attempt(repo, row, "pending", str(exc))
         return False
-    repo.mark_outbox(
-        int(row["id"]),
-        "sent",
-        tg_message_id=result.message_id,
-        error=result.note if result.fell_back else None,
-    )
+    try:
+        repo.mark_outbox(
+            int(row["id"]),
+            "sent",
+            tg_message_id=result.message_id,
+            error=result.note if result.fell_back else None,
+        )
+    except Exception as exc:
+        # отправка удалась, отметка не успела: at-least-once, повтор может продублировать
+        log.error("outbox #%s отправлен, но отметка в БД не удалась: %s", row["id"], exc)
+        return False
     repo.log("published", f"outbox={row['id']} method={result.sent_method} fell_back={result.fell_back} note={result.note}")
     return True
+
+
+def _mark_attempt(repo, row: dict, status: str, error: str) -> None:
+    """Отметка неудачи; исчерпание попыток -> терминальный failed + журнал."""
+    attempts = int(row.get("attempts") or 0) + 1
+    status2 = "failed" if (status == "pending" and attempts >= MAX_ATTEMPTS) else status
+    try:
+        repo.mark_outbox(int(row["id"]), status2, error=error)
+    except Exception:
+        log.exception("outbox #%s отметка %s не удалась", row["id"], status2)
+        return
+    if status2 == "failed":
+        repo.log("publish_failed", f"outbox={row['id']} attempts={attempts} error={error}")
+        log.error("outbox #%s исчерпаны попытки (%s): помечен failed", row["id"], error)
 
 
 async def deliver_pending(repo, api, chat_id: int, thread_id: int | None, use_rich: str = "auto") -> int:
@@ -78,6 +111,8 @@ async def deliver_pending(repo, api, chat_id: int, thread_id: int | None, use_ri
     sent = 0
     for row in repo.pending_outbox():
         if row["attempts"] >= MAX_ATTEMPTS:
+            if row["status"] == "pending":
+                _mark_attempt(repo, row, "failed", "превышено число попыток")
             continue
         ok = await deliver_one(repo, api, row, chat_id, thread_id, use_rich)
         sent += 1 if ok else 0

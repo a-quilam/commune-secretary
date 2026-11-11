@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS questions (
 );
 CREATE INDEX IF NOT EXISTS idx_questions_session ON questions (session_id);
 CREATE INDEX IF NOT EXISTS idx_questions_assignee ON questions (session_id, assignee_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_questions_session_no ON questions (session_id, local_no);
 CREATE TABLE IF NOT EXISTS ui_state (
     user_id INTEGER NOT NULL,
     chat_id INTEGER NOT NULL,
@@ -226,6 +227,11 @@ class Repo:
                 return True
             except sqlite3.IntegrityError:
                 return False
+
+    def unclaim_update(self, update_id: int) -> None:
+        """Снять claim после сбоя обработки, чтобы update мог быть повторён."""
+        with self.tx() as c:
+            c.execute("DELETE FROM processed_updates WHERE update_id=?", (update_id,))
 
     # ==== участники ====
     def upsert_member(self, m: Member, at: datetime) -> None:
@@ -445,26 +451,33 @@ class Repo:
         status: Status = Status.NO_ANSWER,
     ) -> int:
         with self.tx() as c:
-            cur = c.execute(
-                """INSERT INTO questions(session_id, local_no, source_anchor, source_text, category,
-                       assignee_id, assignee_name, owner_guess, owner_confidence, llm_notes, status, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    session_id,
-                    local_no,
-                    source_anchor,
-                    source_text,
-                    category.value,
-                    assignee_id,
-                    assignee_name,
-                    owner_guess,
-                    owner_confidence,
-                    llm_notes,
-                    status.value,
-                    iso(at or datetime.now(tz=UTC)),
-                ),
-            )
-            return int(cur.lastrowid)
+            try:
+                cur = c.execute(
+                    """INSERT INTO questions(session_id, local_no, source_anchor, source_text, category,
+                           assignee_id, assignee_name, owner_guess, owner_confidence, llm_notes, status, created_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        session_id,
+                        local_no,
+                        source_anchor,
+                        source_text,
+                        category.value,
+                        assignee_id,
+                        assignee_name,
+                        owner_guess,
+                        owner_confidence,
+                        llm_notes,
+                        status.value,
+                        iso(at or datetime.now(tz=UTC)),
+                    ),
+                )
+                return int(cur.lastrowid)
+            except sqlite3.IntegrityError:
+                # (session_id, local_no) уже есть: идемпотентный повтор анализа
+                row = c.execute(
+                    "SELECT id FROM questions WHERE session_id=? AND local_no=?", (session_id, local_no)
+                ).fetchone()
+                return int(row["id"])
 
     def get_question(self, qid: int) -> Question | None:
         row = self.conn.execute("SELECT * FROM questions WHERE id=?", (qid,)).fetchone()
@@ -548,6 +561,11 @@ class Repo:
                 )
             sets.append(f"{k}=?")
             vals.append(v)
+        if not sets:  # пустое обновление: версия не растёт, SQL не ломается
+            row = self.conn.execute("SELECT version FROM questions WHERE id=?", (qid,)).fetchone()
+            if row is None:
+                raise KeyError(qid)
+            return int(row["version"])
         with self.tx() as c:
             row = c.execute("SELECT version FROM questions WHERE id=?", (qid,)).fetchone()
             if row is None:

@@ -81,18 +81,24 @@ class App:
             on_update=self.handle_update,
             offset_store=lambda: int(self.repo.meta_get("update_offset") or 0),
             offset_save=lambda v: self.repo.meta_set("update_offset", str(v)),
+            stop=stop,
         )
         sched_task = asyncio.create_task(self._scheduler_loop(stop))
         try:
-            await poller.run_forever(stop)
+            await poller.run_forever()
         finally:
             sched_task.cancel()
 
     async def _scheduler_loop(self, stop: asyncio.Event) -> None:
         try:
             while not stop.is_set():
-                await self.handle_scheduled(self.clock.now())
-                with contextlib.suppress(TimeoutError):
+                try:
+                    await self.handle_scheduled(self.clock.now())
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("итерация планировщика не удалась")
+                with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(stop.wait(), timeout=60)
         except asyncio.CancelledError:
             pass
@@ -103,7 +109,10 @@ class App:
             await self.flow.tick(now)
         except Exception:
             log.exception("сбой запланированных переходов")
-        self._purge_old_sessions()
+        try:
+            self._purge_old_sessions()
+        except Exception:
+            log.exception("очистка старых сессий не удалась")
 
     def _purge_old_sessions(self) -> None:
         s = self.repo.active_session()
@@ -114,10 +123,15 @@ class App:
 
     # ==== updates ====
     async def handle_update(self, update: dict) -> None:
+        update_id = update.get("update_id")
         try:
             await self._dispatch(update)
         except Exception:
             log.exception("сбой обработки update %s", update.get("update_id"))
+            if update_id is not None:
+                # обработка не удалась: снимаем claim, чтобы update не потерялся
+                # (Telegram/poller повторит; идемпотентность эффектов — в репо)
+                self.repo.unclaim_update(update_id)
 
     async def _dispatch(self, update: dict) -> None:
         from .tg.normalize import parse_update
@@ -169,8 +183,19 @@ class App:
 
         score, _reasons = score_protocol(source)
         self.repo.upsert_protocol_message(session.id, source, score, self.clock.now())
-        if not edited and is_protocol_candidate(source):
+        if is_protocol_candidate(source) and (
+            not edited or self._edit_became_candidate(session, source)
+        ):
             await self.flow.on_protocol_saved(session, source)
+
+    def _edit_became_candidate(self, session, source) -> bool:
+        """Правка сделала сообщение протоколом (было score<0.5, стало >=0.5)?"""
+        for m in self.repo.list_protocol_messages(session.id):
+            if m["message_id"] == source.message_id and m["chat_id"] == source.chat_id:
+                # в БД уже новый score; «до правки» оцениваем по текущей записи:
+                # если анализ не выполнен и сообщение теперь кандидат — реагируем
+                return not self.repo.get_session(session.id).analysis_done
+        return False
 
     async def _handle_private(self, msg: dict, chat_id: int, user: dict, edited: bool) -> None:
         if edited:
@@ -234,16 +259,6 @@ class App:
         if user_id:
             self.repo.set_ui_state(user_id, chat_id, msg["message_id"], {"s": "main"})
 
-    async def _edit_screen(self, chat_id: int, message_id: int, screen: Screen) -> None:
-        from .scheduler import _kb
-
-        try:
-            await self.api.edit_message_text(chat_id, message_id, screen.text, _kb(screen.keyboard))
-        except TelegramError as exc:
-            # без изменений — нет прав/сообщение удалено: отправим новое как fallback
-            log.warning("edit экрана не удался (%s): отправляю новым сообщением", exc.description)
-            await self.api.send_message(chat_id, screen.text, _kb(screen.keyboard))
-
     async def _answer(self, cq_id: str | None, alert: str | None) -> None:
         if not cq_id:
             return
@@ -266,7 +281,12 @@ class App:
 
 def main() -> None:
     """Точка входа реального запуска. Без токена/конфигурации не стартует."""
-    settings = Settings.from_env()
+    from .config import ConfigError
+
+    try:
+        settings = Settings.from_env()
+    except ConfigError as exc:
+        raise SystemExit(f"Ошибка конфигурации: {exc}") from None
     if not settings.telegram_ready:
         raise SystemExit(
             "Не заданы SECRETARY_BOT_TOKEN / SECRETARY_TARGET_CHAT_ID / SECRETARY_TARGET_THREAD_ID — "
@@ -275,13 +295,19 @@ def main() -> None:
     if not settings.live_confirmed:
         raise SystemExit("Безопасный режим: установите SECRETARY_LIVE=yes, чтобы запустить бота вживую")
     logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # токен бота часть URL каждого запроса: httpx на INFO пишет URL в лог — глушим
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     import httpx
 
     from .storage import connect
 
     api = BotApi(settings.bot_token, http=httpx.AsyncClient(timeout=httpx.Timeout(65)))
     repo = Repo(connect(settings.db_path))
-    llm = create_llm(settings)
+    try:
+        llm = create_llm(settings)
+    except Exception as exc:
+        raise SystemExit(f"LLM не настроена: {exc}") from None
     app = App(settings, repo, api, SystemClock(), llm)
     asyncio.run(app.run())
 

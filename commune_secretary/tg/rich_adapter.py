@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from ..clock import DEFAULT_TZ
 from ..domain import TextBlock
+from ..renderer import TG_TEXT_LIMIT
 from .api import TelegramError
 from .normalize import _blocks_of
 
@@ -46,8 +47,13 @@ def parse_rich_blocks(msg: dict) -> list[TextBlock]:
     return _blocks_of(msg)
 
 
-def _first_line(text: str) -> str:
-    return text.splitlines()[0] if text.strip() else ""
+def _text_blocks(text: str) -> list[dict]:
+    """ВЕСЬ текст в блоках paragraph, порядок сохранён.
+
+    Пустые строки не становятся блоками (это только разметка), но ни одна
+    непустая строка не теряется: rich-успех обязан доставить полный текст.
+    """
+    return [{"type": "paragraph", "text": ln} for ln in text.splitlines() if ln.strip()]
 
 
 def _short_caption(text: str) -> str:
@@ -75,28 +81,36 @@ async def publish(
     use_rich: str,
     filename: str | None = None,
 ) -> PublishResult:
-    """Отправить протокол: sendRichMessage при on/auto, при ошибке — откат.
+    """Отправить сообщение: rich при on/auto (ВЕСЬ текст блоками), при ошибке — откат.
 
     use_rich == "off" — сразу обычный путь (не считается откатом).
     Документ при наличии отправляется файлом protocol_<дата>.txt с подписью;
     filename из снимка (дата дедлайна) приоритетнее автогенерации.
+    Rich-путь применяется только к коротким текстам без документа
+    (<= TG_TEXT_LIMIT): файл и длинный текст всегда идут документом,
+    никакой rich их не подменяет и не обрезает. Текст длиннее лимита без
+    документа кодируется в документ на месте (защита от потери текста).
     """
-    if use_rich in ("on", "auto"):
-        blocks = [{"type": "paragraph", "text": _first_line(text)}]
-        try:
-            result = await _send_rich(api, chat_id, blocks, thread_id)
-            return PublishResult(
-                sent_method="sendRichMessage",
-                message_id=int((result or {}).get("message_id", 0)),
-                fell_back=False,
-                note="",
-            )
-        except TelegramError as e:
-            note = f"sendRichMessage недоступен (status={e.status}): {e.description}"
-        except Exception as e:  # защита от неожиданных форматов ответа
-            note = f"sendRichMessage упал: {e!r}"
-        return await _fallback(api, chat_id, thread_id, text, document, note, filename=filename)
-    return await _fallback(api, chat_id, thread_id, text, document, "use_rich=off", fell_back=False, filename=filename)
+    if document is None and len(text) > TG_TEXT_LIMIT:
+        document = text.encode("utf-8")
+    if use_rich in ("on", "auto") and document is None and len(text) <= TG_TEXT_LIMIT:
+        blocks = _text_blocks(text)
+        if blocks:
+            try:
+                result = await _send_rich(api, chat_id, blocks, thread_id)
+                return PublishResult(
+                    sent_method="sendRichMessage",
+                    message_id=int((result or {}).get("message_id", 0)),
+                    fell_back=False,
+                    note="",
+                )
+            except TelegramError as e:
+                note = f"sendRichMessage недоступен (status={e.status}): {e.description}"
+            except Exception as e:  # защита от неожиданных форматов ответа
+                note = f"sendRichMessage упал: {e!r}"
+            return await _fallback(api, chat_id, thread_id, text, document, note, filename=filename)
+    plain_note = "документ отправлен файлом" if document is not None else "use_rich=off"
+    return await _fallback(api, chat_id, thread_id, text, document, plain_note, fell_back=False, filename=filename)
 
 
 async def _send_rich(api, chat_id: int, blocks: list[dict], thread_id: int | None) -> dict:

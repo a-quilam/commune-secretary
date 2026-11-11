@@ -1,0 +1,260 @@
+"""Доменные типы проекта. Контракты, на которых строятся все модули и тесты."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+
+
+# ==== Статусы и категории ====
+class Status(StrEnum):
+    NO_ANSWER = "no_answer"  # ⚪ нет ответа (по умолчанию)
+    DONE = "done"  # ✅ сделано
+    IN_PROGRESS = "in_progress"  # 🔄 в работе
+    UNCHANGED = "unchanged"  # 💤 без изменений
+    BLOCKED = "blocked"  # 🧱 застопорилось
+    NEEDS_DECISION = "needs_decision"  # 🗳️ нужно решение собрания
+    DISCUSSION = "discussion"  # 💬 обсуждение
+
+    @property
+    def icon(self) -> str:
+        return {
+            Status.NO_ANSWER: "⚪",
+            Status.DONE: "✅",
+            Status.IN_PROGRESS: "🔄",
+            Status.UNCHANGED: "💤",
+            Status.BLOCKED: "🧱",
+            Status.NEEDS_DECISION: "🗳️",
+            Status.DISCUSSION: "💬",
+        }[self]
+
+    @property
+    def title(self) -> str:
+        return {
+            Status.NO_ANSWER: "Нет ответа",
+            Status.DONE: "Сделано",
+            Status.IN_PROGRESS: "В работе",
+            Status.UNCHANGED: "Без изменений",
+            Status.BLOCKED: "Застопорилось",
+            Status.NEEDS_DECISION: "Нужно решение собрания",
+            Status.DISCUSSION: "Обсуждение",
+        }[self]
+
+    @classmethod
+    def selectable(cls) -> tuple["Status", ...]:
+        """Статусы, доступные участнику через кнопки."""
+        return (
+            Status.DONE,
+            Status.IN_PROGRESS,
+            Status.UNCHANGED,
+            Status.BLOCKED,
+            Status.NEEDS_DECISION,
+        )
+
+
+class Category(StrEnum):
+    TASK = "task"  # задача
+    DECISION = "decision"  # требует решения собрания
+    DISCUSSION = "discussion"  # обсуждение
+
+
+class SessionState(StrEnum):
+    AWAITING_PROTOCOL = "awaiting_protocol"  # ждём/принимаем протокол
+    COLLECTING = "collecting"  # вопросы разосланы, собираем ответы
+    CLOSED = "closed"  # сессия закрыта, снимок опубликован
+    CLOSED_NO_PROTOCOL = "closed_no_protocol"  # дедлайн, протокола не было
+
+
+# ==== Участники ====
+@dataclass
+class Member:
+    tg_user_id: int
+    display_name: str
+    username: str | None = None
+    name_variants: list[str] = field(default_factory=list)
+    is_group_member: bool = False
+    can_dm: bool = False  # мы хоть раз успешно отправили личное сообщение
+    registered_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def all_names(self) -> list[str]:
+        names = [self.display_name]
+        if self.username:
+            names.append(self.username)
+        names.extend(self.name_variants)
+        return [n for n in dict.fromkeys(n for n in names if n) if n]
+
+
+# ==== Исходные сообщения Telegram (типизированное представление) ====
+@dataclass
+class TextBlock:
+    """Один текстовый блок сообщения. Для обычных сообщений блок один."""
+
+    text: str
+    kind: str = "text"  # text | paragraph | heading | list_item | quote
+    entities_json: str | None = None  # raw entities как JSON-строка (сохраняем формат)
+
+
+@dataclass
+class SourceMessage:
+    """Нормализованное исходное сообщение Telegram.
+
+    Хранит текст ИЛИ файловые данные, позицию в топике, сведения о редактировании.
+    raw_json содержит исходное (урезанное) сообщение как строку — для отладки и
+    защитного разбора полей, которых нет в модели (rich_message и т.п.).
+    """
+
+    chat_id: int
+    message_id: int
+    thread_id: int | None
+    user_id: int | None
+    user_name: str | None
+    is_bot: bool
+    date: datetime  # aware UTC
+    edited: bool  # пришло через edited_message
+    edit_date: datetime | None
+    kind: str  # text | document | photo | unknown
+    text: str | None  # текст или подпись
+    blocks: list[TextBlock] = field(default_factory=list)
+    doc_name: str | None = None
+    doc_text: str | None = None  # содержимое .txt-документа, если удалось прочитать
+    raw_json: str = ""
+
+    def combined_text(self) -> str:
+        """Весь текстовый контент сообщения."""
+        if self.doc_text:
+            return self.doc_text
+        if self.blocks:
+            return "\n".join(b.text for b in self.blocks)
+        return self.text or ""
+
+
+# ==== Вопросы ====
+@dataclass
+class ForwardEvent:
+    from_user: int | None
+    to_user: int | None  # None — адресат не зарегистрирован, храним имя
+    to_name: str | None
+    at: datetime
+
+
+@dataclass
+class Question:
+    id: int
+    session_id: int
+    local_no: int  # номер для отображения (1..n)
+    source_anchor: str  # позиция в исходном документе (напр. "block:5" или "msg:12:para:3")
+    source_text: str  # ДОСЛОВНЫЙ исходный фрагмент — изменять запрещено
+    category: Category
+    status: Status = Status.NO_ANSWER
+    assignee_id: int | None = None  # текущий адресат (members.tg_user_id)
+    assignee_name: str | None = None  # адресат, не зарегистрированный в боте
+    owner_guess: str | None = None  # предположение LLM (имя из текста)
+    owner_confidence: float | None = None
+    llm_notes: str | None = None  # примечания модели, отделённые от исходного текста
+    not_task: bool = False  # отмечен участником как «Это не задача»
+    comment: str | None = None
+    answered_at: datetime | None = None
+    version: int = 1  # растёт при каждом изменении — защита устаревших кнопок
+    forward_history: list[ForwardEvent] = field(default_factory=list)
+    created_at: datetime | None = None
+
+    def last_addressee(self) -> str:
+        """Имя последнего адресата для протокола."""
+        if self.forward_history:
+            last = self.forward_history[-1]
+            if last.to_name:
+                return last.to_name
+        if self.assignee_id:
+            return self.assignee_name or f"id:{self.assignee_id}"
+        return self.assignee_name or self.owner_guess or ""
+
+
+# ==== Сессия (недельный цикл) ====
+@dataclass
+class Session:
+    id: int
+    cycle_start: datetime
+    cycle_end: datetime
+    state: SessionState
+    reminder_sent: bool = False
+    analysis_done: bool = False
+    snapshot_taken: bool = False
+    published_at: datetime | None = None
+    closed_at: datetime | None = None
+    protocol_message_id: int | None = None
+    protocol_chat_id: int | None = None
+    llm_mode: str | None = None
+    created_at: datetime | None = None
+
+
+# ==== UI: экраны и callback-данные ====
+@dataclass(frozen=True)
+class Btn:
+    label: str
+    data: str
+
+
+@dataclass(frozen=True)
+class Screen:
+    """Экран «бота как приложения»: текст + inline-клавиатура. Без Telegram-зависимостей."""
+
+    text: str
+    keyboard: tuple[tuple[Btn, ...], ...] = ()
+    alert: str | None = None  # всплывающее уведомление callback-кнопки
+    edit_mode: str | None = None  # ожидание ввода текста: 'comment' | 'name'
+    edit_qid: int | None = None  # к какому вопросу относится ввод
+
+
+class CallbackParseError(ValueError):
+    pass
+
+
+_CB_SIMPLE = re.compile(r"^(mn|rf|hp|qs|nme)$")
+_CB_Q = re.compile(r"^q(\d+):(\d+):([a-z]{2})(?::([-\w]+))?$")
+
+STATUS_CODES = {"d": Status.DONE, "i": Status.IN_PROGRESS, "u": Status.UNCHANGED, "b": Status.BLOCKED,
+                "r": Status.NEEDS_DECISION, "nt": "not_task"}
+CODE_OF = {v: k for k, v in STATUS_CODES.items() if not isinstance(v, str)}
+
+
+def cb_status(status: Status) -> str:
+    return CODE_OF[status]
+
+
+def decode_cb(data: str) -> dict:
+    """Разобрать callback_data. Поддержанные формы:
+
+    mn|rf|hp|qs|nme                 — простые экраны
+    q<qid>:<ver>:<act>[:<arg>]      — действия над вопросом:
+        st:<d|i|u|b|r>  статус
+        nt              — «это не задача»
+        cm              — режим комментария
+        fw:<page>       — список участников для передачи
+        to:<user_id>    — передать участнику
+        nx | pv         — следующий/предыдущий вопрос
+    """
+    m = _CB_SIMPLE.match(data)
+    if m:
+        return {"screen": m.group(1)}
+    m = _CB_Q.match(data)
+    if m:
+        arg = m.group(4)
+        return {
+            "qid": int(m.group(1)),
+            "ver": int(m.group(2)),
+            "action": m.group(3),
+            "arg": arg,
+        }
+    raise CallbackParseError(f"неизвестный callback_data: {data!r}")
+
+
+def encode_q(qid: int, ver: int, action: str, arg: str | None = None) -> str:
+    base = f"q{qid}:{ver}:{action}"
+    if arg is not None:
+        base += f":{arg}"
+    if len(base) > 64:
+        raise ValueError(f"callback_data длиннее 64 байт: {base}")
+    return base

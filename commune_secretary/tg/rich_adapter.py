@@ -7,8 +7,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
+from ..clock import DEFAULT_TZ
 from ..domain import TextBlock
 from .api import TelegramError
 from .normalize import _blocks_of
@@ -54,10 +57,13 @@ def _short_caption(text: str) -> str:
 
 
 def _protocol_filename() -> str:
-    # время берём через storage-соглашение проекта: utcnow_iso, а не datetime.now напрямую
+    # время берём через storage-соглашение проекта: utcnow_iso, а не datetime.now напрямую;
+    # имя файла — по московской дате публикации (публикация вт 21:30 MSK — это уже
+    # следующий день по UTC, поэтому дату приводим к Europe/Moscow)
     from ..storage import utcnow_iso
 
-    return f"protocol_{utcnow_iso()[:10]}.txt"
+    dt = datetime.fromisoformat(utcnow_iso()).astimezone(ZoneInfo(DEFAULT_TZ))
+    return f"protocol_{dt:%Y-%m-%d}.txt"
 
 
 async def publish(
@@ -67,11 +73,13 @@ async def publish(
     text: str,
     document: bytes | None,
     use_rich: str,
+    filename: str | None = None,
 ) -> PublishResult:
     """Отправить протокол: sendRichMessage при on/auto, при ошибке — откат.
 
     use_rich == "off" — сразу обычный путь (не считается откатом).
-    Документ при наличии отправляется файлом protocol_<дата>.txt с подписью.
+    Документ при наличии отправляется файлом protocol_<дата>.txt с подписью;
+    filename из снимка (дата дедлайна) приоритетнее автогенерации.
     """
     if use_rich in ("on", "auto"):
         blocks = [{"type": "paragraph", "text": _first_line(text)}]
@@ -87,8 +95,8 @@ async def publish(
             note = f"sendRichMessage недоступен (status={e.status}): {e.description}"
         except Exception as e:  # защита от неожиданных форматов ответа
             note = f"sendRichMessage упал: {e!r}"
-        return await _fallback(api, chat_id, thread_id, text, document, note)
-    return await _fallback(api, chat_id, thread_id, text, document, "use_rich=off", fell_back=False)
+        return await _fallback(api, chat_id, thread_id, text, document, note, filename=filename)
+    return await _fallback(api, chat_id, thread_id, text, document, "use_rich=off", fell_back=False, filename=filename)
 
 
 async def _send_rich(api, chat_id: int, blocks: list[dict], thread_id: int | None) -> dict:
@@ -110,13 +118,14 @@ async def _fallback(
     document: bytes | None,
     note: str,
     fell_back: bool = True,
+    filename: str | None = None,
 ) -> PublishResult:
     """Обычный путь: файл при наличии документа, иначе текст."""
     if document is not None:
         result = await api.send_document(
             chat_id,
             document,
-            filename=_protocol_filename(),
+            filename=filename or _protocol_filename(),
             caption=_short_caption(text),
             message_thread_id=thread_id,
         )

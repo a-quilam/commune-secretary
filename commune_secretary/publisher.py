@@ -56,7 +56,9 @@ async def deliver_one(repo, api, row: dict, chat_id: int, thread_id: int | None,
     if kind == "final_protocol" and (payload.get("is_long") or len(text) > 4096):
         document = text.encode("utf-8")
     try:
-        result = await rich_publish(api, chat_id, thread_id, text, document, use_rich)
+        result = await rich_publish(
+            api, chat_id, thread_id, text, document, use_rich, filename=payload.get("filename")
+        )
     except Exception as exc:  # сеть/Telegram/неизвестное: остаётся pending для повтора
         log.warning("outbox #%s доставка не удалась: %s", row["id"], exc)
         repo.mark_outbox(int(row["id"]), "pending", error=str(exc))

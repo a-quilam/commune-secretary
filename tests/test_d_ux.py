@@ -46,7 +46,7 @@ async def prime(api: FakeApi, chat: int = CHAT) -> int:
 
 async def test_start_creates_single_ui_state(tmp_repo, clock, api):
     ctrl = make_ctrl(tmp_repo, clock, api)
-    screen = await ctrl.handle_start(
+    screen, _is_main = await ctrl.handle_start(
         {"id": UID, "first_name": "Ян", "last_name": "Иванов", "username": "yan"}, CHAT
     )
     assert "Ты зарегистрирован" in screen.text

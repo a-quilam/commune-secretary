@@ -205,7 +205,14 @@ class UIController:
         return self._main(user_id)
 
     # ==== /start ====
-    async def handle_start(self, tg_user: dict, chat_id: int) -> Screen:
+    async def handle_start(self, tg_user: dict, chat_id: int) -> tuple[Screen, bool]:
+        """Регистрация + выбор экрана: опрос, если есть активные вопросы.
+
+        Возвращает (screen, is_main): is_main=True — вместо welcome показываем
+        актуальный опрос (у пользователя есть незакрытые задачи в активной
+        сессии). Раньше /start всегда рисовал welcome и ЗАТИРАЛ сообщение
+        опроса (реальный баг: poll message_id=11 превратился в приветствие).
+        """
         uid = int(tg_user["id"])
         first = (tg_user.get("first_name") or "").strip()
         last = (tg_user.get("last_name") or "").strip()
@@ -222,12 +229,18 @@ class UIController:
             can_dm=True,
         )
         self.repo.upsert_member(member, self.clock.now())
+        # активные вопросы? -> главный экран с опросом вместо welcome
+        queue = self.user_queue(uid)
+        if queue:
+            screen, state = self._main(uid)
+            self.repo.set_ui_state(uid, chat_id, None, state)
+            return screen, True
         screen = scr.welcome_screen(display, existing is None)
         # Отправкой занимается вызывающая сторона (app._send_screen); здесь
         # только помечаем ожидание welcome-экрана в ui_state. Раньше метод
         # отправлял сам, и тот же экран уходил ДВАЖДЫ (дубль /start).
         self.repo.set_ui_state(uid, chat_id, None, {"s": "welcome"})
-        return screen
+        return screen, False
 
     # ==== callback ====
     async def handle_callback(

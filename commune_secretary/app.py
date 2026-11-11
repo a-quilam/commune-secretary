@@ -260,13 +260,24 @@ class App:
         user_id = user.get("id")
         if text.startswith("/start"):
             # prev_mid читаем ДО handle_start: тот вызывает set_ui_state(..., None),
-            # затирая прежний message_id — после него edit-цель уже потеряна
+            # затирая прежний message_id — после него edit-цель уже потеряна.
+            # Цель edit — ТОЛЬКО прежнее UI-сообщение (welcome/меню). Сообщение
+            # опроса (poll_delivery) не редактируем в welcome: реальный баг —
+            # опрос пользователя заменялся приветствием.
             st = self.repo.get_ui_state(user_id) if user_id else {}
             prev_mid = st.get("message_id")
-            screen = await self.controller.handle_start(user, chat_id)
-            await self._send_screen(
-                chat_id, screen, user_id, state={"s": "welcome"}, edit_message_id=prev_mid
-            )
+            screen, is_main = await self.controller.handle_start(user, chat_id)
+            if is_main:
+                # активные вопросы: показываем опрос; предпочтительно edit
+                # прежнего UI-сообщения, при невозможности — новое сообщение,
+                # и новый ID сохраняется (state уже записан контроллером)
+                await self._send_screen(
+                    chat_id, screen, user_id, state={"s": "main"}, edit_message_id=prev_mid
+                )
+            else:
+                await self._send_screen(
+                    chat_id, screen, user_id, state={"s": "welcome"}, edit_message_id=prev_mid
+                )
             await self._check_membership(user_id)
             return
         if text.startswith("/test_"):

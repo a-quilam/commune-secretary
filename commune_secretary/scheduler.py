@@ -273,25 +273,41 @@ class SessionFlow:
     async def _deliver_screen(self, session: Session, user_id: int, screen) -> None:
         keyboard = _kb(screen.keyboard)
         delivery = self.repo.poll_delivery(session.id, user_id)
-        try:
-            if delivery and delivery.get("message_id"):
-                await self.api.edit_message_text(
-                    user_id, delivery["message_id"], screen.text, keyboard
-                )
-                mid = delivery["message_id"]
-            else:
+        prev_mid = delivery.get("message_id") if delivery else None
+        mid = None
+        if prev_mid:
+            try:
+                await self.api.edit_message_text(user_id, prev_mid, screen.text, keyboard)
+                mid = prev_mid
+            except Exception as exc:
+                if _is_not_modified(exc):
+                    mid = prev_mid  # экран уже показан — это успех
+                else:
+                    log.warning(
+                        "edit опроса %s не удался (%s): отправляю новым сообщением",
+                        prev_mid,
+                        exc,
+                    )
+                    # prev_mid не используется: Telegram не дал редактировать —
+                    # доставляем новым сообщением и сохраняем его ID
+        if mid is None:
+            try:
                 msg = await self.api.send_message(user_id, screen.text, keyboard)
                 mid = msg["message_id"]
-        except Exception as exc:  # TelegramError/сеть: помечаем и повторим позже
-            status = "no_dm" if _is_blocked(str(exc)) else "failed"
-            self.repo.upsert_poll_delivery(session.id, user_id, status, error=str(exc))
-            self.repo.log(
-                "poll_delivery_failed", f"session={session.id} user={user_id} {status}: {exc}"
-            )
-            return
+            except Exception as exc:  # TelegramError/сеть: помечаем и повторим позже
+                status = "no_dm" if _is_blocked(str(exc)) else "failed"
+                self.repo.upsert_poll_delivery(session.id, user_id, status, error=str(exc))
+                self.repo.log(
+                    "poll_delivery_failed", f"session={session.id} user={user_id} {status}: {exc}"
+                )
+                return
         self.repo.upsert_poll_delivery(session.id, user_id, "sent", message_id=mid)
         self.repo.set_member_dm_ok(user_id, True)
-        self.repo.set_ui_state(user_id, user_id, mid, {"s": "main"})
+        # ui_state пишем ТОЛЬКО если он не указывает на другое живое сообщение:
+        # /start мог только что перерисовать его в welcome — не затираем выбор
+        st = self.repo.get_ui_state(user_id)
+        if not st.get("message_id") or st.get("message_id") == mid:
+            self.repo.set_ui_state(user_id, user_id, mid, {"s": "main"})
 
     async def _retry_polls(self, session: Session) -> None:
         for row in self.repo.list_poll_delivery(session.id):
@@ -562,6 +578,12 @@ class SessionFlow:
 
 def _is_blocked(err: str) -> bool:
     return "blocked" in err.lower() or "403" in err or "bot was blocked" in err.lower()
+
+
+def _is_not_modified(exc: Exception) -> bool:
+    """Telegram «message is not modified» — экран уже показывает этот текст."""
+    s = str(exc).lower()
+    return "not modified" in s
 
 
 def _kb(keyboard) -> dict | None:

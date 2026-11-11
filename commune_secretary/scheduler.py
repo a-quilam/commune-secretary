@@ -145,14 +145,15 @@ class SessionFlow:
             if item is None:
                 continue  # шапка/прочее — в документ попадут без маркера
             local_no += 1
-            assignee_id, assignee_name = self._resolve_assignee(item.owner, item.owner_candidates, members)
             category = item.category
             if category == Category.TASK:
                 status = Status.NO_ANSWER
-            elif category == Category.DECISION:
-                status = Status.NEEDS_DECISION
+                assignee_id, assignee_name = self._resolve_assignee(item.owner, item.owner_candidates, members)
             else:
-                status = Status.DISCUSSION
+                # упоминание человека в решении/обсуждении — НЕ назначение
+                # (см. ТЗ); имя сохраняем как owner_guess для протокола
+                status = Status.NEEDS_DECISION if category == Category.DECISION else Status.DISCUSSION
+                assignee_id, assignee_name = None, None
             self.repo.insert_question(
                 session.id,
                 local_no,

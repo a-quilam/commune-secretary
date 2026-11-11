@@ -92,11 +92,15 @@ class UIController:
 
     # ==== очередь вопросов пользователя ====
     def user_queue(self, user_id: int) -> list[Question]:
-        """Вопросы пользователя в активной сессии: его, не «не задача», по local_no."""
+        """Вопросы пользователя в активной сессии: его ЗАДАЧИ (не «не задача»), по local_no."""
         sess = self.repo.active_session()
         if sess is None:
             return []
-        return [q for q in self.repo.list_questions(sess.id) if q.assignee_id == user_id and not q.not_task]
+        return [
+            q
+            for q in self.repo.list_questions(sess.id)
+            if q.assignee_id == user_id and not q.not_task and q.category == Category.TASK
+        ]
 
     # ==== вспомогательные рендеры ====
     def _deadline_str(self, sess: Session) -> str:

@@ -165,6 +165,63 @@ def parse_iso(s: str | None) -> datetime | None:
     return dt
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {r["name"] if isinstance(r, sqlite3.Row) else r[1] for r in rows}
+
+
+# Идемпотентные миграции для баз, созданных прежними версиями схемы.
+# Формат: (таблица, колонка, DDL-определение). Добавление колонки через
+# ALTER TABLE ... ADD COLUMN безопасно повторять под проверкой наличия.
+_MIGRATIONS: list[tuple[str, str, str]] = [
+    ("sessions", "is_test", "INTEGER NOT NULL DEFAULT 0"),
+]
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Довести старую базу до текущей схемы. Идемпотентно, данные сохраняются.
+
+    Сначала создаёт недостающие таблицы (executescript в connect), затем
+    добавляет недостающие колонки. Резервная копия делается вызывающим кодом
+    (main -> backup_db) до открытия базы.
+    """
+    for table, column, ddl in _MIGRATIONS:
+        cols = _table_columns(conn, table)
+        if cols and column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    conn.commit()
+
+
+def backup_db(path: str | Path) -> Path | None:
+    """Резервная копия БД перед миграцией: <имя>.backup-YYYYmmddHHMMSS.db.
+
+    Возвращает путь копии или None, если базы ещё нет (копировать нечего).
+    Использует sqlite3 backup API — консистентный снимок при открытом WAL.
+    """
+    p = Path(path)
+    if not p.exists():
+        return None
+    from datetime import UTC
+    from datetime import datetime as _dt
+
+    stamp = _dt.now(tz=UTC).strftime("%Y%m%d%H%M%S")
+    dest = p.with_name(f"{p.name}.backup-{stamp}.db")
+    seq = 0
+    while dest.exists():  # две копии за одну секунду: не затираем первую
+        seq += 1
+        dest = p.with_name(f"{p.name}.backup-{stamp}-{seq}.db")
+    src = sqlite3.connect(p, timeout=30)
+    try:
+        dst = sqlite3.connect(dest, timeout=30)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    return dest
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     p = Path(path)
     if p.parent and str(p.parent) not in ("", "."):
@@ -175,6 +232,7 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.commit()
     return conn
 

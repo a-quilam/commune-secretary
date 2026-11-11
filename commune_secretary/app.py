@@ -442,8 +442,15 @@ def main() -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     import httpx
 
-    from .storage import connect
+    from .storage import backup_db, connect
 
+    # резервная копия до открытия базы: миграция добавит колонки
+    try:
+        bak = backup_db(settings.db_path)
+        if bak is not None:
+            log.info("резервная копия БД: %s", bak)
+    except Exception:
+        log.exception("резервная копия не удалась (продолжаю без неё)")
     api = BotApi(settings.bot_token, http=httpx.AsyncClient(timeout=httpx.Timeout(65)))
     repo = Repo(connect(settings.db_path))
     try:

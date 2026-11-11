@@ -17,11 +17,15 @@ from .domain import (
     Category,
     ForwardEvent,
     Member,
+    MembershipState,
+    NameRequest,
     Question,
+    RequestState,
     Session,
     SessionState,
     SourceMessage,
     Status,
+    normalize_username,
 )
 
 SCHEMA = """
@@ -37,7 +41,8 @@ CREATE TABLE IF NOT EXISTS members (
     is_group_member INTEGER NOT NULL DEFAULT 0,
     can_dm INTEGER NOT NULL DEFAULT 0,
     registered_at TEXT,
-    updated_at TEXT
+    updated_at TEXT,
+    membership_state TEXT NOT NULL DEFAULT 'active'
 );
 CREATE TABLE IF NOT EXISTS processed_updates (
     update_id INTEGER PRIMARY KEY,
@@ -57,6 +62,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     protocol_message_id INTEGER,
     protocol_chat_id INTEGER,
     llm_mode TEXT,
+    personal_reminder_sent INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS protocol_messages (
@@ -93,6 +99,7 @@ CREATE TABLE IF NOT EXISTS questions (
     answered_at TEXT,
     version INTEGER NOT NULL DEFAULT 1,
     forward_history TEXT NOT NULL DEFAULT '[]',
+    name_request_id INTEGER,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_questions_session ON questions (session_id);
@@ -141,6 +148,36 @@ CREATE TABLE IF NOT EXISTS event_log (
     kind TEXT NOT NULL,
     detail TEXT
 );
+CREATE TABLE IF NOT EXISTS name_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    norm_name TEXT NOT NULL,
+    raw_name TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open',
+    resolution_user_id INTEGER,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    UNIQUE (session_id, norm_name)
+);
+CREATE INDEX IF NOT EXISTS idx_name_requests_session ON name_requests (session_id);
+CREATE TABLE IF NOT EXISTS name_request_recipients (
+    request_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    message_id INTEGER,
+    state TEXT NOT NULL DEFAULT 'waiting',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (request_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_recipients_user ON name_request_recipients (user_id, state);
+CREATE TABLE IF NOT EXISTS pending_usernames (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    request_id INTEGER,
+    norm_username TEXT NOT NULL,
+    raw_name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_usernames_username ON pending_usernames (norm_username);
 """
 
 
@@ -175,6 +212,9 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
 # ALTER TABLE ... ADD COLUMN безопасно повторять под проверкой наличия.
 _MIGRATIONS: list[tuple[str, str, str]] = [
     ("sessions", "is_test", "INTEGER NOT NULL DEFAULT 0"),
+    ("members", "membership_state", "TEXT NOT NULL DEFAULT 'active'"),
+    ("sessions", "personal_reminder_sent", "INTEGER NOT NULL DEFAULT 0"),
+    ("questions", "name_request_id", "INTEGER"),
 ]
 
 
@@ -237,6 +277,15 @@ def connect(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _norm_name(s: str) -> str:
+    """Нормализация имени для UNIQUE(session_id, norm_name): strip, lower, ё->е.
+
+    Защитная нормализация на уровне хранения: даже если вызывающий передал
+    необработанное имя, повтор того же имени в сессии не создаст дубль (§29.5).
+    """
+    return s.strip().lower().replace("ё", "е")
+
+
 class Tx:
     """Контекст транзакции с BEGIN IMMEDIATE (запись) или deferred (чтение)."""
 
@@ -294,11 +343,17 @@ class Repo:
 
     # ==== участники ====
     def upsert_member(self, m: Member, at: datetime) -> None:
+        """Вставить/обновить участника.
+
+        При ON CONFLICT обновляются display_name/username/updated_at; поле
+        membership_state НЕ перетирается (меняется только явно через
+        set_member_state). Значение пишется лишь при первой вставке.
+        """
         with self.tx() as c:
             c.execute(
                 """INSERT INTO members(tg_user_id, display_name, username, name_variants,
-                       is_group_member, can_dm, registered_at, updated_at)
-                   VALUES(?,?,?,?,?,?,?,?)
+                       is_group_member, can_dm, registered_at, updated_at, membership_state)
+                   VALUES(?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(tg_user_id) DO UPDATE SET
                        display_name=excluded.display_name,
                        username=excluded.username,
@@ -312,6 +367,7 @@ class Repo:
                     int(m.can_dm),
                     iso(at),
                     iso(at),
+                    m.membership_state.value,
                 ),
             )
 
@@ -319,11 +375,114 @@ class Repo:
         row = self.conn.execute("SELECT * FROM members WHERE tg_user_id=?", (user_id,)).fetchone()
         return self._member_from_row(row) if row else None
 
-    def list_members(self) -> list[Member]:
+    def list_members(self, state: MembershipState | None = None) -> list[Member]:
+        """Все участники (state=None) или отфильтрованные по состоянию членства.
+
+        Сортировка прежняя: display_name COLLATE NOCASE.
+        """
+        if state is None:
+            rows = self.conn.execute(
+                "SELECT * FROM members ORDER BY display_name COLLATE NOCASE"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM members WHERE membership_state=? ORDER BY display_name COLLATE NOCASE",
+                (state.value,),
+            ).fetchall()
+        return [self._member_from_row(r) for r in rows]
+
+    def list_active_members(self) -> list[Member]:
+        """Только ACTIVE с реальным Telegram ID (синтетические id < 0 не включены)."""
         rows = self.conn.execute(
-            "SELECT * FROM members ORDER BY display_name COLLATE NOCASE"
+            """SELECT * FROM members WHERE membership_state=? AND tg_user_id > 0
+               ORDER BY display_name COLLATE NOCASE""",
+            (MembershipState.ACTIVE.value,),
         ).fetchall()
         return [self._member_from_row(r) for r in rows]
+
+    def get_member_by_username(self, norm_username: str) -> Member | None:
+        """Точный поиск по username (в БД хранится уже нормализованным), любые состояния."""
+        row = self.conn.execute(
+            "SELECT * FROM members WHERE username=?", (norm_username,)
+        ).fetchone()
+        return self._member_from_row(row) if row else None
+
+    def set_member_state(self, user_id: int, state: MembershipState, at: datetime) -> None:
+        """Явная смена состояния членства (единственный путь изменения)."""
+        with self.tx() as c:
+            c.execute(
+                "UPDATE members SET membership_state=?, updated_at=? WHERE tg_user_id=?",
+                (state.value, iso(at), user_id),
+            )
+
+    def create_pending_member(self, username: str, display_name: str, at: datetime) -> Member:
+        """PENDING-запись с СИНТЕТИЧЕСКИМ отрицательным tg_user_id (счётчик в meta).
+
+        Повторный вызов с тем же username возвращает существующую запись (без дубля).
+        """
+        norm = normalize_username(username)
+        if not norm:
+            raise ValueError("пустой username для pending-участника")
+        existing = self.get_member_by_username(norm)
+        if existing:
+            return existing
+        with self.tx() as c:
+            row = c.execute("SELECT value FROM meta WHERE key='pending_member_seq'").fetchone()
+            seq = int(row["value"]) if row else 0
+            synth_id = -(seq + 1)
+            c.execute(
+                "INSERT INTO meta(key,value) VALUES('pending_member_seq',?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(seq + 1),),
+            )
+            c.execute(
+                """INSERT INTO members(tg_user_id, display_name, username, name_variants,
+                       is_group_member, can_dm, registered_at, updated_at, membership_state)
+                   VALUES(?,?,?,?,0,0,?,?,?)""",
+                (
+                    synth_id,
+                    display_name,
+                    norm,
+                    "[]",
+                    iso(at),
+                    iso(at),
+                    MembershipState.PENDING.value,
+                ),
+            )
+        m = self.get_member_by_username(norm)
+        assert m is not None  # только что вставили
+        return m
+
+    def bind_member(self, pending: Member | int, real_user_id: int, at: datetime) -> Member | None:
+        """Привязать PENDING-запись (tg_user_id < 0) к реальному Telegram ID.
+
+        pending — Member (из create_pending_member) или его синтетический
+        tg_user_id. Обновляется строка со СТАРЫМ синтетическим id.
+        Возвращает обновлённого Member. Если real_user_id уже занят другой
+        записью — ничего не меняет и возвращает None (чужая запись не
+        перезаписывается: правило UX v2 §8.2).
+        """
+        if isinstance(pending, Member):
+            old_id = pending.tg_user_id
+        else:
+            row = self.conn.execute(
+                "SELECT tg_user_id FROM members WHERE tg_user_id=?", (pending,)
+            ).fetchone()
+            old_id = int(row["tg_user_id"]) if row else None
+        if old_id is None or old_id >= 0:
+            raise ValueError(f"bind_member: запись не pending (tg_user_id={old_id})")
+        busy = self.conn.execute(
+            "SELECT tg_user_id FROM members WHERE tg_user_id=?", (real_user_id,)
+        ).fetchone()
+        if busy:
+            return None
+        with self.tx() as c:
+            c.execute(
+                "UPDATE members SET tg_user_id=?, updated_at=? WHERE tg_user_id=?",
+                (real_user_id, iso(at), old_id),
+            )
+        m = self.get_member(real_user_id)
+        return m
 
     def set_member_group_flag(self, user_id: int, in_group: bool) -> None:
         with self.tx() as c:
@@ -346,8 +505,280 @@ class Repo:
                 (json.dumps(variants, ensure_ascii=False), utcnow_iso(), user_id),
             )
 
+    # ==== запросы распознавания имён (UI-17) ====
+    def create_name_request(
+        self,
+        session_id: int,
+        norm_name: str,
+        raw_name: str,
+        at: datetime,
+        recipient_ids: list[int],
+    ) -> tuple[int, bool]:
+        """Создать запрос распознавания имени.
+
+        UNIQUE(session_id, norm_name): повтор того же имени в той же сессии НЕ
+        создаёт дубль — возвращается (id_существующего, False). В новой
+        сессии имя спрашивается снова. recipients — до трёх ACTIVE-участников;
+        каждый получает строку в name_request_recipients (state='waiting').
+        Возвращает (request_id, created_flag).
+        """
+        norm = _norm_name(norm_name)
+        with self.tx() as c:
+            row = c.execute(
+                "SELECT id FROM name_requests WHERE session_id=? AND norm_name=?",
+                (session_id, norm),
+            ).fetchone()
+            if row:
+                rid = int(row["id"])
+                c.executemany(
+                    """INSERT OR IGNORE INTO name_request_recipients
+                           (request_id, user_id, state, updated_at)
+                       VALUES(?,?,'waiting',?)""",
+                    [(rid, uid, iso(at)) for uid in recipient_ids],
+                )
+                return rid, False
+            cur = c.execute(
+                """INSERT INTO name_requests(session_id, norm_name, raw_name, state, created_at)
+                   VALUES(?,?,?,'open',?)""",
+                (session_id, norm, raw_name, iso(at)),
+            )
+            rid = int(cur.lastrowid)
+            c.executemany(
+                """INSERT INTO name_request_recipients
+                       (request_id, user_id, state, updated_at)
+                   VALUES(?,?,'waiting',?)""",
+                [(rid, uid, iso(at)) for uid in recipient_ids],
+            )
+            return rid, True
+
+    def get_name_request(self, request_id: int) -> NameRequest | None:
+        row = self.conn.execute("SELECT * FROM name_requests WHERE id=?", (request_id,)).fetchone()
+        return self._nr_from_row(row) if row else None
+
+    def find_name_request(self, session_id: int, norm_name: str) -> NameRequest | None:
+        row = self.conn.execute(
+            "SELECT * FROM name_requests WHERE session_id=? AND norm_name=?",
+            (session_id, _norm_name(norm_name)),
+        ).fetchone()
+        return self._nr_from_row(row) if row else None
+
+    def list_name_requests(self, session_id: int) -> list[NameRequest]:
+        rows = self.conn.execute(
+            "SELECT * FROM name_requests WHERE session_id=? ORDER BY id", (session_id,)
+        ).fetchall()
+        return [self._nr_from_row(r) for r in rows]
+
+    @staticmethod
+    def _nr_from_row(r: sqlite3.Row) -> NameRequest:
+        return NameRequest(
+            id=r["id"],
+            session_id=r["session_id"],
+            norm_name=r["norm_name"],
+            raw_name=r["raw_name"],
+            state=RequestState(r["state"]),
+            resolution_user_id=r["resolution_user_id"],
+            created_at=parse_iso(r["created_at"]),
+            resolved_at=parse_iso(r["resolved_at"]),
+        )
+
+    def set_request_recipients(
+        self, request_id: int, recipient_ids: list[int], at: datetime
+    ) -> None:
+        """Заменить набор получателей (используется тестами/админ-откатом)."""
+        with self.tx() as c:
+            c.execute("DELETE FROM name_request_recipients WHERE request_id=?", (request_id,))
+            c.executemany(
+                """INSERT INTO name_request_recipients
+                       (request_id, user_id, state, updated_at)
+                   VALUES(?,?,'waiting',?)""",
+                [(request_id, uid, iso(at)) for uid in recipient_ids],
+            )
+
+    def list_recipients(self, request_id: int) -> list[dict]:
+        """Строки получателей {request_id, user_id, message_id, state, updated_at}."""
+        rows = self.conn.execute(
+            "SELECT * FROM name_request_recipients WHERE request_id=? ORDER BY user_id",
+            (request_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_recipient(
+        self,
+        request_id: int,
+        user_id: int,
+        state: str | None = None,
+        message_id: int | None | bool = False,
+        at: datetime | None = None,
+    ) -> None:
+        """Обновить получателя: state и/или message_id.
+
+        message_id=False — «не менять» (по умолчанию), None — записать NULL,
+        число — записать конкретный id сообщения. state — строка
+        RecipientState ('waiting'|'answered'|'closed') или None («не менять»).
+        """
+        sets, vals = [], []
+        if state is not None:
+            sets.append("state=?")
+            vals.append(state)
+        if message_id is not False:
+            sets.append("message_id=?")
+            vals.append(message_id)
+        if not sets:
+            return
+        sets.append("updated_at=?")
+        vals.append(iso(at) if at else utcnow_iso())
+        vals.extend([request_id, user_id])
+        with self.tx() as c:
+            c.execute(
+                f"""UPDATE name_request_recipients SET {", ".join(sets)}
+                    WHERE request_id=? AND user_id=?""",
+                vals,
+            )
+
+    def try_resolve_request(
+        self,
+        request_id: int,
+        state: RequestState,
+        resolution_user_id: int | None,
+        at: datetime,
+    ) -> bool:
+        """Атомарно закрыть запрос из OPEN: первый окончательный ответ принимается
+        единственным (UX v2 §29.4).
+
+        BEGIN IMMEDIATE + UPDATE ... WHERE state='open': гонка двух одновременных
+        ответов даёт ровно один переход. True — этот вызов выиграл; False —
+        запрос уже закрыт, данные не меняются. Ответивший получатель получает
+        state='answered', остальные waiting-получатели — 'closed' (кнопки
+        отозваны на уровне данных ещё до Telegram-удаления).
+        """
+        with self.tx() as c:  # BEGIN IMMEDIATE
+            cur = c.execute(
+                """UPDATE name_requests
+                   SET state=?, resolution_user_id=?, resolved_at=?
+                   WHERE id=? AND state='open'""",
+                (state.value, resolution_user_id, iso(at), request_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            if resolution_user_id is not None:
+                c.execute(
+                    """UPDATE name_request_recipients SET state='answered', updated_at=?
+                       WHERE request_id=? AND user_id=?""",
+                    (iso(at), request_id, resolution_user_id),
+                )
+            c.execute(
+                """UPDATE name_request_recipients SET state='closed', updated_at=?
+                   WHERE request_id=? AND state='waiting'""",
+                (iso(at), request_id),
+            )
+            return True
+
+    def reopen_request(self, request_id: int, at: datetime) -> None:
+        """Вернуть запрос в open (админ-откат; в обычном потоке не используется)."""
+        with self.tx() as c:
+            c.execute(
+                "UPDATE name_requests SET state='open', resolved_at=NULL WHERE id=?",
+                (request_id,),
+            )
+
+    def expire_open_requests(self, session_id: int, at: datetime) -> int:
+        """Все open-запросы сессии -> expired; waiting-получатели -> closed.
+
+        RESOLVED/USERNAME не трогает. Возвращает число закрытых запросов.
+        """
+        with self.tx() as c:
+            cur = c.execute(
+                """UPDATE name_requests SET state='expired', resolved_at=?
+                   WHERE session_id=? AND state='open'""",
+                (iso(at), session_id),
+            )
+            n = cur.rowcount
+            c.execute(
+                """UPDATE name_request_recipients SET state='closed', updated_at=?
+                   WHERE state='waiting' AND request_id IN (
+                       SELECT id FROM name_requests WHERE session_id=?
+                   )""",
+                (iso(at), session_id),
+            )
+            return n
+
+    def list_open_requests_for(self, user_id: int) -> list[NameRequest]:
+        """Очередь пользователя: запросы в state='open', где его строка waiting."""
+        rows = self.conn.execute(
+            """SELECT nr.* FROM name_requests nr
+               JOIN name_request_recipients rc ON rc.request_id = nr.id
+               WHERE nr.state='open' AND rc.user_id=? AND rc.state='waiting'
+               ORDER BY nr.id""",
+            (user_id,),
+        ).fetchall()
+        return [self._nr_from_row(r) for r in rows]
+
+    def link_questions_to_request(self, question_ids: list[int], request_id: int) -> None:
+        """Привязать вопросы к запросу распознавания (questions.name_request_id)."""
+        if not question_ids:
+            return
+        with self.tx() as c:
+            placeholders = ", ".join("?" for _ in question_ids)
+            c.execute(
+                f"UPDATE questions SET name_request_id=? WHERE id IN ({placeholders})",
+                (request_id, *question_ids),
+            )
+
+    def list_questions_by_request(self, request_id: int) -> list[Question]:
+        rows = self.conn.execute(
+            "SELECT * FROM questions WHERE name_request_id=? ORDER BY local_no",
+            (request_id,),
+        ).fetchall()
+        return [self._q_from_row(r) for r in rows]
+
+    # ==== ожидающие username («никого из списка», UX v2 §29.3) ====
+    def add_pending_username(
+        self,
+        session_id: int,
+        norm_username: str,
+        raw_name: str,
+        at: datetime,
+        request_id: int | None = None,
+    ) -> int:
+        """Сохранить username как ожидающий идентификацию (без создания ACTIVE).
+
+        username хранится нормализованным (см. normalize_username).
+        """
+        norm = normalize_username(norm_username) or norm_username.strip().lower()
+        with self.tx() as c:
+            cur = c.execute(
+                """INSERT INTO pending_usernames(session_id, request_id, norm_username,
+                       raw_name, created_at)
+                   VALUES(?,?,?,?,?)""",
+                (session_id, request_id, norm, raw_name, iso(at)),
+            )
+            return int(cur.lastrowid)
+
+    def list_pending_usernames(self, session_id: int | None = None) -> list[dict]:
+        if session_id is None:
+            rows = self.conn.execute("SELECT * FROM pending_usernames ORDER BY id").fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM pending_usernames WHERE session_id=? ORDER BY id",
+                (session_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def find_pending_username(self, norm_username: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM pending_usernames WHERE norm_username=? ORDER BY id DESC LIMIT 1",
+            (norm_username,),
+        ).fetchone()
+        return dict(row) if row else None
+
     @staticmethod
     def _member_from_row(r: sqlite3.Row) -> Member:
+        keys = set(r.keys())
+        raw_state = r["membership_state"] if "membership_state" in keys else None
+        try:
+            state = MembershipState(raw_state) if raw_state else MembershipState.ACTIVE
+        except ValueError:
+            state = MembershipState.ACTIVE
         return Member(
             tg_user_id=r["tg_user_id"],
             display_name=r["display_name"],
@@ -357,6 +788,7 @@ class Repo:
             can_dm=bool(r["can_dm"]),
             registered_at=parse_iso(r["registered_at"]),
             updated_at=parse_iso(r["updated_at"]),
+            membership_state=state,
         )
 
     # ==== сессии ====
@@ -613,6 +1045,7 @@ class Repo:
             answered_at=parse_iso(r["answered_at"]),
             version=r["version"],
             forward_history=hist,
+            name_request_id=r["name_request_id"],
             created_at=parse_iso(r["created_at"]),
         )
 
@@ -635,6 +1068,7 @@ class Repo:
             "answered_at",
             "forward_history",
             "source_text",
+            "name_request_id",
         }
         sets = []
         vals = []
@@ -710,6 +1144,16 @@ class Repo:
                     utcnow_iso(),
                 ),
             )
+
+    def bump_screen_version(self, user_id: int) -> int:
+        """Версия экрана: прочитать screen JSON, увеличить поле 'v' (или 1) и
+        вернуть новую. Сохранение (set_ui_state) делает вызывающий."""
+        screen = self.get_ui_state(user_id).get("screen") or {}
+        try:
+            v = int(screen.get("v", 0))
+        except (TypeError, ValueError):
+            v = 0
+        return v + 1
 
     # ==== доставка опросов ====
     def upsert_poll_delivery(

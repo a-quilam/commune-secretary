@@ -67,6 +67,51 @@ class SessionState(StrEnum):
     CLOSED_NO_PROTOCOL = "closed_no_protocol"  # дедлайн, протокола не было
 
 
+class MembershipState(StrEnum):
+    """Состояние членства (UX v2 §8.1).
+
+    ACTIVE — одобрен, участвует в распознавании имён и опросах;
+    PENDING — добавлен по username, личность не привязана к Telegram ID;
+    ARCHIVED — исключён из текущих операций, исторические записи сохранены.
+    """
+
+    ACTIVE = "active"
+    PENDING = "pending"
+    ARCHIVED = "archived"
+
+
+# ==== Запросы распознавания имён (UX v2, UI-17) ====
+class RequestState(StrEnum):
+    """Состояние запроса «Кто это?»."""
+
+    OPEN = "open"  # опрос идёт, ответы принимаются
+    RESOLVED = "resolved"  # выбран конкретный участник
+    USERNAME = "username"  # ожидается/получен username («никого из списка»)
+    EXPIRED = "expired"  # дедлайн, никто не ответил
+
+
+class RecipientState(StrEnum):
+    """Состояние конкретного получателя запроса."""
+
+    WAITING = "waiting"  # кнопки активны, ждём ответ
+    ANSWERED = "answered"  # этот получатель ответил (первым)
+    CLOSED = "closed"  # запрос закрыт, кнопки отозваны
+
+
+@dataclass
+class NameRequest:
+    """Запрос распознавания неизвестного имени в рамках сессии."""
+
+    id: int
+    session_id: int
+    norm_name: str  # нормализованное имя (lower, ё->е)
+    raw_name: str  # исходное имя из протокола — дословно
+    state: RequestState = RequestState.OPEN
+    resolution_user_id: int | None = None  # выбранный участник (или None)
+    created_at: datetime | None = None
+    resolved_at: datetime | None = None
+
+
 # ==== Участники ====
 @dataclass
 class Member:
@@ -78,6 +123,7 @@ class Member:
     can_dm: bool = False  # мы хоть раз успешно отправили личное сообщение
     registered_at: datetime | None = None
     updated_at: datetime | None = None
+    membership_state: MembershipState = MembershipState.ACTIVE
 
     def all_names(self) -> list[str]:
         names = [self.display_name]
@@ -159,6 +205,7 @@ class Question:
     answered_at: datetime | None = None
     version: int = 1  # растёт при каждом изменении — защита устаревших кнопок
     forward_history: list[ForwardEvent] = field(default_factory=list)
+    name_request_id: int | None = None  # запрос распознавания имени (UI-17)
     created_at: datetime | None = None
 
     def last_addressee(self) -> str:
@@ -215,6 +262,8 @@ class CallbackParseError(ValueError):
 
 _CB_SIMPLE = re.compile(r"^(mn|rf|hp|qs|nme)$")
 _CB_Q = re.compile(r"^q(\d+):(\d+):([a-z]{2})(?::([-\w]+))?$")
+_CB_REQUEST = re.compile(r"^r(\d+):([a-z]{2})(?::?([-\w]+))?$")
+_CB_ADMIN = re.compile(r"^a([a-z])(?::?([-\w]+))?$")
 
 STATUS_CODES = {
     "d": Status.DONE,
@@ -222,13 +271,21 @@ STATUS_CODES = {
     "u": Status.UNCHANGED,
     "b": Status.BLOCKED,
     "r": Status.NEEDS_DECISION,
+    "w": Status.DISCUSSION,  # «🗣 Нужно обсудить» (контракт уточнит пакет C)
     "nt": "not_task",
 }
-CODE_OF = {v: k for k, v in STATUS_CODES.items() if not isinstance(v, str)}
+# Status — StrEnum (isinstance str), поэтому фильтр по isinstance(v, Status),
+# а не по "не строка": иначе CODE_OF остаётся пустым.
+CODE_OF = {v: k for k, v in STATUS_CODES.items() if isinstance(v, Status)}
 
 
 def cb_status(status: Status) -> str:
     return CODE_OF[status]
+
+
+_REQUEST_ACTIONS = {"pk", "nk", "nn", "pg"}  # известный | не знаю | никого | страница
+# меню, страница, карточка, архив, restore, add, список, стр., назад
+_ADMIN_ACTIONS = set("mpcxrdlgab")
 
 
 def decode_cb(data: str) -> dict:
@@ -236,12 +293,28 @@ def decode_cb(data: str) -> dict:
 
     mn|rf|hp|qs|nme                 — простые экраны
     q<qid>:<ver>:<act>[:<arg>]      — действия над вопросом:
-        st:<d|i|u|b|r>  статус
+        st:<d|i|u|b|r|w> статус
         nt              — «это не задача»
         cm              — режим комментария
         fw:<page>       — список участников для передачи
         to:<user_id>    — передать участнику
         nx | pv         — следующий/предыдущий вопрос
+        op              — открыть вопрос (только чтение)
+    r<rid>:<act>[:<arg>]            — действия над запросом распознавания:
+        pk:<user_id>    — «это <имя>» (выбор известного)
+        nk              — «не знаю»
+        nn              — «никого из списка»
+        pg:<page>       — страница списка кандидатов
+    a<act>[:<arg>]                  — админ-действия:
+        m               — открыть админку
+        p:<page>        — страница списка участников
+        c:<uid>         — карточка участника
+        x:<uid>         — архивировать
+        r:<uid>         — восстановить
+        d               — экран добавления
+        l               — список архива
+        g:<page>        — страница архива
+        b               — назад
     """
     m = _CB_SIMPLE.match(data)
     if m:
@@ -255,6 +328,18 @@ def decode_cb(data: str) -> dict:
             "action": m.group(3),
             "arg": arg,
         }
+    m = _CB_REQUEST.match(data)
+    if m:
+        act = m.group(2)
+        if act not in _REQUEST_ACTIONS:
+            raise CallbackParseError(f"неизвестное действие запроса: {data!r}")
+        return {"request": int(m.group(1)), "action": act, "arg": m.group(3)}
+    m = _CB_ADMIN.match(data)
+    if m:
+        act = m.group(1)
+        if act not in _ADMIN_ACTIONS:
+            raise CallbackParseError(f"неизвестное админ-действие: {data!r}")
+        return {"admin": act, "arg": m.group(2)}
     raise CallbackParseError(f"неизвестный callback_data: {data!r}")
 
 
@@ -265,3 +350,41 @@ def encode_q(qid: int, ver: int, action: str, arg: str | None = None) -> str:
     if len(base) > 64:
         raise ValueError(f"callback_data длиннее 64 байт: {base}")
     return base
+
+
+def encode_request(rid: int, action: str, arg: str | None = None) -> str:
+    """callback_data действия над запросом распознавания: r<rid>:<act>[:<arg>]."""
+    base = f"r{rid}:{action}"
+    if arg is not None:
+        base += f":{arg}"
+    if len(base) > 64:
+        raise ValueError(f"callback_data длиннее 64 байт: {base}")
+    return base
+
+
+def encode_admin(act: str, arg: str | int | None = None) -> str:
+    """callback_data админ-действия: a<act> или a<act>:<arg>.
+
+    Примеры: encode_admin('m') == 'am'; encode_admin('x', 5001) == 'ax:5001'.
+    Обе формы ('ax5001' и 'ax:5001') decode_cb разбирает одинаково.
+    """
+    base = f"a{act}"
+    if arg is not None:
+        base += f":{arg}"
+    if len(base) > 64:
+        raise ValueError(f"callback_data длиннее 64 байт: {base}")
+    return base
+
+
+def normalize_username(s: str | None) -> str | None:
+    """Нормализация username для поиска: strip, без ведущего @, lower.
+
+    Пустое/None -> None. Для отображения показывать @username как есть.
+    """
+    if not s:
+        return None
+    s = s.strip()
+    if s.startswith("@"):
+        s = s[1:]
+    s = s.lower()
+    return s or None

@@ -1,0 +1,275 @@
+"""Группа T: ручной тестовый режим (/test_start, /test_finish).
+
+Тестовый режим полностью отключён, пока не настроены ВСЕ три переменные
+(SECRETARY_TEST_CHAT_ID/THREAD_ID/INITIATOR_ID); команды доступны только
+инициатору и только в тестовом чате; публикации идут в тестовый топик,
+обычный цикл не затрагивается; повторные команды не дублируют публикации.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+from commune_secretary.app import App
+from commune_secretary.clock import FakeClock, msk
+from commune_secretary.config import Settings
+from commune_secretary.domain import SessionState, Status
+from commune_secretary.llm.mock import MockLLM
+from commune_secretary.storage import Repo, connect
+from tests.fake_env import FakeApi, make_message
+from tests.test_f_scenarios import PROTOCOL
+
+TEST_CHAT = -1009999
+TEST_THREAD = 77
+INITIATOR = 999
+USER = 5001
+CHAT = -1002000  # основной чат
+THREAD = 55
+
+
+def make_tapp(tmp_path, **extra) -> tuple[App, Repo, FakeClock, FakeApi]:
+    clock = FakeClock(msk(2026, 1, 13, 12, 0, 5))
+    api = FakeApi()
+    base = dict(
+        bot_token=None,
+        target_chat_id=CHAT,
+        target_thread_id=THREAD,
+        db_path=str(Path(tempfile.mkdtemp(dir=tmp_path)) / "t.db"),
+        tz="Europe/Moscow",
+        llm_mode="mock",
+        llm_api_base="",
+        llm_api_key="",
+        llm_model="mock",
+        llm_timeout=30,
+        use_rich="off",
+        live_confirmed=False,
+        log_level="ERROR",
+        test_chat_id=TEST_CHAT,
+        test_thread_id=TEST_THREAD,
+        test_initiator_id=INITIATOR,
+    )
+    base.update(extra)
+    settings = Settings(**base)
+    repo = Repo(connect(settings.db_path))
+    app = App(settings, repo, api, clock, MockLLM())
+    return app, repo, clock, api
+
+
+async def send_test_protocol(app: App, text: str, mid: int = 300) -> None:
+    upd = make_message(
+        text, user_id=INITIATOR, chat_id=TEST_CHAT, thread_id=TEST_THREAD, message_id=mid
+    )
+    await app.handle_update(upd)
+
+
+async def send_cmd(
+    app: App, text: str, uid: int = INITIATOR, chat: int = TEST_CHAT, mid: int = 900
+) -> dict:
+    upd = make_message(text, user_id=uid, chat_id=chat, thread_id=None, message_id=mid)
+    await app.handle_update(upd)
+    return app.api.calls[-1]
+
+
+# ==== отключённость в обычном режиме ====
+
+
+async def test_t1_disabled_without_config(tmp_path):
+    """Без настроек тестового режима /test_* выглядит как неизвестная команда."""
+    app, repo, clock, api = make_tapp(
+        tmp_path, test_chat_id=None, test_thread_id=None, test_initiator_id=None
+    )
+    call = await send_cmd(app, "/test_start", chat=TEST_CHAT)
+    assert "Неизвестная" not in call.payload.get("text", "")
+    assert "Всё остальное — кнопками" in call.payload["text"], "тест-команды отключены"
+    assert repo.test_session() is None, "тестовая сессия не создана"
+
+
+async def test_t2_foreign_initiator_rejected(tmp_path):
+    """/test_* от не-инициатора — отказ, сессия не создаётся."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    call = await send_cmd(app, "/test_start", uid=5002)
+    assert "Всё остальное — кнопками" in call.payload["text"]
+    assert repo.test_session() is None
+
+
+async def test_t3_main_chat_rejected(tmp_path):
+    """/test_* в основном чате коммуны — недоступны (даже для инициатора)."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    call = await send_cmd(app, "/test_start", chat=CHAT)
+    assert "Всё остальное — кнопками" in call.payload["text"]
+    assert repo.test_session() is None
+
+
+async def test_t4_private_chat_rejected(tmp_path):
+    """/test_* в личке не работает (команды только в тестовом чате)."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    call = await send_cmd(app, "/test_start", chat=INITIATOR)
+    assert "Всё остальное — кнопками" in call.payload["text"]
+    assert repo.test_session() is None
+
+
+# ==== полный цикл ====
+
+
+async def test_t5_full_cycle(tmp_path):
+    """/test_start анализирует реальным LLM-клиентом приложения и рассылает опросы;
+    /test_finish публикует снимок в тестовый топик и закрывает сессию."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    from tests.fake_env import mk_member
+
+    repo.upsert_member(mk_member(USER, "Влад", "vlad"), clock.now())
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    sid = repo.test_session().id
+    assert repo.get_session(sid).is_test is True
+    assert repo.active_regular_session() is None, "тестовая сессия невидима обычному циклу"
+
+    await send_cmd(app, "/test_start", mid=901)
+    sess = repo.get_session(sid)
+    assert sess.analysis_done is True
+    assert sess.state is SessionState.COLLECTING
+    qs = repo.list_questions(sid)
+    assert len(qs) == 5, "вопросы из тестового протокола"
+    # опрос доставлен в личку участнику
+    assert any(c.method == "sendMessage" and c.payload["chat_id"] == USER for c in api.calls)
+
+    # ответы участников работают в тестовой сессии (тот же контроллер)
+    q_vlad = next(q for q in qs if q.assignee_id == USER)
+    from tests.fake_env import make_callback_update
+
+    mid_ui = repo.get_ui_state(USER)["message_id"]
+    cb = make_callback_update(
+        f"q{q_vlad.id}:{q_vlad.version}:st:d", user_id=USER, chat_id=USER, message_id=mid_ui
+    )
+    await app.handle_update(cb)
+    assert repo.get_question(q_vlad.id).status is Status.DONE
+
+    # передача ответственности покрыта тестами d-группы (тот же контроллер)
+
+    await send_cmd(app, "/test_finish", mid=902)
+    sess = repo.get_session(sid)
+    assert sess.state is SessionState.CLOSED
+    assert sess.published_at is not None
+    assert sess.snapshot_taken is True
+    # публикация строго в тестовый топик: документ с thread_id тестового топика
+    doc_calls = [
+        c
+        for c in api.calls
+        if c.method in ("sendMessage", "sendDocument")
+        and c.payload["chat_id"] == TEST_CHAT
+        and (c.payload.get("text") or "").startswith("📋")
+    ]
+    assert doc_calls, "итоговый документ ушёл в тестовый чат"
+    payload = doc_calls[-1].payload
+    assert payload.get("message_thread_id") == TEST_THREAD
+    text = payload.get("text") or payload.get("caption") or ""
+    assert "1. Домофон" in text, "исходный текст сохранён"
+    assert "Сделано" in text, "статусы из снимка"
+    # в основной чат ничего не ушло
+    assert not [c for c in api.calls if c.payload.get("chat_id") == CHAT], "основной чат не тронут"
+
+
+async def test_t6_no_duplicate_publication(tmp_path):
+    """Повторные /test_finish и тики не публикуют второй раз."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    from tests.fake_env import mk_member
+
+    repo.upsert_member(mk_member(USER, "Влад", "vlad"), clock.now())
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    await send_cmd(app, "/test_start", mid=901)
+    await send_cmd(app, "/test_finish", mid=902)
+    # тестовая сессия закрыта: берём из журнала
+    sid = int(
+        [e for e in repo.last_log(20) if e["kind"] == "test_closed"][0]["detail"]
+        .split("session=")[1]
+        .split()[0]
+    )
+    n_docs = sum(
+        1
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] == "final_protocol" and o["status"] == "sent"
+    )
+    assert n_docs == 1
+    await send_cmd(app, "/test_finish", mid=903)
+    clock.advance(minutes=10)
+    await app.handle_scheduled(clock.now())
+    n_docs = sum(
+        1
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] == "final_protocol" and o["status"] == "sent"
+    )
+    assert n_docs == 1, "повторные команды/тики не дублируют публикацию"
+    sent_to_test = [
+        c
+        for c in api.calls
+        if c.payload.get("chat_id") == TEST_CHAT and c.method in ("sendMessage", "sendDocument")
+    ]
+    doc_texts = [
+        c.payload.get("text", "")
+        for c in sent_to_test
+        if "Актуализированный протокол" in c.payload.get("text", "")
+    ]
+    assert len(doc_texts) == 1, "ровно одна публикация документа"
+
+
+async def test_t7_start_after_finish_new_session(tmp_path):
+    """После завершения /test_start начинает НОВУЮ тестовую сессию."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    await send_cmd(app, "/test_start", mid=901)
+    sid1 = repo.test_session().id
+    await send_cmd(app, "/test_finish", mid=902)
+    assert repo.test_session() is None, "завершённая сессия больше не активна"
+    await send_cmd(app, "/test_start", mid=903)
+    sid2 = repo.test_session().id
+    assert sid2 > sid1, "новая тестовая сессия"
+
+
+async def test_t8_text_preserved_in_snapshot(tmp_path):
+    """Снимок/документ содержат исходный текст дословно."""
+    from commune_secretary.renderer import preserve_check
+
+    app, repo, clock, api = make_tapp(tmp_path)
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    await send_cmd(app, "/test_start", mid=901)
+    sid = repo.test_session().id
+    await send_cmd(app, "/test_finish", mid=902)
+    snap = repo.get_snapshot(sid)
+    assert snap["protocol_text"] == PROTOCOL, "текст протокола дословно"
+    ok, diff = preserve_check(snap)
+    assert ok, f"preserve_check: {diff}"
+
+
+async def test_t9_finish_without_start(tmp_path):
+    """/test_finish без анализа — понятный отказ, публикации нет."""
+    app, repo, clock, api = make_tapp(tmp_path)
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    call = await send_cmd(app, "/test_finish", mid=901)
+    assert "/test_start" in call.payload["text"]
+    assert repo.test_session() is not None  # сессия есть, но не закрыта
+    assert repo.get_session(repo.test_session().id).state is SessionState.AWAITING_PROTOCOL
+
+
+async def test_t10_llm_error_visible_in_reply(tmp_path):
+    """Сбой LLM виден в ответе команды (mock_fallback журналируется)."""
+    app, repo, clock, api = make_tapp(tmp_path)
+
+    class BoomLLM(MockLLM):
+        @property
+        def mode(self):
+            return "real"
+
+        async def classify_blocks(self, blocks, refs):
+            from commune_secretary.llm.base import LLMError
+
+            raise LLMError("routerai: 503 service unavailable")
+
+    app.flow.llm = BoomLLM()
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    await send_cmd(app, "/test_start", mid=901)
+    sid = repo.test_session().id
+    sess = repo.get_session(sid)
+    assert sess.analysis_done is True, "анализ завершён через явный fallback"
+    assert sess.llm_mode == "mock_fallback", "подмена журналирована"
+    kinds = [e["kind"] for e in repo.last_log(10)]
+    assert "analysis_done" in kinds

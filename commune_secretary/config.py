@@ -69,6 +69,20 @@ class Settings:
     use_rich: str  # auto | off | on
     live_confirmed: bool
     log_level: str
+    # Тестовый режим (ручная проверка полного цикла): отдельный чат/топик и
+    # единственный инициатор. Пустые значения — команды /test_* отключены.
+    test_chat_id: int | None = None
+    test_thread_id: int | None = None
+    test_initiator_id: int | None = None
+
+    @property
+    def test_mode_enabled(self) -> bool:
+        """Тестовый режим активен, только если настроены ВСЕ три переменные."""
+        return (
+            self.test_chat_id is not None
+            and self.test_thread_id is not None
+            and self.test_initiator_id is not None
+        )
 
     @classmethod
     def from_env(cls, env: dict | None = None, dotenv: bool = True) -> Settings:
@@ -99,6 +113,9 @@ class Settings:
             use_rich=use_rich,
             live_confirmed=(e.get("SECRETARY_LIVE") or "").strip().lower() == "yes",
             log_level=e.get("SECRETARY_LOG_LEVEL") or "INFO",
+            test_chat_id=_to_int(e, "SECRETARY_TEST_CHAT_ID"),
+            test_thread_id=_to_int(e, "SECRETARY_TEST_THREAD_ID"),
+            test_initiator_id=_to_int(e, "SECRETARY_TEST_INITIATOR_ID"),
         )
 
     @property

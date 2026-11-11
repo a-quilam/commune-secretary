@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     reminder_sent INTEGER NOT NULL DEFAULT 0,
     analysis_done INTEGER NOT NULL DEFAULT 0,
     snapshot_taken INTEGER NOT NULL DEFAULT 0,
+    is_test INTEGER NOT NULL DEFAULT 0,
     published_at TEXT,
     closed_at TEXT,
     protocol_message_id INTEGER,
@@ -302,12 +303,18 @@ class Repo:
 
     # ==== сессии ====
     def create_session(
-        self, cycle_start: datetime, cycle_end: datetime, state: SessionState, at: datetime
+        self,
+        cycle_start: datetime,
+        cycle_end: datetime,
+        state: SessionState,
+        at: datetime,
+        is_test: bool = False,
     ) -> Session:
         with self.tx() as c:
             cur = c.execute(
-                """INSERT INTO sessions(cycle_start, cycle_end, state, created_at) VALUES(?,?,?,?)""",
-                (iso(cycle_start), iso(cycle_end), state.value, iso(at)),
+                """INSERT INTO sessions(cycle_start, cycle_end, state, is_test, created_at)
+                   VALUES(?,?,?,?,?)""",
+                (iso(cycle_start), iso(cycle_end), state.value, 1 if is_test else 0, iso(at)),
             )
             return self.get_session(cur.lastrowid)  # type: ignore[return-value]
 
@@ -323,8 +330,23 @@ class Repo:
         return self._session_from_row(row) if row else None
 
     def active_session(self) -> Session | None:
+        """Активная сессия для КОНТРОЛЛЕРА (включая тестовую: кнопки работают одинаково)."""
         row = self.conn.execute(
             "SELECT * FROM sessions WHERE state IN ('awaiting_protocol','collecting') ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return self._session_from_row(row) if row else None
+
+    def active_regular_session(self) -> Session | None:
+        """Активная сессия недельного цикла: тестовые (is_test=1) невидимы."""
+        row = self.conn.execute(
+            "SELECT * FROM sessions WHERE state IN ('awaiting_protocol','collecting') AND is_test=0 ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return self._session_from_row(row) if row else None
+
+    def test_session(self) -> Session | None:
+        """Активная тестовая сессия (is_test=1), отдельно от обычного цикла."""
+        row = self.conn.execute(
+            "SELECT * FROM sessions WHERE state IN ('awaiting_protocol','collecting') AND is_test=1 ORDER BY id DESC LIMIT 1"
         ).fetchone()
         return self._session_from_row(row) if row else None
 
@@ -364,6 +386,7 @@ class Repo:
             reminder_sent=bool(r["reminder_sent"]),
             analysis_done=bool(r["analysis_done"]),
             snapshot_taken=bool(r["snapshot_taken"]),
+            is_test=bool(r["is_test"]),
             published_at=parse_iso(r["published_at"]),
             closed_at=parse_iso(r["closed_at"]),
             protocol_message_id=r["protocol_message_id"],

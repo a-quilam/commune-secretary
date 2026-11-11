@@ -118,7 +118,7 @@ class App:
             log.exception("очистка старых сессий не удалась")
 
     def _purge_old_sessions(self) -> None:
-        s = self.repo.active_session()
+        s = self.repo.active_regular_session()
         if s is None:
             return
         # чистим только когда начался новый цикл (старая сессия закрыта)
@@ -164,6 +164,18 @@ class App:
             await self._handle_private(msg, chat_id, user, edited)
             return
 
+        # ==== тестовый режим: отдельный чат/топик, команды инициатора ====
+        if self.settings.test_mode_enabled and chat_id == self.settings.test_chat_id:
+            if not edited:
+                await self._handle_test_chat(msg, chat_id, user)
+            return
+        # /test_* вне тестового режима/чата — как неизвестная команда (не молчание)
+        if (msg.get("text") or "").startswith("/test_"):
+            await self.api.send_message(
+                chat_id, "Команды: /start — регистрация. Всё остальное — кнопками."
+            )
+            return
+
         from .ingest import target_filter
 
         if not target_filter(
@@ -173,7 +185,7 @@ class App:
             self.settings.target_thread_id,
         ):
             return  # чужой чат/топик: не сохраняем
-        session = self.repo.active_session()
+        session = self.repo.active_regular_session()
         if session is None:
             return  # вне сессии бот не наблюдает
         if self.bot_id is None:
@@ -200,6 +212,41 @@ class App:
                 return not self.repo.get_session(session.id).analysis_done
         return False
 
+    async def _handle_test_chat(self, msg: dict, chat_id: int, user: dict) -> None:
+        """Сообщения в тестовом чате: приём протокола + команды инициатора.
+
+        Тестовый топик полностью изолирован от основного: протоколы тестового
+        чата сохраняются только в тестовую сессию, публикации идут туда же.
+        """
+        text = msg.get("text") or msg.get("caption") or ""
+        user_id = user.get("id")
+
+        # команды инициатора — только в тестовом чате и только ему
+        if text.startswith("/test_") and user_id == self.settings.test_initiator_id:
+            await self._handle_test_command(text, chat_id, user_id)
+            return
+        # посторонний / чужие команды в тестовом чате — стандартный ответ
+        if text.startswith("/"):
+            await self.api.send_message(
+                chat_id, "Команды: /start — регистрация. Всё остальное — кнопками."
+            )
+            return
+
+        # протокол: только тестовый топик
+        msg_thread = msg.get("message_thread_id")
+        if self.settings.test_thread_id is not None and msg_thread != self.settings.test_thread_id:
+            return
+        if self.bot_id is None:
+            self.bot_id = (await self.api.get_me())["id"]
+        from .ingest import score_protocol
+        from .tg.normalize import message_to_source
+
+        source = message_to_source(msg, self.bot_id)
+        score, _reasons = score_protocol(source)
+        session = await self.flow.test_ensure_session(self.clock.now())
+        self.repo.upsert_protocol_message(session.id, source, score, self.clock.now())
+        self.repo.log("test_protocol_stored", f"session={session.id} score={score:.2f}")
+
     async def _handle_private(self, msg: dict, chat_id: int, user: dict, edited: bool) -> None:
         if edited:
             return  # правки в личке не меняют ответы
@@ -215,6 +262,9 @@ class App:
                 chat_id, screen, user_id, state={"s": "welcome"}, edit_message_id=prev_mid
             )
             await self._check_membership(user_id)
+            return
+        if text.startswith("/test_"):
+            await self._handle_test_command(text, chat_id, user_id)
             return
         if text.startswith("/"):
             await self.api.send_message(
@@ -266,6 +316,32 @@ class App:
     async def _apply_text_result(self, user_id, chat_id, result, user_msg_id) -> None:
         # контроллер сам редактирует экран и удаляет ввод через порт
         return
+
+    # ==== ручной тестовый режим ====
+    async def _handle_test_command(self, text: str, chat_id: int, user_id: int | None) -> None:
+        """/test_start и /test_finish: только настроенный тестовый чат + инициатор.
+
+        При выключенном тестовом режиме команда выглядит как неизвестная —
+        в обычном чате коммуны она недоступна вовсе.
+        """
+        s = self.settings
+        if not s.test_mode_enabled or chat_id != s.test_chat_id or user_id != s.test_initiator_id:
+            await self.api.send_message(
+                chat_id, "Команды: /start — регистрация. Всё остальное — кнопками."
+            )
+            return
+        cmd = text.split()[0].split("@")[0].lower()
+        try:
+            if cmd == "/test_start":
+                reply = await self.flow.test_start(user_id, self.clock.now())
+            elif cmd == "/test_finish":
+                reply = await self.flow.test_finish(user_id, self.clock.now())
+            else:
+                reply = "Неизвестная тестовая команда. Доступны: /test_start, /test_finish"
+        except Exception as exc:
+            log.exception("тестовая команда %s не удалась", cmd)
+            reply = f"Ошибка тестовой команды: {exc}"
+        await self.api.send_message(chat_id, reply)
 
     async def _send_screen(
         self,
@@ -320,7 +396,7 @@ class App:
             log.info("не удалось проверить членство %s: %s", user_id, exc)
 
     def _active_session_id(self) -> int | None:
-        s = self.repo.active_session()
+        s = self.repo.active_regular_session()
         return s.id if s else None
 
 

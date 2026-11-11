@@ -182,6 +182,7 @@ class Session:
     reminder_sent: bool = False
     analysis_done: bool = False
     snapshot_taken: bool = False
+    is_test: bool = False
     published_at: datetime | None = None
     closed_at: datetime | None = None
     protocol_message_id: int | None = None

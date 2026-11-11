@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .clock import CycleBounds, compute_cycle
 from .config import Settings
@@ -75,7 +75,7 @@ class SessionFlow:
 
     async def _close_stale(self, now: datetime) -> None:
         """Сессии, чей дедлайн прошёл (например, после перезапуска)."""
-        s = self.repo.active_session()
+        s = self.repo.active_regular_session()
         if s is not None and now >= s.cycle_end:
             await self._close_and_publish(s, now)
 
@@ -431,7 +431,7 @@ class SessionFlow:
         """Удаляет содержимое закрытых сессий (все доставки подтверждены). Возвращает число."""
         purged = 0
         for s_row in self.repo.conn.execute(
-            "SELECT id FROM sessions WHERE id != ? AND state IN ('closed','closed_no_protocol')",
+            "SELECT id FROM sessions WHERE id != ? AND is_test=0 AND state IN ('closed','closed_no_protocol')",
             (keep_session_id,),
         ).fetchall():
             sid = s_row["id"]
@@ -447,6 +447,117 @@ class SessionFlow:
                 c.execute("DELETE FROM sessions WHERE id=?", (sid,))
             purged += 1
         return purged
+
+    # ==== ручной тестовый режим (отдельный чат, команды /test_start /test_finish) ====
+    async def test_ensure_session(self, now: datetime) -> Session:
+        """Активная тестовая сессия; создаётся по команде /test_start.
+
+        Тестовая сессия (is_test=1) невидима обычному циклу (_close_stale,
+        active_regular_session); controller.active_session её видит — кнопки
+        работают в тестовой сессии так же, как в обычной. cycle_end = now+24ч:
+        окно ручного тестирования, до него контроллер принимает ответы.
+        """
+        s = self.repo.test_session()
+        if s is not None:
+            return s
+        start = self.clock.now()
+        end = start + timedelta(hours=24)
+        s = self.repo.create_session(
+            start, end, SessionState.AWAITING_PROTOCOL, start, is_test=True
+        )
+        self.repo.log("test_session_created", f"session={s.id}")
+        return s
+
+    async def test_start(self, initiator_id: int, now: datetime) -> str:
+        """/test_start: анализ последнего тестового протокола + рассылка опросов.
+
+        LLM — тот же, что настроен (реальный RouterAI при real/auto+ключ);
+        при отказе реального LLM включается явный mock_fallback, как в обычном
+        режиме. Повтор команды ничего не меняет (анализ уже выполнен).
+        Возвращает текст для ответа инициатору.
+        """
+        session = await self.test_ensure_session(now)
+        session = self.repo.get_session(session.id) or session
+        candidate = self._protocol_candidate(session)
+        if candidate is None:
+            return (
+                "Тестовый протокол не найден. Пришлите текст протокола "
+                "в тестовый топик и повторите /test_start."
+            )
+        if session.analysis_done:
+            questions = self.repo.list_questions(session.id)
+            return (
+                f"Тестовая сессия #{session.id} уже проанализирована: "
+                f"вопросов {len(questions)}, опросы разосланы. Завершите: /test_finish"
+            )
+        result = await self.run_analysis(session, now)
+        created = result.get("created", 0)
+        return (
+            f"Тест-анализ выполнен: вопросов {created}, модель {result.get('model', '?')}. "
+            "Опросы отправлены зарегистрированным участникам. Завершение: /test_finish"
+        )
+
+    async def test_finish(self, initiator_id: int, now: datetime) -> str:
+        """/test_finish: снимок статусов + публикация в тестовый топик + закрытие.
+
+        Повторный вызов не публикует второй раз (enqueue_final идемпотентен,
+        закрытая сессия не обрабатывается).
+        """
+        session = self.repo.test_session()
+        if session is None:
+            return "Нет активной тестовой сессии. Начните с /test_start."
+        session = self.repo.get_session(session.id) or session
+        if session.state in (SessionState.CLOSED, SessionState.CLOSED_NO_PROTOCOL):
+            return "Тестовая сессия уже завершена."
+        if not session.analysis_done:
+            return "Сначала /test_start — анализ протокола и рассылка опросов."
+
+        from .ingest import select_supplements
+        from .publisher import deliver_one, enqueue_final
+        from .renderer import build_final_document
+
+        candidate = self._protocol_candidate(session)
+        supplements = select_supplements(self.repo.list_protocol_messages(session.id), candidate)
+        questions = self.repo.list_questions(session.id)
+        snap = snapshot_questions(questions, session)
+        snap["supplements"] = supplements
+        if candidate:
+            snap["protocol_text"] = (
+                candidate["payload"].get("text") or candidate["payload"].get("doc_text") or ""
+            )
+            snap["protocol_chat_id"] = candidate["chat_id"]
+            snap["protocol_message_id"] = candidate["message_id"]
+        created = self.repo.save_snapshot(session.id, snap, now)
+        if not created:
+            saved = self.repo.get_snapshot(session.id)
+            if saved is not None:
+                snap = saved
+        self.repo.update_session(session.id, snapshot_taken=True)
+
+        doc = build_final_document(snap)
+        chat_id = self.settings.test_chat_id
+        thread_id = self.settings.test_thread_id
+        enqueue_final(self.repo, session.id, doc)
+        delivered = False
+        for row in self.repo.outbox_by_session(session.id):
+            if row["kind"] != "final_protocol" or row["status"] != "pending":
+                continue
+            # доставляем в тестовый чат: координаты в payload переопределяют основные
+            row = {**row, "payload": {**row["payload"], "chat_id": chat_id, "thread_id": thread_id}}
+            if await deliver_one(
+                self.repo, self.api, row, chat_id, thread_id, self.settings.use_rich
+            ):
+                delivered = True
+        if delivered:
+            self.repo.update_session(session.id, published_at=now)
+        self.repo.update_session(session.id, state=SessionState.CLOSED, closed_at=now)
+        self.repo.log(
+            "test_closed",
+            f"session={session.id} snapshot_created={created} delivered={delivered}",
+        )
+        if not delivered:
+            return "Документ поставлен в очередь, но доставка в тестовый топик не удалась — повторю при следующем тике."
+        return "Тест-публикация выполнена: итоговый протокол отправлен в тестовый топик."
 
 
 def _is_blocked(err: str) -> bool:

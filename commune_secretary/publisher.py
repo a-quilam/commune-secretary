@@ -25,6 +25,8 @@ def enqueue_final(
     Записи 'sent' (уже в Telegram) и 'pending' (ещё не доставлен) блокируют
     создание новой. 'failed' НЕ блокирует: повторная постановка даёт шанс
     доставить протокол после починки (дедуп не теряет документ).
+    Координаты доставки (chat_id/thread_id) — в payload: тестовая сессия
+    публикуется в тестовый чат, обычная — в основной.
     """
     existing = [
         o
@@ -42,12 +44,15 @@ def enqueue_final(
     return repo.enqueue_outbox(session_id, "final_protocol", payload)
 
 
-def enqueue_notice(repo, session_id: int, text: str, kind: str = "notice") -> int | None:
+def enqueue_notice(
+    repo, session_id: int, text: str, kind: str = "notice", chat_id: int | None = None
+) -> int | None:
     """kind='reminder' — напоминание о протоколе; kind='notice' — уведомление.
 
     Дедуп по (session, kind, текст): разные уведомления одной сессии не
     затирают друг друга, но повторный вызов с тем же текстом не создаёт дубль.
-    Записи в статусе 'failed' повтору не мешают.
+    Записи в статусе 'failed' повтору не мешают. chat_id в payload —
+    адрес доставки для нестандартных (тестовых) сессий.
     """
     existing = [
         o
@@ -58,15 +63,26 @@ def enqueue_notice(repo, session_id: int, text: str, kind: str = "notice") -> in
     ]
     if existing:
         return int(existing[0]["id"])
-    return repo.enqueue_outbox(session_id, kind, {"text": text, "kind": kind})
+    payload = {"text": text, "kind": kind}
+    if chat_id is not None:
+        payload["chat_id"] = chat_id
+    return repo.enqueue_outbox(session_id, kind, payload)
 
 
 async def deliver_one(
     repo, api, row: dict, chat_id: int, thread_id: int | None, use_rich: str
 ) -> bool:
-    """Отправить один outbox-элемент. Возвращает True при подтверждённой доставке."""
+    """Отправить один outbox-элемент. Возвращает True при подтверждённой доставке.
+
+    Координаты доставки можно переопределить в payload (chat_id/thread_id):
+    тестовые сессии публикуются в тестовый чат, а не в основной.
+    """
     payload = row["payload"]
     kind = payload.get("kind") or row["kind"]
+    chat_id = int(payload.get("chat_id") or chat_id)
+    thread_id = payload.get("thread_id", thread_id)
+    if thread_id is not None:
+        thread_id = int(thread_id)
     from .tg.rich_adapter import publish as rich_publish
 
     text = payload.get("text") or ""

@@ -10,7 +10,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from tests.fake_env import FakeApi, make_callback_update, make_message
+from tests.fake_env import FakeApi, make_message
 
 from .app import App
 from .clock import FakeClock, msk
@@ -136,7 +136,6 @@ async def run_demo() -> str:
                 say(f"  [{user}] бот: {c.payload['text']}")
 
     for uid, _name, _uname in USERS:
-        mid = repo.get_ui_state(uid)["message_id"]
         mine = [q for q in questions if q.assignee_id == uid and not q.not_task and q.category.value == "task"]
         for i, q in enumerate(mine):
             ver = repo.get_question(q.id).version

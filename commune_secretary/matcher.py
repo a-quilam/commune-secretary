@@ -47,11 +47,30 @@ def _names_of(member: Any) -> list[str]:
     return [n for n in dict.fromkeys(n for n in out if n)]
 
 
+def _eligible(member: Any) -> bool:
+    """Защитный фильтр доступности (UX v2 §28, B05).
+
+    Вызывающий передаёт уже отфильтрованных участников, но если у объекта есть
+    атрибут membership_state и он не ACTIVE — участник пропускается: ARCHIVED и
+    PENDING не участвуют в автоматическом назначении (INV-08, M14).
+    """
+    state = getattr(member, "membership_state", None)
+    if state is None:
+        return True
+    # StrEnum: сравнение работает и со строкой, и с MembershipState
+    return state == "active"
+
+
 def match_name(name: str, members: Sequence[Any]) -> MemberRef | None:
-    """Найти участника по имени. Не найдено — None (никогда не бросает)."""
+    """Найти участника по имени. Не найдено — None (никогда не бросает).
+
+    Участники с membership_state != ACTIVE пропускаются, даже если вызывающий
+    забыл отфильтровать список (защитная проверка, UX v2 §28).
+    """
     n = _norm(name)
     if not n:
         return None
+    members = [m for m in members if _eligible(m)]
     # 1) точное совпадение
     for m in members:
         for cand in _names_of(m):

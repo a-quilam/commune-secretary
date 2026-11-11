@@ -13,7 +13,7 @@ from typing import Any
 
 from commune_secretary.clock import DEFAULT_TZ, FakeClock
 from commune_secretary.domain import Member
-from commune_secretary.storage import Repo, connect
+from commune_secretary.storage import Repo
 
 __all__ = [
     "FakeApi",
@@ -84,6 +84,12 @@ class FakeApi:
 
     def clear_failures(self) -> None:
         self._failures.clear()
+
+    def _maybe_fail(self, method: str) -> None:
+        """Управляемый сбой действует и на прямые вызовы метода, не только через call()."""
+        err = self._failures.pop(method, None)
+        if err:
+            raise err
 
     def messages(self, chat_id: int, method: str | None = None) -> list[SentCall]:
         return [
@@ -169,6 +175,7 @@ class FakeApi:
         parse_mode: str | None = None,
         **extra,
     ) -> dict:
+        self._maybe_fail("sendMessage")
         self._check_kb(reply_markup)
         if len(text) > self.LIMIT_TEXT:
             raise TelegramError(400, "MESSAGE_TOO_LONG")
@@ -191,6 +198,7 @@ class FakeApi:
         parse_mode: str | None = None,
         **extra,
     ) -> dict:
+        self._maybe_fail("editMessageText")
         self._check_kb(reply_markup)
         if len(text) > self.LIMIT_TEXT:
             raise TelegramError(400, "MESSAGE_TOO_LONG")
@@ -214,6 +222,7 @@ class FakeApi:
         message_thread_id: int | None = None,
         **extra,
     ) -> dict:
+        self._maybe_fail("sendDocument")
         if caption and len(caption) > self.LIMIT_CAPTION:
             raise TelegramError(400, "MESSAGE_TOO_LONG")
         mid = self._alloc_id(chat_id)
@@ -230,6 +239,7 @@ class FakeApi:
         )
 
     async def delete_message(self, chat_id: int, message_id: int) -> dict:
+        self._maybe_fail("deleteMessage")
         if (chat_id, message_id) not in self._known_message_texts:
             raise TelegramError(400, "Bad Request: message to delete not found")
         self._known_message_texts.pop((chat_id, message_id))

@@ -1,0 +1,97 @@
+"""Сопоставление имён из LLM-ответа с зарегистрированными участниками.
+
+Нормализация: нижний регистр, «ё»->«е», обрезка пробелов, удаление знаков
+препинания. Совпадение: точное (display_name/all_names) -> префикс (длина ≥3,
+одна строка целиком является началом другой) -> расстояние Левенштейна ≤2
+(для имён длиной ≥4). Работает и с domain.Member (структурная типизация):
+нужны атрибуты display_name/all_names и, для resolve_owner, tg_user_id.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Sequence
+
+from .llm.base import MemberRef
+
+
+def _norm(name: str) -> str:
+    s = (name or "").lower().replace("ё", "е").strip()
+    s = re.sub(r"[^\w\s]", " ", s, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _lev(a: str, b: str) -> int:
+    """Расстояние Левенштейна (итеративный DP, O(len(a)*len(b)))."""
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _names_of(member: Any) -> list[str]:
+    """Все имена участника: display_name первым, без дублей и пустых."""
+    raw = getattr(member, "all_names", [])
+    seq = raw() if callable(raw) else raw
+    out: list[str] = [getattr(member, "display_name", "") or "", *seq]
+    return [n for n in dict.fromkeys(n for n in out if n)]
+
+
+def match_name(name: str, members: Sequence[Any]) -> MemberRef | None:
+    """Найти участника по имени. Не найдено — None (никогда не бросает)."""
+    n = _norm(name)
+    if not n:
+        return None
+    # 1) точное совпадение
+    for m in members:
+        for cand in _names_of(m):
+            if _norm(cand) == n:
+                return m
+    # 2) префикс: «Владик» → «Влад»; общая длина начала ≥ 3
+    for m in members:
+        for cand in _names_of(m):
+            c = _norm(cand)
+            if min(len(c), len(n)) >= 3 and (c.startswith(n) or n.startswith(c)):
+                return m
+    # 3) диффузное совпадение: Левенштейн ≤ 2, оба имени длиной ≥ 4
+    best: tuple[int, Any] | None = None
+    for m in members:
+        for cand in _names_of(m):
+            c = _norm(cand)
+            if len(n) >= 4 and len(c) >= 4:
+                d = _lev(n, c)
+                if d <= 2 and (best is None or d < best[0]):
+                    best = (d, m)
+    return best[1] if best else None
+
+
+def resolve_owner(
+    owner: str | None, owner_candidates: list[str], members: Sequence[Any]
+) -> tuple[int | None, str | None]:
+    """Разрешить исполнителя -> (tg_user_id, display_name).
+
+    Если owner есть и найден среди участников — его id; если owner есть, но
+    среди участников его нет — (None, owner): исходное имя сохраняем. Без
+    owner перебираем owner_candidates (первый совпавший). Ничего не нашли —
+    (None, первое имя-кандидат) либо (None, None).
+    """
+    if owner:
+        m = match_name(owner, members)
+        if m is not None:
+            return getattr(m, "tg_user_id", None), m.display_name
+        return None, owner
+    for cand in owner_candidates or []:
+        m = match_name(cand, members)
+        if m is not None:
+            return getattr(m, "tg_user_id", None), m.display_name
+    fallback = owner_candidates[0] if owner_candidates else None
+    return None, fallback

@@ -211,32 +211,21 @@ class App:
         await self._apply_cb_result(chat_id, message_id, user_id, cq_id, result)
 
     async def _apply_cb_result(self, chat_id, message_id, user_id, cq_id, result) -> None:
-        if result.screen is not None:
-            await self._edit_screen(chat_id, message_id, result.screen)
-        await self._answer(cq_id, result.alert)
+        # экран и ответ на callback контроллер применяет сам через порт;
+        # приложению остаётся доставка личных уведомлений
         for uid, text in result.dm:
             try:
                 await self.api.send_message(uid, text)
                 self.repo.set_member_dm_ok(uid, True)
             except TelegramError as exc:
                 log.warning("личное уведомление %s не доставлено: %s", uid, exc)
-                self.repo.upsert_poll_delivery(
-                    self._active_session_id(), uid, "no_dm", error=str(exc)
-                )
-        for cid, mid in result.delete:
-            # без прав на удаление просто оставляем
-            with contextlib.suppress(TelegramError):
-                await self.api.delete_message(cid, mid)
+                self.repo.upsert_poll_delivery(self._active_session_id(), uid, "no_dm", error=str(exc))
+        if not result.answered:
+            await self._answer(cq_id, result.alert)
 
     async def _apply_text_result(self, user_id, chat_id, result, user_msg_id) -> None:
-        state = self.repo.get_ui_state(user_id)
-        if result.screen is not None:
-            mid = state.get("message_id")
-            if mid:
-                await self._edit_screen(chat_id, mid, result.screen)
-        if not result.keep_user_message and user_msg_id:
-            with contextlib.suppress(TelegramError):
-                await self.api.delete_message(chat_id, user_msg_id)
+        # контроллер сам редактирует экран и удаляет ввод через порт
+        return
 
     async def _send_screen(self, chat_id: int, screen: Screen, user_id: int | None) -> None:
         from .scheduler import _kb

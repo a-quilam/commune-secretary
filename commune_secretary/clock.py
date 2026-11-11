@@ -136,7 +136,7 @@ def compute_cycle(now: datetime, tz_name: str = DEFAULT_TZ) -> CycleBounds:
         anchor -= timedelta(days=7)
     start = anchor
     end = start + timedelta(days=7) - timedelta(minutes=SESSION_END_OFFSET_MIN)
-    reminder = start + timedelta(days=1, hours=8)  # ср 06:00 = вт 22:00 + 8ч
+    reminder = start + timedelta(hours=8)  # ср 06:00 = вт 22:00 + 8ч
     analysis = end - timedelta(hours=9, minutes=30)  # вт 12:00 = вт 21:30 - 9.5ч
     if reminder.tzinfo is None:  # pragma: no cover
         raise AssertionError

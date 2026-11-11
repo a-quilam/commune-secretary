@@ -264,7 +264,7 @@ class SessionFlow:
     async def _send_reminder(self, session: Session) -> None:
         from .publisher import enqueue_notice
 
-        enqueue_notice(self.repo, session.id, REMINDER_TEXT)
+        enqueue_notice(self.repo, session.id, REMINDER_TEXT, kind="reminder")
         ok = await self._deliver_notice(session)
         if ok:
             self.repo.update_session(session.id, reminder_sent=True)
@@ -306,7 +306,7 @@ class SessionFlow:
         self.repo.update_session(session.id, snapshot_taken=True)
 
         if candidate is None and not questions:
-            enqueue_notice(self.repo, session.id, NO_PROTOCOL_TEXT)
+            enqueue_notice(self.repo, session.id, NO_PROTOCOL_TEXT, kind="notice")
             await self._deliver_notice(session)
             self.repo.update_session(session.id, state=SessionState.CLOSED_NO_PROTOCOL, closed_at=now)
             self.repo.log("closed_no_protocol", f"session={session.id}")

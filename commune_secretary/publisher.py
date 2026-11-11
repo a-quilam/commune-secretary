@@ -35,13 +35,14 @@ def enqueue_final(repo, session_id: int, doc: FinalDoc, protocol_message: dict |
     return repo.enqueue_outbox(session_id, "final_protocol", payload)
 
 
-def enqueue_notice(repo, session_id: int, text: str) -> int | None:
+def enqueue_notice(repo, session_id: int, text: str, kind: str = "notice") -> int | None:
+    """kind='reminder' — напоминание о протоколе; kind='notice' — уведомление об отсутствии."""
     existing = [
-        o for o in repo.outbox_by_session(session_id) if o["kind"] == "notice" and o["status"] in ("pending", "sent")
+        o for o in repo.outbox_by_session(session_id) if o["kind"] == kind and o["status"] in ("pending", "sent")
     ]
     if existing:
         return int(existing[0]["id"])
-    return repo.enqueue_outbox(session_id, "notice", {"text": text, "kind": "notice"})
+    return repo.enqueue_outbox(session_id, kind, {"text": text, "kind": kind})
 
 
 async def deliver_one(repo, api, row: dict, chat_id: int, thread_id: int | None, use_rich: str) -> bool:

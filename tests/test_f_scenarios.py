@@ -64,33 +64,14 @@ def make_app(tmp_path, now: datetime, llm=None) -> tuple[App, Repo, FakeClock, F
 
 
 def register(app: App, uid: int, name: str, uname: str | None = None) -> None:
-    user = {"id": uid, "is_bot": False, "first_name": name}
-    if uname:
-        user["username"] = uname
-    upd = {
-        "update_id": 1000 + uid,
-        "message": {
-            "message_id": uid,
-            "date": int(datetime.now(tz=UTC).timestamp()),
-            "text": "/start",
-            "from": user,
-            "chat": {"id": uid, "type": "private"},
-        },
-    }
-    import asyncio
-
-    asyncio.get_event_loop_policy()
-    import asyncio as _a
-
-    _a.get_running_loop  # noqa: B018
-    app.repo.upsert_member(
-        mk_member(uid, name, uname), datetime.now(tz=UTC)
-    )
+    """Регистрация участника репозиторием (как /start)."""
+    app.repo.upsert_member(mk_member(uid, name, uname), datetime.now(tz=UTC))
 
 
-def send_protocol(app: App, clock: FakeClock, api: FakeApi, text: str, mid: int = 101) -> None:
+async def send_protocol(app: App, text: str, mid: int = 101) -> None:
     upd = make_message(text, user_id=5001, chat_id=CHAT, thread_id=THREAD, message_id=mid)
-    api.push_update(upd)
+    app.api.push_update(upd)
+    await app.handle_update(upd)
 
 
 async def press(app: App, repo: Repo, user: int, data: str, update_id: int) -> str | None:
@@ -99,8 +80,8 @@ async def press(app: App, repo: Repo, user: int, data: str, update_id: int) -> s
     cb = make_callback_update(data, user_id=user, chat_id=user, message_id=mid, update_id=update_id)
     app.api.push_update(cb)
     await app.handle_update(cb)
-    last = app.api.last(user, "answerCallbackQuery")
-    return (last.payload.get("text") if last else None)
+    answers = [c for c in app.api.calls if c.method == "answerCallbackQuery"]
+    return (answers[-1].payload.get("text") if answers else None)
 
 
 def status_code_of(q) -> str:
@@ -143,7 +124,7 @@ async def test_f1_normal_week_full_cycle(tmp_path) -> None:
     assert session is not None and session.state.value == "awaiting_protocol"
 
     clock.advance(minutes=40)
-    send_protocol(app, clock, api, PROTOCOL)
+    await send_protocol(app, PROTOCOL)
     assert repo.list_protocol_messages(session.id), "протокол не сохранён"
 
     clock.set(msk(2026, 1, 13, 12, 0, 5))
@@ -182,12 +163,13 @@ async def test_f1_protocol_text_preserved_line_by_line(tmp_path) -> None:
     register(app, 5001, "Ян", "yan")
     await app.handle_scheduled(clock.now())
     clock.advance(minutes=10)
-    send_protocol(app, clock, api, PROTOCOL)
+    await send_protocol(app, PROTOCOL)
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
+    sid = repo.active_session().id
     clock.set(msk(2026, 1, 13, 21, 30, 0))
     await app.handle_scheduled(clock.now())
-    sid = repo.active_session().id or 1
+    assert repo.get_session(sid).state.value == "closed"
     rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
     text = rows[0]["payload"]["text"]
     for line in PROTOCOL.splitlines():
@@ -206,24 +188,28 @@ async def test_f2_forward_chain_a_b_c(tmp_path) -> None:
     register(app, 5004, "Марк", "mark")
     await app.handle_scheduled(clock.now())
     clock.advance(minutes=10)
-    send_protocol(app, clock, api, PROTOCOL)
+    await send_protocol(app, PROTOCOL)
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
     sid = repo.active_session().id
     q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
 
     # Влад -> Яся -> Марк, затем Марк отвечает
+    # (fw открывает список участников, to — сама передача)
     await press(app, repo, 5002, f"q{q.id}:{q.version}:fw:0", 70010)
+    await press(app, repo, 5002, f"q{q.id}:{q.version}:to:5003", 70011)
     q2 = repo.get_question(q.id)
     assert q2.assignee_id == 5003 and q2.status == Status.NO_ANSWER
-    await press(app, repo, 5003, f"q{q.id}:{q2.version}:fw:0", 70011)
+    await press(app, repo, 5003, f"q{q.id}:{q2.version}:fw:0", 70012)
+    await press(app, repo, 5003, f"q{q.id}:{q2.version}:to:5004", 70013)
     q3 = repo.get_question(q.id)
     assert q3.assignee_id == 5004 and len(q3.forward_history) == 2
     # циклическая передача A -> B -> A разрешена
-    await press(app, repo, 5004, f"q{q.id}:{q3.version}:fw:0", 70012)
+    await press(app, repo, 5004, f"q{q.id}:{q3.version}:fw:0", 70014)
+    await press(app, repo, 5004, f"q{q.id}:{q3.version}:to:5002", 70015)
     q4 = repo.get_question(q.id)
     assert q4.assignee_id == 5002  # вернулся Владу, ничего не заблокировано
-    await press(app, repo, 5002, f"q{q.id}:{q4.version}:st:d", 70013)
+    await press(app, repo, 5002, f"q{q.id}:{q4.version}:st:d", 70016)
 
     clock.set(msk(2026, 1, 13, 21, 30, 0))
     await app.handle_scheduled(clock.now())
@@ -238,15 +224,19 @@ async def test_f2_old_buttons_do_not_change_forwarded_question(tmp_path) -> None
     register(app, 5003, "Яся", "yasya")
     await app.handle_scheduled(clock.now())
     clock.advance(minutes=10)
-    send_protocol(app, clock, api, PROTOCOL)
+    await send_protocol(app, PROTOCOL)
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
     sid = repo.active_session().id
     q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
     old_cb = f"q{q.id}:{q.version}:st:d"
+    # передача Ясе (fw — список, to — передача)
     await press(app, repo, 5002, f"q{q.id}:{q.version}:fw:0", 70020)
-    # старая кнопка Влада после передачи
-    alert = await press(app, repo, 5002, old_cb, 70021)
+    await press(app, repo, 5002, f"q{q.id}:{q.version}:to:5003", 70021)
+    q_fwd = repo.get_question(q.id)
+    assert q_fwd.assignee_id == 5003
+    # старая кнопка Влада (старая версия) после передачи не меняет вопрос
+    alert = await press(app, repo, 5002, old_cb, 70022)
     q_after = repo.get_question(q.id)
     assert q_after.assignee_id == 5003, "старая кнопка изменила вопрос"
     assert alert is not None
@@ -261,7 +251,7 @@ async def test_f3_partial_answers_last_addressee_shown(tmp_path) -> None:
         register(app, uid, name, uname)
     await app.handle_scheduled(clock.now())
     clock.advance(minutes=10)
-    send_protocol(app, clock, api, PROTOCOL)
+    await send_protocol(app, PROTOCOL)
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
     sid = repo.active_session().id
@@ -280,7 +270,7 @@ async def test_f3_not_task_question_excluded_from_queue(tmp_path) -> None:
     register(app, 5002, "Влад", "vlad")
     await app.handle_scheduled(clock.now())
     clock.advance(minutes=10)
-    send_protocol(app, clock, api, PROTOCOL)
+    await send_protocol(app, PROTOCOL)
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
     sid = repo.active_session().id
@@ -334,7 +324,7 @@ async def test_f4_late_protocol_llm_failure_duplicates_restart(tmp_path) -> None
     clock.set(msk(2026, 1, 13, 10, 0, 0))
     # поздний протокол в 10:00 (до дедлайна, после 12:00? нет — до 12:00)
     clock.advance(minutes=30)  # 10:30
-    send_protocol(app, clock, api, PROTOCOL, mid=102)
+    await send_protocol(app, PROTOCOL, mid=102)
     # дубликат протокола (тот же message_id) — не должен плодить вопросы
     await app.handle_update(api.calls and make_message(PROTOCOL, user_id=5001, chat_id=CHAT, thread_id=THREAD, message_id=102))
 
@@ -368,8 +358,9 @@ def compute_start(clock: FakeClock):
 async def test_f4_deadline_snapshot_created_once(tmp_path) -> None:
     app, repo, clock, api = make_app(tmp_path, msk(2026, 1, 6, 22, 0, 5))
     register(app, 5001, "Ян", "yan")
+    await app.handle_scheduled(clock.now())  # старт сессии в 22:00
     clock.advance(minutes=10)
-    send_protocol(app, clock, api, PROTOCOL)
+    await send_protocol(app, PROTOCOL)
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
     sid = repo.active_session().id
@@ -406,7 +397,7 @@ async def test_f5_no_protocol_week(tmp_path) -> None:
     s2 = repo.active_session()
     assert s2 is not None and s2.id != s.id
     clock.advance(minutes=5)
-    send_protocol(app, clock, api, PROTOCOL, mid=201)
+    await send_protocol(app, PROTOCOL, mid=201)
     clock.set(msk(2026, 1, 20, 12, 0, 5))
     await app.handle_scheduled(clock.now())
     assert len(repo.list_questions(s2.id)) == 5, "новый цикл независим от старого"

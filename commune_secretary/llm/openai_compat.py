@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from ..domain import Category
 from .base import (
     Block,
     ClassificationResult,
@@ -129,4 +130,8 @@ class OpenAICompatLLM(LLMClient):
         user = PICK_CATEGORY_USER_TMPL.format(text=text, members=_members_line(members))
         raw = await self._chat(PICK_CATEGORY_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE, user)
         result: PickCategoryResult = await self._parse(raw, PickCategoryResult)
+        if result.category == Category.TASK:
+            # «Это не задача»: pick_category по контракту возвращает только
+            # decision/discussion; иное — ошибка модели, не падение приложения.
+            raise LLMError("LLM: pick_category вернул task, а не decision/discussion")
         return result

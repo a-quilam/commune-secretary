@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 from zoneinfo import ZoneInfo
@@ -490,8 +491,6 @@ class UIController:
         self.repo.set_ui_state(user_id, chat_id, new_mid, state)
         if user_message_id:
             deleted.append((chat_id, user_message_id))
-            try:
+            with contextlib.suppress(Exception):
                 await self.ui.delete_message(chat_id, user_message_id)
-            except Exception:
-                pass
         return deleted

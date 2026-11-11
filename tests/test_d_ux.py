@@ -143,7 +143,7 @@ async def test_stale_version_alert_no_mutation(tmp_repo, clock, api):
     ctrl = make_ctrl(tmp_repo, clock, api)
     mid = await prime(api)
     await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version, "st", "d"))
-    res2 = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version + 1, "st", "i"))
+    await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version + 1, "st", "i"))
     assert tmp_repo.get_question(q1.id).status == Status.IN_PROGRESS
     # старая кнопка (версия 1) больше не работает
     res3 = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version, "st", "d"))

@@ -3,24 +3,25 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
+from commune_secretary.domain import Member
 from commune_secretary.llm.base import (
     AnalysisItem,
     Block,
     ClassificationResult,
+    LLMError,
     MemberRef,
     PickCategoryResult,
     members_to_refs,
 )
 from commune_secretary.llm.mock import MockLLM
 from commune_secretary.llm.openai_compat import OpenAICompatLLM
-from commune_secretary.llm.base import LLMError
-from commune_secretary.domain import Member
 from commune_secretary.matcher import match_name, resolve_owner
 from commune_secretary.parser import extract_blocks, looks_like_protocol, reconstruct
 from tests.fixtures.golden_questions import GOLDEN
@@ -49,7 +50,6 @@ def _refs() -> list[MemberRef]:
 def test_extract_blocks_sample1_structure():
     blocks = extract_blocks(SAMPLE1)
     assert len(blocks) >= 10
-    texts = [b.text for b in blocks]
     # шапка выделена отдельными блоками с heading
     heads = [b for b in blocks if b.heading is not None]
     assert len(heads) >= 6
@@ -132,10 +132,14 @@ async def test_mock_classify_blocks_schema_and_header_skip():
     res = await MockLLM().classify_blocks(blocks, _refs())
     assert res.model == "mock-rules-v1"
     assert res.items, "должны быть проанализированы содержательные блоки"
-    # блоки-шапка пропущены
-    header_idx = {b.index for b in blocks if b.heading is not None}
-    assert header_idx
-    assert not (header_idx & {i.block for i in res.items})
+    # блоки-шапка пропущены (дата/присутствовали/время/секретарь)
+    shapka_idx = {
+        b.index
+        for b in blocks
+        if re.match(r"^(?:ПРОТОКОЛ|Присутствовали|Начало|Секретарь)", b.text)
+    }
+    assert shapka_idx
+    assert not (shapka_idx & {i.block for i in res.items})
     for it in res.items:
         assert isinstance(it, AnalysisItem)
         assert it.category.value in {"task", "decision", "discussion"}

@@ -86,9 +86,7 @@ def extract_blocks(text: str) -> list[Block]:
         if header_key or marker or not pending:
             flush()
             pending = [raw]
-            if header_key:
-                heading = raw.strip()
-            elif not marker and _COLON_TITLE_RE.match(raw):
+            if header_key or (not marker and _COLON_TITLE_RE.match(raw)):
                 heading = raw.strip()
         else:
             pending.append(raw)  # строка-продолжение

@@ -123,38 +123,34 @@ async def run_demo() -> str:
     say(f"Личные опросы доставлены: {sum(1 for p in polls if p['status'] == 'sent')}/{len(polls)}")
 
     # --- участники отвечают (inline-кнопки) ---
+    from tests.fake_env import make_callback_update  # noqa: F811
+
+    async def press(user: int, data: str, update_id: int) -> None:
+        """Нажатие кнопки: callback в личном чате на основном сообщении."""
+        mid = repo.get_ui_state(user)["message_id"]
+        cb = make_callback_update(data, user_id=user, chat_id=user, message_id=mid, update_id=update_id)
+        api.push_update(cb)
+        await app.handle_update(cb)
+        for c in api.calls:
+            if c.method == "answerCallbackQuery" and c.payload.get("text"):
+                say(f"  [{user}] бот: {c.payload['text']}")
+
     for uid, _name, _uname in USERS:
-        state = repo.get_ui_state(uid)
-        mid = state.get("message_id")
+        mid = repo.get_ui_state(uid)["message_id"]
         mine = [q for q in questions if q.assignee_id == uid and not q.not_task and q.category.value == "task"]
         for i, q in enumerate(mine):
             ver = repo.get_question(q.id).version
             codes = ["d", "i", "u", "b"]
             code = codes[i % len(codes)]
-            cb = make_callback_update(
-                f"q{q.id}:{ver}:st:{code}", user_id=uid, chat_id=uid, message_id=mid,
-                update_id=50000 + uid * 10 + q.id,
-            )
-            api.push_update(cb)
-            await app.handle_update(cb)
+            await press(uid, f"q{q.id}:{ver}:st:{code}", 50000 + uid * 10 + q.id)
 
     # --- переадресация: Яся передаёт «посты» Марку ---
     for q in questions:
         if q.assignee_id == 5003 and q.category.value == "task":
             ver = repo.get_question(q.id).version
-            cb = make_callback_update(
-                f"q{q.id}:{ver}:fw:0", user_id=5003, chat_id=5003, message_id=repo.get_ui_state(5003)["message_id"],
-                update_id=70001,
-            )
-            api.push_update(cb)
-            await app.handle_update(cb)
+            await press(5003, f"q{q.id}:{ver}:fw:0", 70001)
             mark_uid = 5004
-            cb2 = make_callback_update(
-                f"q{q.id}:{ver + 1}:to:{mark_uid}", user_id=5003, chat_id=5003,
-                message_id=repo.get_ui_state(5003)["message_id"], update_id=70002,
-            )
-            api.push_update(cb2)
-            await app.handle_update(cb2)
+            await press(5003, f"q{q.id}:{ver}:to:{mark_uid}", 70002)
             say(f"Переадресация: вопрос {q.local_no} Яся -> Марк")
 
     answered = sum(1 for q in repo.list_questions(session.id) if q.status.value != "no_answer"
@@ -171,14 +167,10 @@ async def run_demo() -> str:
     )
     if late_q is not None:
         ver = repo.get_question(late_q.id).version
-        cb = make_callback_update(
-            f"q{late_q.id}:{ver}:st:d", user_id=late_user, chat_id=late_user,
-            message_id=repo.get_ui_state(late_user)["message_id"], update_id=80001,
-        )
-        api.push_update(cb)
-        await app.handle_update(cb)
+        api.calls.clear()
+        await press(late_user, f"q{late_q.id}:{ver}:st:d", 80001)
         after = repo.get_question(late_q.id)
-        say(f"Ответ в 21:30:00 строго после границы: статус вопроса = {after.status.value} (не изменился)" )
+        say(f"Ответ в 21:30:00 строго после границы: статус вопроса = {after.status.value} (не изменился)")
 
     clock.advance(seconds=1)
     await app.handle_scheduled(clock.now())

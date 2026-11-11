@@ -223,8 +223,10 @@ class UIController:
         )
         self.repo.upsert_member(member, self.clock.now())
         screen = scr.welcome_screen(display, existing is None)
-        sent = await self._send(chat_id, screen)
-        self.repo.set_ui_state(uid, chat_id, sent["message_id"], {"s": "welcome"})
+        # Отправкой занимается вызывающая сторона (app._send_screen); здесь
+        # только помечаем ожидание welcome-экрана в ui_state. Раньше метод
+        # отправлял сам, и тот же экран уходил ДВАЖДЫ (дубль /start).
+        self.repo.set_ui_state(uid, chat_id, None, {"s": "welcome"})
         return screen
 
     # ==== callback ====

@@ -53,11 +53,14 @@ async def test_start_creates_single_ui_state(tmp_repo, clock, api):
     assert "Ян Иванов" in screen.text
     rows = tmp_repo.conn.execute("SELECT * FROM ui_state WHERE user_id=?", (UID,)).fetchall()
     assert len(rows) == 1
-    assert rows[0]["message_id"] is not None
+    # Отправкой занимается app._send_screen, а не контроллер: message_id здесь
+    # ещё None (экран ждёт отправки), сам контроллер ничего не шлёт.
+    assert rows[0]["message_id"] is None
+    assert len(api.calls) == 0, "handle_start не отправляет сообщения сам"
     m = tmp_repo.get_member(UID)
     assert m.display_name == "Ян Иванов"
     assert m.username == "yan"
-    # повторный /start не плодит сообщений
+    # повторный /start не плодит записей ui_state
     await ctrl.handle_start({"id": UID, "first_name": "Ян", "username": "yan"}, CHAT)
     rows = tmp_repo.conn.execute("SELECT * FROM ui_state WHERE user_id=?", (UID,)).fetchall()
     assert len(rows) == 1

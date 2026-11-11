@@ -206,8 +206,14 @@ class App:
         text = msg.get("text") or msg.get("caption") or ""
         user_id = user.get("id")
         if text.startswith("/start"):
+            # prev_mid читаем ДО handle_start: тот вызывает set_ui_state(..., None),
+            # затирая прежний message_id — после него edit-цель уже потеряна
+            st = self.repo.get_ui_state(user_id) if user_id else {}
+            prev_mid = st.get("message_id")
             screen = await self.controller.handle_start(user, chat_id)
-            await self._send_screen(chat_id, screen, user_id)
+            await self._send_screen(
+                chat_id, screen, user_id, state={"s": "welcome"}, edit_message_id=prev_mid
+            )
             await self._check_membership(user_id)
             return
         if text.startswith("/"):
@@ -261,12 +267,40 @@ class App:
         # контроллер сам редактирует экран и удаляет ввод через порт
         return
 
-    async def _send_screen(self, chat_id: int, screen: Screen, user_id: int | None) -> None:
+    async def _send_screen(
+        self,
+        chat_id: int,
+        screen: Screen,
+        user_id: int | None,
+        state: dict | None = None,
+        edit_message_id: int | None = None,
+    ) -> None:
+        """Показать экран «бота как приложения»: edit существующего сообщения,
+        новое — только когда редактировать нечего."""
         from .scheduler import _kb
 
-        msg = await self.api.send_message(chat_id, screen.text, _kb(screen.keyboard))
+        kb = _kb(screen.keyboard)
+        if edit_message_id:
+            try:
+                msg = await self.api.edit_message_text(chat_id, edit_message_id, screen.text, kb)
+                if user_id:
+                    self.repo.set_ui_state(
+                        user_id, chat_id, edit_message_id, state or {"s": "main"}
+                    )
+                return
+            except TelegramError as exc:
+                from .ui.controller import _is_not_modified
+
+                if not _is_not_modified(exc):
+                    log.warning(
+                        "edit экрана не удался (%s): отправляю новым сообщением",
+                        exc.description,
+                    )
+            except Exception:
+                log.exception("edit экрана не удался: отправляю новым сообщением")
+        msg = await self.api.send_message(chat_id, screen.text, kb)
         if user_id:
-            self.repo.set_ui_state(user_id, chat_id, msg["message_id"], {"s": "main"})
+            self.repo.set_ui_state(user_id, chat_id, msg["message_id"], state or {"s": "main"})
 
     async def _answer(self, cq_id: str | None, alert: str | None) -> None:
         if not cq_id:

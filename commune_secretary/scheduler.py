@@ -289,6 +289,7 @@ class SessionFlow:
 
     # ==== дедлайн: снимок, публикация, закрытие ====
     async def _close_and_publish(self, session: Session, now: datetime) -> None:
+        from .ingest import select_supplements
         from .publisher import deliver_one, enqueue_final, enqueue_notice
         from .renderer import build_final_document
 
@@ -296,8 +297,10 @@ class SessionFlow:
         if session.state in (SessionState.CLOSED, SessionState.CLOSED_NO_PROTOCOL):
             return
         candidate = self._protocol_candidate(session)
+        supplements = select_supplements(self.repo.list_protocol_messages(session.id), candidate)
         questions = self.repo.list_questions(session.id)
         snap = snapshot_questions(questions, session)
+        snap["supplements"] = supplements
         if candidate:
             snap["protocol_text"] = candidate["payload"].get("text") or candidate["payload"].get("doc_text") or ""
             snap["protocol_chat_id"] = candidate["chat_id"]

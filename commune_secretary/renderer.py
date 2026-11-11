@@ -95,6 +95,15 @@ def build_final_document(snapshot: dict) -> FinalDoc:
             for line in _status_lines(q):
                 parts.append(line)
         parts.append("")
+    supplements = snapshot.get("supplements") or []
+    if supplements:
+        parts.append("📎 Дополнения к протоколу")
+        parts.append("")
+        for sup in supplements:
+            sup_text = (sup.get("text") or "").strip()
+            if sup_text:
+                parts.append(sup_text.rstrip())
+                parts.append("")
     parts.append("—")
     parts.append("Собрано «Распределённым секретарём коммуны». Полный исходный текст протокола включён без изменений.")
     text = "\n".join(parts).rstrip() + "\n"
@@ -105,13 +114,16 @@ def build_final_document(snapshot: dict) -> FinalDoc:
 def preserve_check(snapshot: dict) -> tuple[bool, list[str]]:
     """Проверка сохранности: каждая непустая строка исходного протокола есть в документе.
 
-    Возвращает (ok, список пропавших строк).
+    Проверяются и тексты дополнений. Возвращает (ok, список пропавших строк).
     """
     doc = build_final_document(snapshot)
     doc_lines = {ln.strip() for ln in doc.text.splitlines() if ln.strip()}
     missing = []
-    for ln in (snapshot.get("protocol_text") or "").splitlines():
-        s = ln.strip()
-        if s and s not in doc_lines:
-            missing.append(ln)
+    sources = [snapshot.get("protocol_text") or ""]
+    sources += [(sup.get("text") or "") for sup in (snapshot.get("supplements") or [])]
+    for text in sources:
+        for ln in text.splitlines():
+            s = ln.strip()
+            if s and s not in doc_lines:
+                missing.append(ln)
     return (not missing, missing)

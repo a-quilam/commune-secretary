@@ -86,3 +86,43 @@ def select_protocol(messages: list[dict]) -> dict | None:
         return (m["candidate_score"], edit, m["message_id"])
 
     return max(candidates, key=key)
+
+
+SUPPLEMENT_MARK = re.compile(r"(?i)\b(дополн|добав)")
+
+
+def select_supplements(messages: list[dict], main: dict | None) -> list[dict]:
+    """Дополнения к основному протоколу (публикуются вместе с ним).
+
+    Дополнение — сообщение ПОСЛЕ основного (message_id больше), не от бота,
+    с непустым текстом, у которого score >= 0.5 (протокольный фрагмент, не
+    ставший основным) ИЛИ в тексте есть маркер «дополн…/добав…». Возвращается
+    по возрастанию message_id. Дополнения НЕ анализируются повторно: вопросы
+    создаются только из основного протокола (вопросы по дополнениям появились
+    бы после дедлайна — их статусы собрать негде).
+    """
+    if main is None:
+        return []
+    out: list[dict] = []
+    for m in sorted(messages, key=lambda x: x["message_id"]):
+        if m["message_id"] == main["message_id"] and m["chat_id"] == main["chat_id"]:
+            continue  # это и есть основной протокол
+        if m["message_id"] < main["message_id"]:
+            continue  # дополнения ищем только после основного
+        if m["payload"].get("is_bot"):
+            continue
+        text = (m["payload"].get("text") or m["payload"].get("doc_text") or "").strip()
+        if not text:
+            continue
+        marked = bool(SUPPLEMENT_MARK.search(text))
+        if m["candidate_score"] >= 0.5 or marked:
+            out.append(
+                {
+                    "message_id": m["message_id"],
+                    "chat_id": m["chat_id"],
+                    "text": text,
+                    "score": m["candidate_score"],
+                    "marked": marked,
+                }
+            )
+    return out

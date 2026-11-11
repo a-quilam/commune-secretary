@@ -20,9 +20,8 @@ from .domain import (
     Question,
     Session,
     SessionState,
-    Status,
     SourceMessage,
-    TextBlock,
+    Status,
 )
 
 SCHEMA = """
@@ -390,7 +389,6 @@ class Repo:
             )
             if row:
                 # обновляем текст/оценку при повторной доставке или позднем edit
-                old_edit = row["edit_date"]
                 new_edit = iso(msg.edit_date)
                 c.execute(
                     """UPDATE protocol_messages SET payload=?, candidate_score=?, edit_date=?,
@@ -444,12 +442,13 @@ class Repo:
         owner_confidence: float | None = None,
         llm_notes: str | None = None,
         at: datetime | None = None,
+        status: Status = Status.NO_ANSWER,
     ) -> int:
         with self.tx() as c:
             cur = c.execute(
                 """INSERT INTO questions(session_id, local_no, source_anchor, source_text, category,
-                       assignee_id, assignee_name, owner_guess, owner_confidence, llm_notes, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                       assignee_id, assignee_name, owner_guess, owner_confidence, llm_notes, status, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     session_id,
                     local_no,
@@ -461,6 +460,7 @@ class Repo:
                     owner_guess,
                     owner_confidence,
                     llm_notes,
+                    status.value,
                     iso(at or datetime.now(tz=UTC)),
                 ),
             )

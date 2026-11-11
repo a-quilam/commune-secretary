@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -41,7 +41,7 @@ class Settings:
     log_level: str
 
     @classmethod
-    def from_env(cls, env: dict | None = None, dotenv: bool = True) -> "Settings":
+    def from_env(cls, env: dict | None = None, dotenv: bool = True) -> Settings:
         e = dict(os.environ if env is None else env)
         if dotenv and env is None:
             _load_dotenv()

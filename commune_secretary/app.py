@@ -1,0 +1,301 @@
+"""Сборка приложения: транспорт, контроллер UI, планировщик, восстановление.
+
+Один процесс asyncio: long polling + планировщик. Никаких внешних сервисов.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from dataclasses import dataclass, field
+
+from .clock import SystemClock
+from .config import Settings
+from .domain import Screen, decode_cb
+from .storage import Repo
+from .tg.api import BotApi, TelegramError
+
+log = logging.getLogger("secretary.app")
+
+
+def create_llm(settings: Settings):
+    """Фабрика LLM. auto: ключ есть -> реальный API, иначе mock (с громким предупреждением)."""
+    from .llm.base import LLMError
+    from .llm.mock import MockLLM
+    from .llm.openai_compat import OpenAICompatLLM
+
+    if settings.llm_mode == "real" or (settings.llm_mode == "auto" and settings.llm_api_key):
+        if not settings.llm_api_key:
+            raise LLMError("SECRETARY_LLM_MODE=real, но SECRETARY_LLM_API_KEY пуст")
+        return OpenAICompatLLM(
+            settings.llm_api_base, settings.llm_api_key, settings.llm_model, timeout=settings.llm_timeout
+        )
+    log.warning(
+        "!!! LLM_MODE=mock: используется ДЕТЕРМИНИРОВАННЫЙ fake-LLM. "
+        "Это не настоящий анализ. Для реального LLM задайте SECRETARY_LLM_API_KEY."
+    )
+    return MockLLM()
+
+
+@dataclass
+class App:
+    settings: Settings
+    repo: Repo
+    api: BotApi
+    clock: object  # Clock
+    llm: object  # LLMClient
+    controller: object | None = None
+    flow: object | None = None
+    bot_id: int | None = None
+    offset: int = 0
+    _extra: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        from .scheduler import SessionFlow
+        from .ui.controller import UIController
+
+        self.controller = UIController(
+            self.repo, self.clock, self.llm, self.api, group_chat_id=self.settings.target_chat_id
+        )
+        self.flow = SessionFlow(self.repo, self.clock, self.llm, self.api, self.settings)
+
+    # ==== жизненный цикл ====
+    async def recover(self) -> None:
+        """Восстановление после перезапуска: бот-identity, сессия, исходящая очередь."""
+        try:
+            me = await self.api.get_me()
+            self.bot_id = me["id"]
+        except TelegramError as exc:
+            log.error("get_me не удался: %s", exc)
+        await self.handle_scheduled(self.clock.now())
+        log.info("recovery завершён: bot_id=%s", self.bot_id)
+
+    async def run(self, stop: asyncio.Event | None = None) -> None:
+        from .tg.poller import Poller
+
+        stop = stop or asyncio.Event()
+        await self.recover()
+        poller = Poller(
+            self.api,
+            on_update=self.handle_update,
+            offset_store=lambda: int(self.repo.meta_get("update_offset") or 0),
+            offset_save=lambda v: self.repo.meta_set("update_offset", str(v)),
+        )
+        sched_task = asyncio.create_task(self._scheduler_loop(stop))
+        try:
+            await poller.run_forever(stop)
+        finally:
+            sched_task.cancel()
+
+    async def _scheduler_loop(self, stop: asyncio.Event) -> None:
+        try:
+            while not stop.is_set():
+                await self.handle_scheduled(self.clock.now())
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=60)
+        except asyncio.CancelledError:
+            pass
+
+    # ==== планировщик ====
+    async def handle_scheduled(self, now) -> None:
+        try:
+            await self.flow.tick(now)
+        except Exception:
+            log.exception("сбой запланированных переходов")
+        self._purge_old_sessions()
+
+    def _purge_old_sessions(self) -> None:
+        s = self.repo.active_session()
+        if s is None:
+            return
+        # чистим только когда начался новый цикл (старая сессия закрыта)
+        self.flow.purge_finished_sessions(s.id)
+
+    # ==== updates ====
+    async def handle_update(self, update: dict) -> None:
+        try:
+            await self._dispatch(update)
+        except Exception:
+            log.exception("сбой обработки update %s", update.get("update_id"))
+
+    async def _dispatch(self, update: dict) -> None:
+        from .tg.normalize import parse_update
+
+        update_id = update.get("update_id")
+        if update_id is None or not self.repo.claim_update(update_id):
+            return  # повтор update — идемпотентно пропускаем
+        kind, payload = parse_update(update)
+        if kind == "message" or kind == "edited_message":
+            await self._handle_message(payload, edited=(kind == "edited_message"))
+        elif kind == "callback_query":
+            await self._handle_callback_query(payload)
+
+    async def _handle_message(self, msg: dict, edited: bool) -> None:
+        from .tg.normalize import message_to_source
+
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
+        chat_type = chat.get("type", "")
+        user = msg.get("from") or {}
+        user_id = user.get("id")
+
+        # собственные сообщения бота не храним и не отвечаем на них
+        if user_id is not None and self.bot_id is not None and user_id == self.bot_id:
+            return
+        if not user.get("is_bot", False) and chat_type == "private":
+            await self._handle_private(msg, chat_id, user, edited)
+            return
+
+        from .ingest import target_filter
+
+        if not target_filter(
+            chat_id,
+            msg.get("message_thread_id"),
+            self.settings.target_chat_id,
+            self.settings.target_thread_id,
+        ):
+            return  # чужой чат/топик: не сохраняем
+        session = self.repo.active_session()
+        if session is None:
+            return  # вне сессии бот не наблюдает
+        if self.bot_id is None:
+            self.bot_id = (await self.api.get_me())["id"]
+        source = message_to_source(msg, self.bot_id)
+        source.edited = edited
+        if user.get("is_bot", False):
+            return
+        from .ingest import is_protocol_candidate, score_protocol
+
+        score, _reasons = score_protocol(source)
+        self.repo.upsert_protocol_message(session.id, source, score, self.clock.now())
+        if not edited and is_protocol_candidate(source):
+            await self.flow.on_protocol_saved(session, source)
+
+    async def _handle_private(self, msg: dict, chat_id: int, user: dict, edited: bool) -> None:
+        if edited:
+            return  # правки в личке не меняют ответы
+        text = msg.get("text") or msg.get("caption") or ""
+        user_id = user.get("id")
+        if text.startswith("/start"):
+            screen = await self.controller.handle_start(user, chat_id)
+            await self._send_screen(chat_id, screen, user_id)
+            await self._check_membership(user_id)
+            return
+        if text.startswith("/"):
+            await self.api.send_message(
+                chat_id, "Команды: /start — регистрация. Всё остальное — кнопками."
+            )
+            return
+        result = await self.controller.handle_text(user_id, chat_id, text, message_id=msg.get("message_id"))
+        await self._apply_text_result(user_id, chat_id, result, msg.get("message_id"))
+
+    async def _handle_callback_query(self, cq: dict) -> None:
+        user_id = (cq.get("from") or {}).get("id")
+        msg = cq.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        message_id = msg.get("message_id")
+        data = cq.get("data") or ""
+        cq_id = cq.get("id")
+        try:
+            decode_cb(data)
+        except ValueError:
+            await self._answer(cq_id, "Неизвестная кнопка")
+            return
+        try:
+            result = await self.controller.handle_callback(user_id, chat_id, message_id, data, cq_id)
+        except Exception:
+            log.exception("сбой callback %s", data)
+            await self._answer(cq_id, "Ошибка, попробуйте ещё раз")
+            return
+        await self._apply_cb_result(chat_id, message_id, user_id, cq_id, result)
+
+    async def _apply_cb_result(self, chat_id, message_id, user_id, cq_id, result) -> None:
+        if result.screen is not None:
+            await self._edit_screen(chat_id, message_id, result.screen)
+        await self._answer(cq_id, result.alert)
+        for uid, text in result.dm:
+            try:
+                await self.api.send_message(uid, text)
+                self.repo.set_member_dm_ok(uid, True)
+            except TelegramError as exc:
+                log.warning("личное уведомление %s не доставлено: %s", uid, exc)
+                self.repo.upsert_poll_delivery(
+                    self._active_session_id(), uid, "no_dm", error=str(exc)
+                )
+        for cid, mid in result.delete:
+            # без прав на удаление просто оставляем
+            with contextlib.suppress(TelegramError):
+                await self.api.delete_message(cid, mid)
+
+    async def _apply_text_result(self, user_id, chat_id, result, user_msg_id) -> None:
+        state = self.repo.get_ui_state(user_id)
+        if result.screen is not None:
+            mid = state.get("message_id")
+            if mid:
+                await self._edit_screen(chat_id, mid, result.screen)
+        if not result.keep_user_message and user_msg_id:
+            with contextlib.suppress(TelegramError):
+                await self.api.delete_message(chat_id, user_msg_id)
+
+    async def _send_screen(self, chat_id: int, screen: Screen, user_id: int | None) -> None:
+        from .scheduler import _kb
+
+        msg = await self.api.send_message(chat_id, screen.text, _kb(screen.keyboard))
+        if user_id:
+            self.repo.set_ui_state(user_id, chat_id, msg["message_id"], {"s": "main"})
+
+    async def _edit_screen(self, chat_id: int, message_id: int, screen: Screen) -> None:
+        from .scheduler import _kb
+
+        try:
+            await self.api.edit_message_text(chat_id, message_id, screen.text, _kb(screen.keyboard))
+        except TelegramError as exc:
+            # без изменений — нет прав/сообщение удалено: отправим новое как fallback
+            log.warning("edit экрана не удался (%s): отправляю новым сообщением", exc.description)
+            await self.api.send_message(chat_id, screen.text, _kb(screen.keyboard))
+
+    async def _answer(self, cq_id: str | None, alert: str | None) -> None:
+        if not cq_id:
+            return
+        with contextlib.suppress(TelegramError):
+            await self.api.answer_callback_query(cq_id, alert)
+
+    async def _check_membership(self, user_id: int) -> None:
+        if self.settings.target_chat_id is None:
+            return
+        try:
+            info = await self.api.get_chat_member(self.settings.target_chat_id, user_id)
+            self.repo.set_member_group_flag(user_id, info.get("status") in ("member", "administrator", "creator"))
+        except TelegramError as exc:
+            log.info("не удалось проверить членство %s: %s", user_id, exc)
+
+    def _active_session_id(self) -> int | None:
+        s = self.repo.active_session()
+        return s.id if s else None
+
+
+def main() -> None:
+    """Точка входа реального запуска. Без токена/конфигурации не стартует."""
+    settings = Settings.from_env()
+    if not settings.telegram_ready:
+        raise SystemExit(
+            "Не заданы SECRETARY_BOT_TOKEN / SECRETARY_TARGET_CHAT_ID / SECRETARY_TARGET_THREAD_ID — "
+            "заполните .env (см. .env.example)"
+        )
+    if not settings.live_confirmed:
+        raise SystemExit("Безопасный режим: установите SECRETARY_LIVE=yes, чтобы запустить бота вживую")
+    logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    import httpx
+
+    from .storage import connect
+
+    api = BotApi(settings.bot_token, http=httpx.AsyncClient(timeout=httpx.Timeout(65)))
+    repo = Repo(connect(settings.db_path))
+    llm = create_llm(settings)
+    app = App(settings, repo, api, SystemClock(), llm)
+    asyncio.run(app.run())
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

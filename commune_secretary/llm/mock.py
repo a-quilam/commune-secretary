@@ -10,7 +10,14 @@ from __future__ import annotations
 
 import re
 
-from .base import AnalysisItem, Block, ClassificationResult, LLMClient, MemberRef, PickCategoryResult
+from .base import (
+    AnalysisItem,
+    Block,
+    ClassificationResult,
+    LLMClient,
+    MemberRef,
+    PickCategoryResult,
+)
 
 # Ключевые слова категорий. Порядок важен: сначала проверяются решающие маркеры.
 TASK_PATTERNS = [

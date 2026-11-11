@@ -1,0 +1,132 @@
+"""Rich Messages: разбор входящих блоков и исходящая публикация с откатом.
+
+Молчаливой подмены rich->text нет: любой откат фиксируется в PublishResult
+(fell_back=True, note с причиной).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from ..domain import TextBlock
+from .api import TelegramError
+from .normalize import _blocks_of
+
+
+class _ApiLike(Protocol):
+    """Минимальный интерфейс api, нужный publish (FakeApi совместим)."""
+
+    async def send_rich_message(self, chat_id, blocks, message_thread_id=None, **extra) -> dict: ...
+
+    async def send_document(self, chat_id, document, filename=..., caption=None,
+                            message_thread_id=None, **extra) -> dict: ...
+
+    async def send_message(self, chat_id, text, reply_markup=None, message_thread_id=None,
+                           parse_mode=None, **extra) -> dict: ...
+
+
+@dataclass
+class PublishResult:
+    """Итог публикации: каким методом отправлено и был ли откат от rich."""
+
+    sent_method: str  # sendRichMessage | sendDocument | sendMessage
+    message_id: int
+    fell_back: bool
+    note: str
+
+
+def parse_rich_blocks(msg: dict) -> list[TextBlock]:
+    """Блоки rich_message без потери порядка; обычное сообщение -> []."""
+    if not isinstance(msg.get("rich_message"), dict):
+        return []
+    return _blocks_of(msg)
+
+
+def _first_line(text: str) -> str:
+    return text.splitlines()[0] if text.strip() else ""
+
+
+def _short_caption(text: str) -> str:
+    """Короткая подпись к файлу (лимит подписи 1024, берём с запасом)."""
+    head = text.strip()
+    return head[:500] if head else "Протокол сессии"
+
+
+def _protocol_filename() -> str:
+    # время берём через storage-соглашение проекта: utcnow_iso, а не datetime.now напрямую
+    from ..storage import utcnow_iso
+
+    return f"protocol_{utcnow_iso()[:10]}.txt"
+
+
+async def publish(
+    api: _ApiLike,
+    chat_id: int,
+    thread_id: int | None,
+    text: str,
+    document: bytes | None,
+    use_rich: str,
+) -> PublishResult:
+    """Отправить протокол: sendRichMessage при on/auto, при ошибке — откат.
+
+    use_rich == "off" — сразу обычный путь (не считается откатом).
+    Документ при наличии отправляется файлом protocol_<дата>.txt с подписью.
+    """
+    if use_rich in ("on", "auto"):
+        blocks = [{"type": "paragraph", "text": _first_line(text)}]
+        try:
+            result = await _send_rich(api, chat_id, blocks, thread_id)
+            return PublishResult(
+                sent_method="sendRichMessage",
+                message_id=int((result or {}).get("message_id", 0)),
+                fell_back=False,
+                note="",
+            )
+        except TelegramError as e:
+            note = f"sendRichMessage недоступен (status={e.status}): {e.description}"
+        except Exception as e:  # защита от неожиданных форматов ответа
+            note = f"sendRichMessage упал: {e!r}"
+        return await _fallback(api, chat_id, thread_id, text, document, note)
+    return await _fallback(api, chat_id, thread_id, text, document, "use_rich=off", fell_back=False)
+
+
+async def _send_rich(api, chat_id: int, blocks: list[dict], thread_id: int | None) -> dict:
+    """sendRichMessage через send_rich_message либо через call (совместимость с FakeApi)."""
+    send = getattr(api, "send_rich_message", None)
+    if send is not None:
+        return await send(chat_id, blocks, message_thread_id=thread_id)
+    payload: dict[str, Any] = {"chat_id": chat_id, "blocks": blocks}
+    if thread_id is not None:
+        payload["message_thread_id"] = thread_id
+    return await api.call("sendRichMessage", payload)
+
+
+async def _fallback(
+    api: _ApiLike,
+    chat_id: int,
+    thread_id: int | None,
+    text: str,
+    document: bytes | None,
+    note: str,
+    fell_back: bool = True,
+) -> PublishResult:
+    """Обычный путь: файл при наличии документа, иначе текст."""
+    if document is not None:
+        result = await api.send_document(
+            chat_id,
+            document,
+            filename=_protocol_filename(),
+            caption=_short_caption(text),
+            message_thread_id=thread_id,
+        )
+        method = "sendDocument"
+    else:
+        result = await api.send_message(chat_id, text, message_thread_id=thread_id)
+        method = "sendMessage"
+    return PublishResult(
+        sent_method=method,
+        message_id=int((result or {}).get("message_id", 0)),
+        fell_back=fell_back,
+        note=note,
+    )

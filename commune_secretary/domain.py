@@ -43,7 +43,7 @@ class Status(StrEnum):
         }[self]
 
     @classmethod
-    def selectable(cls) -> tuple["Status", ...]:
+    def selectable(cls) -> tuple[Status, ...]:
         """Статусы, доступные участнику через кнопки."""
         return (
             Status.DONE,

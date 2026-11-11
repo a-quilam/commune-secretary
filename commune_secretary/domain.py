@@ -260,7 +260,7 @@ class CallbackParseError(ValueError):
     pass
 
 
-_CB_SIMPLE = re.compile(r"^(mn|rf|hp|qs|nme)$")
+_CB_SIMPLE = re.compile(r"^(mn|rf|hp|qs|qs\d+|nme|enme)$")
 _CB_Q = re.compile(r"^q(\d+):(\d+):([a-z]{2})(?::([-\w]+))?$")
 _CB_REQUEST = re.compile(r"^r(\d+):([a-z]{2})(?::?([-\w]+))?$")
 _CB_ADMIN = re.compile(r"^a([a-z])(?::?([-\w]+))?$")
@@ -283,7 +283,7 @@ def cb_status(status: Status) -> str:
     return CODE_OF[status]
 
 
-_REQUEST_ACTIONS = {"pk", "nk", "nn", "pg"}  # известный | не знаю | никого | страница
+_REQUEST_ACTIONS = {"pk", "nk", "nn", "pg", "hd"}  # known|не знаю|никого|страница|скрыть
 # меню, страница, карточка, архив, restore, add, список, стр., назад
 _ADMIN_ACTIONS = set("mpcxrdlgab")
 
@@ -291,7 +291,8 @@ _ADMIN_ACTIONS = set("mpcxrdlgab")
 def decode_cb(data: str) -> dict:
     """Разобрать callback_data. Поддержанные формы:
 
-    mn|rf|hp|qs|nme                 — простые экраны
+    mn|rf|hp|qs|qs<page>|nme|enme     — простые экраны (qs<page> -> {"screen":
+                                        "qs", "page": int})
     q<qid>:<ver>:<act>[:<arg>]      — действия над вопросом:
         st:<d|i|u|b|r|w> статус
         nt              — «это не задача»
@@ -305,6 +306,7 @@ def decode_cb(data: str) -> dict:
         nk              — «не знаю»
         nn              — «никого из списка»
         pg:<page>       — страница списка кандидатов
+        hd              — скрыть экран ввода username (запрос остаётся USERNAME)
     a<act>[:<arg>]                  — админ-действия:
         m               — открыть админку
         p:<page>        — страница списка участников
@@ -318,7 +320,10 @@ def decode_cb(data: str) -> dict:
     """
     m = _CB_SIMPLE.match(data)
     if m:
-        return {"screen": m.group(1)}
+        key = m.group(1)
+        if key.startswith("qs") and len(key) > 2:  # qs<page>, напр. qs2
+            return {"screen": "qs", "page": int(key[2:])}
+        return {"screen": key}
     m = _CB_Q.match(data)
     if m:
         arg = m.group(4)

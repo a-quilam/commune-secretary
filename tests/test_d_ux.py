@@ -1,7 +1,8 @@
-"""Группа D: UX и переадресация — экраны, контроллер, устаревшие кнопки.
+"""Группа D: UX и переадресация — экраны, контроллер, устаревшие кнопки (UX v2).
 
 Без сети: FakeApi как UIClientPort, MockLLM, время через FakeClock.
 Проверяются значения в БД и тексты экранов, а не только отсутствие исключений.
+Экраны и клавиатуры — по docs/UX_V2_SPEC.md §10–29.
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import UTC, datetime
 
-from commune_secretary.domain import Status, encode_q
+from commune_secretary.domain import Category, Status, encode_q
 from commune_secretary.llm.mock import MockLLM
 from commune_secretary.storage import Repo
 from commune_secretary.ui.controller import UIController
@@ -28,8 +29,8 @@ Q_KOVRIK = "Надо купить новый коврик в прихожую и
 Q_KRYLCO = "Обсудим ремонт крыльца на собрании в субботу."
 
 
-def make_ctrl(repo, clock, api: FakeApi, llm=None) -> UIController:
-    return UIController(repo, clock, llm or MockLLM(), api, group_chat_id=-1002000)
+def make_ctrl(repo, clock, api: FakeApi, llm=None, **kw) -> UIController:
+    return UIController(repo, clock, llm or MockLLM(), api, group_chat_id=-1002000, **kw)
 
 
 def register(repo, uid: int, name: str, username: str | None = None):
@@ -41,12 +42,12 @@ async def prime(api: FakeApi, chat: int = CHAT) -> int:
     return (await api.send_message(chat, "основной экран"))["message_id"]
 
 
-# 1. /start: регистрация и ровно одно основное сообщение
+# 1. /start: регистрация и ровно одна запись ui_state
 
 
 async def test_start_creates_single_ui_state(tmp_repo, clock, api):
     ctrl = make_ctrl(tmp_repo, clock, api)
-    screen, _is_main = await ctrl.handle_start(
+    screen, is_main = await ctrl.handle_start(
         {"id": UID, "first_name": "Ян", "last_name": "Иванов", "username": "yan"}, CHAT
     )
     assert "Ты зарегистрирован" in screen.text
@@ -124,7 +125,7 @@ async def test_prev_question_pv(tmp_repo, clock, api):
     assert "Установка домофона" in res.screen.text
 
 
-# 5. выбор статуса применяется немедленно
+# 5. выбор статуса применяется немедленно; после ответа открывается следующий
 
 
 async def test_status_done_updates_db(tmp_repo, clock, api):
@@ -138,7 +139,9 @@ async def test_status_done_updates_db(tmp_repo, clock, api):
     assert q.status == Status.DONE
     assert q.answered_at is not None
     assert q.version == q1.version + 1
-    assert "Статус: ✅" in res.screen.text
+    # UI-01 §10: после ответа открывается следующий неотвеченный вопрос
+    assert "Вопрос 2/2" in res.screen.text
+    assert "Кран на кухне" in res.screen.text
 
 
 # 6. смена статуса и устаревшая кнопка
@@ -161,7 +164,7 @@ async def test_stale_version_alert_no_mutation(tmp_repo, clock, api):
     assert q.version == q1.version + 2  # мутаций нет
 
 
-# 7. комментарий через текстовый ввод
+# 7. комментарий: UI-03 запрос текста; статус не выбран -> UI-04 (черновик)
 
 
 async def test_comment_saved(tmp_repo, clock, api):
@@ -171,7 +174,7 @@ async def test_comment_saved(tmp_repo, clock, api):
     ctrl = make_ctrl(tmp_repo, clock, api)
     mid = await prime(api)
     res = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version, "cm"))
-    assert "Напиши комментарий обычным сообщением" in res.screen.text
+    assert "Отправь комментарий следующим сообщением" in res.screen.text
     assert tmp_repo.get_ui_state(UID)["screen"]["s"] == "cm"
     tmsg = await api.send_message(CHAT, "защёлка стоит, саморезы доехали")
     tr = await ctrl.handle_text(UID, CHAT, "защёлка стоит, саморезы доехали", tmsg["message_id"])
@@ -179,7 +182,16 @@ async def test_comment_saved(tmp_repo, clock, api):
     assert tr.consumed is True
     assert tr.keep_user_message is False
     assert (CHAT, tmsg["message_id"]) in tr.delete
-    assert "Статус" in tr.screen.text  # вернулись на экран вопроса
+    # UI-04: статус не выбран — черновик сохранён, просим выбрать статус
+    assert "Выбери статус" in tr.screen.text
+    assert tmp_repo.get_ui_state(UID)["screen"]["s"] == "cmst"
+    # выбор статуса атомарно сохраняет и статус
+    draft_ver = tmp_repo.get_question(q1.id).version
+    res2 = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, draft_ver, "st", "d"))
+    q = tmp_repo.get_question(q1.id)
+    assert q.status == Status.DONE
+    assert q.comment == "защёлка стоит, саморезы доехали"
+    assert "Мои вопросы" in res2.screen.text  # последний вопрос отвечен -> UI-02
 
 
 # 8. ошибка хранилища: текст пользователя сохраняется
@@ -204,7 +216,7 @@ async def test_comment_save_error_keeps_user_message(tmp_repo, clock, api):
     assert tr.consumed is True
     assert tr.screen is not None
     assert tr.screen.alert is not None and "Не получилось сохранить" in tr.screen.alert
-    assert "Напиши комментарий" in tr.screen.text  # режим ввода остался
+    assert "Отправь комментарий" in tr.screen.text  # режим ввода остался
     assert repo.get_question(q1.id).comment is None  # ничего не записано
 
 
@@ -225,6 +237,8 @@ async def test_members_screen_page0(tmp_repo, clock, api):
     tos = [b for row in res.screen.keyboard for b in row if ":to:" in b.data]
     assert len(tos) == 8  # 8 на страницу
     assert all(b.data == encode_q(q1.id, q1.version, "to", b.data.split(":")[-1]) for b in tos)
+    # текущий ответственный в списке не показан
+    assert all("5001" not in b.data for b in tos)
 
 
 async def test_members_pagination_bounds(tmp_repo, clock, api):
@@ -248,7 +262,7 @@ async def test_members_pagination_bounds(tmp_repo, clock, api):
     assert len(tos3) == 2
 
 
-# 11. передача вопроса другому участнику
+# 11. передача вопроса: сразу, новому — экран вопроса через dm_screens
 
 
 async def test_forward_to_member(tmp_repo, clock, api):
@@ -266,10 +280,10 @@ async def test_forward_to_member(tmp_repo, clock, api):
     assert q.comment is None
     assert len(q.forward_history) == 1
     assert q.forward_history[0].from_user == UID and q.forward_history[0].to_user == 5003
-    assert len(res.dm) == 1
-    assert res.dm[0][0] == 5003
-    assert "Тебе передали вопрос 1" in res.dm[0][1]
-    assert "Установка домофона" in res.dm[0][1]
+    # §15/K12: новому ответственному открывается вопрос (dm_screens, не текст)
+    assert len(res.dm_screens) == 1
+    assert res.dm_screens[0][0] == 5003
+    assert "Установка домофона" in res.dm_screens[0][1].text
     assert res.alert is not None and "передан" in res.alert
     # передающего уводит к следующему его вопросу
     assert "Вопрос 1/1" in res.screen.text
@@ -289,13 +303,13 @@ async def test_forward_cycle_ab(tmp_repo, clock, api):
     r1 = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, 1, "to", "5002"))
     assert tmp_repo.get_question(q1.id).assignee_id == 5002
     assert tmp_repo.get_question(q1.id).version == 2
-    assert r1.dm[0][0] == 5002
+    assert r1.dm_screens[0][0] == 5002
     r2 = await ctrl.handle_callback(5002, CHAT, 2002, encode_q(q1.id, 2, "to", str(UID)))
     q = tmp_repo.get_question(q1.id)
     assert q.assignee_id == UID
     assert q.version == 3
     assert len(q.forward_history) == 2
-    assert r2.dm[0][0] == UID
+    assert r2.dm_screens[0][0] == UID
 
 
 # 13. устаревшие кнопки после передачи
@@ -318,7 +332,7 @@ async def test_stale_after_forward(tmp_repo, clock, api):
     assert q.version == q1.version + 1
 
 
-# 14. «это не задача»
+# 14. «это не задача»: UI-07, выбор категории переклассифицирует
 
 
 async def test_not_task_marks_and_leaves_queue(tmp_repo, clock, api):
@@ -328,15 +342,22 @@ async def test_not_task_marks_and_leaves_queue(tmp_repo, clock, api):
     ctrl = make_ctrl(tmp_repo, clock, api)
     mid = await prime(api)
     res = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version, "nt"))
+    # UI-07: сначала выбор категории, мутации нет
+    assert "Это не задача" in res.screen.text
+    labels = [b.label for row in res.screen.keyboard for b in row]
+    assert "💬 Обсуждение" in labels and "🗳 Коллективное решение" in labels
+    assert q1.not_task is False  # ничего не помечено до выбора категории
+    # выбор «Обсуждение»
+    res2 = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version, "nc", "d"))
     q = tmp_repo.get_question(q1.id)
     assert q.not_task is True
-    assert q.category.value == "decision"  # MockLLM: «обсудим» -> decision
-    assert q.status == Status.NEEDS_DECISION
-    assert ctrl.user_queue(UID) == []  # вопрос исчез из очереди
-    assert "Всё готово" in res.screen.text  # вопросов больше нет
+    assert q.category == Category.DISCUSSION
+    assert q.status == Status.DISCUSSION
+    assert ctrl.user_queue(UID) == []  # вопрос исчез из очереди задач
+    assert "Мои вопросы" in res2.screen.text  # §16: вопросов больше нет -> UI-02
 
 
-# 15. «всё готово» и реактивация после передачи
+# 15. все отвечены -> UI-02; новый вопрос передают — очередь видит 3
 
 
 async def test_all_done_and_reactivated_by_forward(tmp_repo, clock, api):
@@ -353,11 +374,12 @@ async def test_all_done_and_reactivated_by_forward(tmp_repo, clock, api):
     mid = await prime(api)
     await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version, "st", "d"))
     res2 = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q2.id, q2.version, "st", "i"))
-    assert "Всё готово" in res2.screen.text
+    assert "Мои вопросы" in res2.screen.text  # §10: все отвечены -> UI-02
+    assert "Отвечено: 2" in res2.screen.text
     # новый вопрос передают пользователю — снова есть что отвечать
     await ctrl.handle_callback(5002, CHAT, 2002, encode_q(q3.id, q3.version, "to", str(UID)))
-    res_rf = await ctrl.handle_callback(UID, CHAT, mid, "rf")
-    assert "Твои вопросы: 3" in res_rf.screen.text
+    res_rf = await ctrl.handle_callback(UID, CHAT, mid, "qs")
+    assert "Всего: 3" in res_rf.screen.text
     assert "Без ответа: 1" in res_rf.screen.text
 
 
@@ -367,8 +389,8 @@ async def test_all_done_and_reactivated_by_forward(tmp_repo, clock, api):
 async def test_name_change_flow(tmp_repo, clock, api):
     ctrl = make_ctrl(tmp_repo, clock, api)
     await ctrl.handle_start({"id": UID, "first_name": "Ян", "username": "yan"}, CHAT)
-    res = await ctrl.handle_callback(UID, CHAT, 1001, "nme")
-    assert "Как тебя записать в протоколе" in res.screen.text
+    res = await ctrl.handle_callback(UID, CHAT, 1001, "enme")
+    assert "Пришли новое имя" in res.screen.text
     tmsg = await api.send_message(CHAT, "Вячеслав")
     tr = await ctrl.handle_text(UID, CHAT, "Вячеслав", tmsg["message_id"])
     m = tmp_repo.get_member(UID)

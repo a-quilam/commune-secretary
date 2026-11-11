@@ -139,6 +139,7 @@ class FakeApi:
             "sendDocument": self.send_document,
             "deleteMessage": self.delete_message,
             "answerCallbackQuery": self.answer_callback_query,
+            "editMessageReplyMarkup": self.edit_message_reply_markup,
             "getChatMember": self.get_chat_member,
             "getMe": self.get_me,
         }.get(method)
@@ -272,6 +273,24 @@ class FakeApi:
             "answerCallbackQuery",
             {"callback_query_id": callback_query_id, "text": text},
             {"ok": True},
+        )
+
+    async def edit_message_reply_markup(
+        self, chat_id: int, message_id: int, reply_markup: dict | None = None, **extra
+    ) -> dict:
+        """editMessageReplyMarkup: убрать/заменить клавиатуру без изменения текста.
+
+        Заглушка только выводит reply_markup из _known_message_texts-логики
+        (текст не трогается) и пишет вызов в журнал. Неизвестное сообщение —
+        TelegramError 400, как в реальном API.
+        """
+        self._maybe_fail("editMessageReplyMarkup")
+        if (chat_id, message_id) not in self._known_message_texts:
+            raise TelegramError(400, "Bad Request: message to edit not found")
+        return self._record(
+            "editMessageReplyMarkup",
+            {"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup},
+            {"message_id": message_id, "chat": {"id": chat_id}},
         )
 
     async def get_chat_member(self, chat_id: int, user_id: int) -> dict:

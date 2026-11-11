@@ -28,6 +28,12 @@ def create_llm(settings: Settings):
     if settings.llm_mode == "real" or (settings.llm_mode == "auto" and settings.llm_api_key):
         if not settings.llm_api_key:
             raise LLMError("SECRETARY_LLM_MODE=real, но SECRETARY_LLM_API_KEY пуст")
+        log.info(
+            "LLM: реальный API base=%s model=%s (режим %s)",
+            settings.llm_api_base,
+            settings.llm_model,
+            settings.llm_mode,
+        )
         return OpenAICompatLLM(
             settings.llm_api_base,
             settings.llm_api_key,

@@ -64,6 +64,14 @@ class OpenAICompatLLM(LLMClient):
         self.timeout = timeout
         self._http = http  # инъекция для тестов (MockTransport); иначе создаём сами
 
+    async def _client(self) -> httpx.AsyncClient:
+        """Собственный клиент с trust_env: HTTPS_PROXY из окружения применяется
+        (RouterAI через локальный прокси при systemd-запуске — см. README)."""
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=self.timeout)
+            self._owns_http = True
+        return self._http
+
     # ---- низкоуровневый вызов ----
     async def _chat(self, system: str, user: str) -> str:
         url = f"{self.api_base}/chat/completions"
@@ -81,8 +89,8 @@ class OpenAICompatLLM(LLMClient):
             if self._http is not None:
                 resp = await self._http.post(url, json=body, headers=headers)
             else:
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
-                    resp = await client.post(url, json=body, headers=headers)
+                client = await self._client()
+                resp = await client.post(url, json=body, headers=headers)
         except (httpx.HTTPError, OSError) as e:
             raise LLMError(f"LLM: сетевая ошибка: {e!r}") from e
         try:

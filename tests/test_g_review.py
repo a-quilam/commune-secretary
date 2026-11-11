@@ -15,7 +15,7 @@ from commune_secretary.publisher import MAX_ATTEMPTS, deliver_pending
 from commune_secretary.renderer import build_final_document
 from commune_secretary.storage import snapshot_questions
 from tests.fake_env import FakeApi, make_message
-from tests.test_f_scenarios import PROTOCOL, make_app, register, send_protocol
+from tests.test_f_scenarios import PROTOCOL, make_app, press, register, send_protocol
 
 CHAT = -1002000
 THREAD = 55
@@ -54,7 +54,10 @@ async def test_g1_insert_question_idempotent(tmp_path):
     from commune_secretary.domain import Category
 
     sid_row = repo.create_session(
-        compute_cycle(clock.now()).start, compute_cycle(clock.now()).end, SessionState.AWAITING_PROTOCOL, clock.now()
+        compute_cycle(clock.now()).start,
+        compute_cycle(clock.now()).end,
+        SessionState.AWAITING_PROTOCOL,
+        clock.now(),
     )
     q1 = repo.insert_question(sid_row.id, 1, "block:3", "текст", Category.TASK, None, None)
     q2 = repo.insert_question(sid_row.id, 1, "block:3", "текст", Category.TASK, None, None)
@@ -104,7 +107,9 @@ async def test_g3_outbox_failed_after_max_attempts(tmp_path):
     register(app, 5001, "Ян", "yan")
 
     class BoomApi(FakeApi):
-        async def send_message(self, chat_id, text, reply_markup=None, message_thread_id=None, parse_mode=None, **extra):
+        async def send_message(
+            self, chat_id, text, reply_markup=None, message_thread_id=None, parse_mode=None, **extra
+        ):
             raise RuntimeError("network down")
 
     boom = BoomApi()
@@ -152,7 +157,9 @@ async def test_g4_reminder_not_duplicated_after_failed_delivery(tmp_path):
 
 async def test_g5_failed_update_is_unclaimed(tmp_path):
     """Сбой обработки -> claim снят -> повторная доставка возможна."""
-    app, repo, clock, api = make_app(tmp_path, msk(2026, 1, 13, 12, 0, 5))  # после 12:00 — сокращённый цикл
+    app, repo, clock, api = make_app(
+        tmp_path, msk(2026, 1, 13, 12, 0, 5)
+    )  # после 12:00 — сокращённый цикл
     register(app, 5001, "Ян", "yan")
     await app.handle_scheduled(clock.now())
 
@@ -208,7 +215,9 @@ async def test_g6_protocol_fixed_after_analysis(tmp_path):
     await app.handle_scheduled(clock.now())
     snap = repo.get_snapshot(sid)
     assert snap["protocol_message_id"] == 101, "основной протокол зафиксирован анализом"
-    assert "Домофон и шлагбаум" not in snap["protocol_text"], "основной текст — из проанализированного"
+    assert "Домофон и шлагбаум" not in snap["protocol_text"], (
+        "основной текст — из проанализированного"
+    )
     assert len(snap["questions"]) == 5, "повторного анализа по копии нет"
     doc = build_final_document(snap).text
     assert "1. Домофон." in doc, "исходный пункт проанализированного протокола в документе"
@@ -269,10 +278,14 @@ def test_g9_header_date_is_msk():
     """Дедлайн вт 21:30 MSK = ср по UTC; заголовок и имя файла — MSK-дата."""
 
     bounds = compute_cycle(msk(2026, 1, 6, 22, 0))
-    snap = snapshot_questions([], type("S", (), {"id": 1, "cycle_start": bounds.start, "cycle_end": bounds.end})())
+    snap = snapshot_questions(
+        [], type("S", (), {"id": 1, "cycle_start": bounds.start, "cycle_end": bounds.end})()
+    )
     doc = build_final_document(snap)
     assert "13.01.2026" in doc.text, "дата заголовка по MSK"
-    assert doc.filename == "protocol_13.01.2026.txt".replace(".", "") or doc.filename.startswith("protocol_")
+    assert doc.filename == "protocol_13.01.2026.txt".replace(".", "") or doc.filename.startswith(
+        "protocol_"
+    )
     assert "13012026" in doc.filename, "имя файла по MSK-дате"
 
 
@@ -293,3 +306,49 @@ async def test_g10_app_run_stop(tmp_path):
     stop.set()
     await asyncio.wait_for(task, timeout=2)
     assert task.done()
+
+
+# ==== G11: «message is not modified» не порождает дубли-сообщения (UX) ====
+
+
+async def test_g11_not_modified_no_duplicate_message(tmp_path):
+    """Повторный показ того же экрана не шлёт новое сообщение (спам)."""
+    app, repo, clock, api = make_app(tmp_path, msk(2026, 1, 13, 12, 0, 5))
+    register(app, 5002, "Влад", "vlad")
+    await app.handle_scheduled(clock.now())
+    await send_protocol(app, PROTOCOL, mid=101)
+    sid = repo.active_session().id
+    q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
+    mid = repo.get_ui_state(5002)["message_id"]
+    assert mid is not None
+
+    before = len(api.messages(5002, "sendMessage"))
+    # нажимаем «назад»/«вперёд» так, чтобы экран вернулся к тому же тексту:
+    # nx -> pv (тот же вопрос, тот же экран)
+    ver = repo.get_question(q.id).version
+    await press(app, repo, 5002, f"q{q.id}:{ver}:nx", 90001)
+    await press(app, repo, 5002, f"q{q.id}:{ver + 1}:pv", 90002)
+    after = len(api.messages(5002, "sendMessage"))
+    # второй показ возвращает на тот же вопрос: editMessageText с тем же текстом
+    # дал бы TelegramError «message is not modified» — дубли быть не должно
+    assert after == before, "«not modified» не порождает новое сообщение"
+
+
+async def test_g11_edit_failure_falls_back_to_new_message(tmp_path):
+    """Реальный сбой edit (сообщение удалено) -> экран отправляется новым сообщением."""
+    app, repo, clock, api = make_app(tmp_path, msk(2026, 1, 13, 12, 0, 5))
+    register(app, 5002, "Влад", "vlad")
+    await app.handle_scheduled(clock.now())
+    await send_protocol(app, PROTOCOL, mid=101)
+    sid = repo.active_session().id
+    q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
+    from commune_secretary.tg.api import TelegramError
+
+    before = len(api.messages(5002, "sendMessage"))
+    api.fail("editMessageText", TelegramError(400, "Bad Request: message to edit not found"))
+    ver = repo.get_question(q.id).version
+    await press(app, repo, 5002, f"q{q.id}:{ver}:st:d", 90011)
+    msgs = api.messages(5002, "sendMessage")
+    assert len(msgs) == before + 1, "фолбэк: экран доставлен ровно одним новым сообщением"
+    new_mid = msgs[-1].result["message_id"]
+    assert repo.get_ui_state(5002)["message_id"] == new_mid, "ui_state обновлён"

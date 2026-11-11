@@ -12,9 +12,7 @@ from .api import TelegramError
 GROUP_STATUSES = ("member", "administrator", "creator")
 
 
-async def ensure_member(
-    repo: Repo, api, settings: Settings, tg_user: dict, at: datetime
-) -> Member:
+async def ensure_member(repo: Repo, api, settings: Settings, tg_user: dict, at: datetime) -> Member:
     """Upsert member по данным Telegram-пользователя (вызов при /start).
 
     display_name = "first_name last_name".strip() или username;

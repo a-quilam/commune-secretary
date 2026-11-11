@@ -33,7 +33,9 @@ def seed_session(
     bounds = compute_cycle(clock.now())
     sess = repo.find_session_by_cycle(bounds.start)
     if sess is None:
-        sess = repo.create_session(bounds.start, bounds.end, SessionState(session_state), clock.now())
+        sess = repo.create_session(
+            bounds.start, bounds.end, SessionState(session_state), clock.now()
+        )
     elif sess.state != SessionState(session_state):
         repo.update_session(sess.id, state=SessionState(session_state))
         sess = repo.get_session(sess.id)

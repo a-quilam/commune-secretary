@@ -19,7 +19,9 @@ from tests.fixtures.ux_seed import seed_session
 CHAT = 9001  # личный чат пользователя
 UID = 5001
 
-Q_DOMOFON = "Установка домофона. Влад купил защёлку, установить планирует в воскресенье, ждёт саморезы."
+Q_DOMOFON = (
+    "Установка домофона. Влад купил защёлку, установить планирует в воскресенье, ждёт саморезы."
+)
 Q_KRAN = "Кран на кухне капает. Марк сказал, что поменяет прокладку на неделе."
 Q_POSTY = "Серия постов про коммунаров для канала. Яся обещала написать первый пост ещё до НГ."
 Q_KOVRIK = "Надо купить новый коврик в прихожую и повесить зеркало, кто займётся?"
@@ -67,7 +69,8 @@ async def test_start_creates_single_ui_state(tmp_repo, clock, api):
 async def test_main_screen_counts(tmp_repo, clock, api):
     register(tmp_repo, UID, "Ян", "yan")
     _, qs = seed_session(
-        tmp_repo, clock,
+        tmp_repo,
+        clock,
         [(Q_DOMOFON, ""), (Q_KRAN, ""), (Q_POSTY, ""), (Q_KOVRIK, "")],
         [UID, UID, UID, UID],
     )
@@ -91,7 +94,8 @@ async def test_main_screen_counts(tmp_repo, clock, api):
 async def test_next_question_nx(tmp_repo, clock, api):
     register(tmp_repo, UID, "Ян", "yan")
     _, qs = seed_session(
-        tmp_repo, clock,
+        tmp_repo,
+        clock,
         [(Q_DOMOFON, ""), (Q_KRAN, ""), (Q_POSTY, ""), (Q_KOVRIK, "")],
         [UID, UID, UID, UID],
     )
@@ -105,7 +109,8 @@ async def test_next_question_nx(tmp_repo, clock, api):
 async def test_prev_question_pv(tmp_repo, clock, api):
     register(tmp_repo, UID, "Ян", "yan")
     _, qs = seed_session(
-        tmp_repo, clock,
+        tmp_repo,
+        clock,
         [(Q_DOMOFON, ""), (Q_KRAN, ""), (Q_POSTY, ""), (Q_KOVRIK, "")],
         [UID, UID, UID, UID],
     )
@@ -335,7 +340,8 @@ async def test_all_done_and_reactivated_by_forward(tmp_repo, clock, api):
     register(tmp_repo, UID, "Ян", "yan")
     register(tmp_repo, 5002, "Яся", "yasya")
     _, qs = seed_session(
-        tmp_repo, clock,
+        tmp_repo,
+        clock,
         [(Q_DOMOFON, ""), (Q_KRAN, ""), (Q_POSTY, "")],
         [UID, UID, 5002],
     )

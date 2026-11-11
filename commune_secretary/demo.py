@@ -93,7 +93,7 @@ async def run_demo() -> str:
                 },
             }
         )
-    for u in api.updates[-len(USERS):]:
+    for u in api.updates[-len(USERS) :]:
         await app.handle_update(u)
     api.updates.clear()
     say(f"Зарегистрированы участники: {[m.display_name for m in repo.list_members()]}")
@@ -115,7 +115,9 @@ async def run_demo() -> str:
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
     questions = repo.list_questions(session.id)
-    say(f"Анализ выполнен: вопросов {len(questions)}; модель: {repo.get_session(session.id).llm_mode}")
+    say(
+        f"Анализ выполнен: вопросов {len(questions)}; модель: {repo.get_session(session.id).llm_mode}"
+    )
     for q in questions:
         who = q.assignee_name or "—"
         say(f"  {q.local_no}. [{q.category.value}] {q.source_text.splitlines()[0][:60]!r} -> {who}")
@@ -128,7 +130,9 @@ async def run_demo() -> str:
     async def press(user: int, data: str, update_id: int) -> None:
         """Нажатие кнопки: callback в личном чате на основном сообщении."""
         mid = repo.get_ui_state(user)["message_id"]
-        cb = make_callback_update(data, user_id=user, chat_id=user, message_id=mid, update_id=update_id)
+        cb = make_callback_update(
+            data, user_id=user, chat_id=user, message_id=mid, update_id=update_id
+        )
         api.push_update(cb)
         await app.handle_update(cb)
         for c in api.calls:
@@ -136,7 +140,11 @@ async def run_demo() -> str:
                 say(f"  [{user}] бот: {c.payload['text']}")
 
     for uid, _name, _uname in USERS:
-        mine = [q for q in questions if q.assignee_id == uid and not q.not_task and q.category.value == "task"]
+        mine = [
+            q
+            for q in questions
+            if q.assignee_id == uid and not q.not_task and q.category.value == "task"
+        ]
         for i, q in enumerate(mine):
             ver = repo.get_question(q.id).version
             codes = ["d", "i", "u", "b"]
@@ -152,8 +160,11 @@ async def run_demo() -> str:
             await press(5003, f"q{q.id}:{ver}:to:{mark_uid}", 70002)
             say(f"Переадресация: вопрос {q.local_no} Яся -> Марк")
 
-    answered = sum(1 for q in repo.list_questions(session.id) if q.status.value != "no_answer"
-                   and q.category.value == "task")
+    answered = sum(
+        1
+        for q in repo.list_questions(session.id)
+        if q.status.value != "no_answer" and q.category.value == "task"
+    )
     say(f"Отвечено на задачи: {answered}")
 
     # --- ответ после дедлайна не меняет итог ---
@@ -161,19 +172,27 @@ async def run_demo() -> str:
     await app.handle_scheduled(clock.now())
     late_user = 5002
     late_q = next(
-        (q for q in repo.list_questions(session.id) if q.assignee_id == late_user and q.category.value == "task"),
+        (
+            q
+            for q in repo.list_questions(session.id)
+            if q.assignee_id == late_user and q.category.value == "task"
+        ),
         None,
     )
     if late_q is not None:
         ver = repo.get_question(late_q.id).version
         await press(late_user, f"q{late_q.id}:{ver}:st:d", 80001)
         after = repo.get_question(late_q.id)
-        say(f"Ответ в 21:30:00 строго после границы: статус вопроса = {after.status.value} (не изменился)")
+        say(
+            f"Ответ в 21:30:00 строго после границы: статус вопроса = {after.status.value} (не изменился)"
+        )
 
     clock.advance(seconds=1)
     await app.handle_scheduled(clock.now())
     session = repo.get_session(session.id)
-    say(f"Дедлайн 21:30: снимок создан, сессия закрыта: state={session.state.value}, published_at={session.published_at is not None}")
+    say(
+        f"Дедлайн 21:30: снимок создан, сессия закрыта: state={session.state.value}, published_at={session.published_at is not None}"
+    )
 
     # --- итоговый документ ---
     doc_rows = [o for o in repo.outbox_by_session(session.id) if o["kind"] == "final_protocol"]
@@ -184,9 +203,11 @@ async def run_demo() -> str:
         say(doc["text"])
         say("=== КОНЕЦ ДОКУМЕНТА ===")
         say("")
-        say(f"Отправлен в топик методом: отправок sendMessage={len(api.messages(CHAT_ID, 'sendMessage'))}, "
+        say(
+            f"Отправлен в топик методом: отправок sendMessage={len(api.messages(CHAT_ID, 'sendMessage'))}, "
             f"sendDocument={len(api.messages(CHAT_ID, 'sendDocument'))} "
-            f"(outbox: {[(o['kind'], o['status']) for o in doc_rows]})")
+            f"(outbox: {[(o['kind'], o['status']) for o in doc_rows]})"
+        )
     return "\n".join(out)
 
 

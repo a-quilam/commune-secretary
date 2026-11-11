@@ -43,6 +43,7 @@ TUE_END = msk(2026, 1, 13, 21, 30)  # следующий вторник 21:30 �
 
 # ==== инфраструктура ====
 
+
 def make_app(tmp_path, now):
     """Собрать приложение целиком на фейках (без сети и реального времени)."""
     clock = FakeClock(now)
@@ -80,7 +81,9 @@ async def push_group_message(app: App, text: str, message_id: int, user_id: int 
 
 def reminders_sent(api: FakeApi) -> list:
     return [
-        c for c in api.messages(CHAT, "sendMessage") if REMINDER_TEXT in (c.payload.get("text") or "")
+        c
+        for c in api.messages(CHAT, "sendMessage")
+        if REMINDER_TEXT in (c.payload.get("text") or "")
     ]
 
 
@@ -94,9 +97,7 @@ def sessions_count(repo: Repo) -> int:
     return repo.conn.execute("SELECT COUNT(*) AS c FROM sessions").fetchone()["c"]
 
 
-async def start_session(
-    tmp_path, *, with_protocol: bool = True, register: bool = True
-):
+async def start_session(tmp_path, *, with_protocol: bool = True, register: bool = True):
     """Сессия, начавшаяся вт 22:00; протокол (по желанию) в тот же вечер в 23:00."""
     app, repo, clock, api = make_app(tmp_path, TUE_START)
     if register:
@@ -158,9 +159,7 @@ async def test_a04_wed_0600_reminder_exactly_once_and_idempotent(tmp_path):
     assert REMINDER_TEXT in reminders_sent(api)[0].payload["text"]
     session = repo.get_session(sid)
     assert session.reminder_sent is True
-    outbox = [
-        o for o in repo.outbox_by_session(sid) if o["kind"] in ("notice", "reminder")
-    ]
+    outbox = [o for o in repo.outbox_by_session(sid) if o["kind"] in ("notice", "reminder")]
     assert len(outbox) == 1
     clock.advance(minutes=5)  # 06:05
     await app.handle_scheduled(clock.now())

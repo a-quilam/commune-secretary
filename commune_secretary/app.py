@@ -29,7 +29,10 @@ def create_llm(settings: Settings):
         if not settings.llm_api_key:
             raise LLMError("SECRETARY_LLM_MODE=real, но SECRETARY_LLM_API_KEY пуст")
         return OpenAICompatLLM(
-            settings.llm_api_base, settings.llm_api_key, settings.llm_model, timeout=settings.llm_timeout
+            settings.llm_api_base,
+            settings.llm_api_key,
+            settings.llm_model,
+            timeout=settings.llm_timeout,
         )
     log.warning(
         "!!! LLM_MODE=mock: используется ДЕТЕРМИНИРОВАННЫЙ fake-LLM. "
@@ -212,7 +215,9 @@ class App:
                 chat_id, "Команды: /start — регистрация. Всё остальное — кнопками."
             )
             return
-        result = await self.controller.handle_text(user_id, chat_id, text, message_id=msg.get("message_id"))
+        result = await self.controller.handle_text(
+            user_id, chat_id, text, message_id=msg.get("message_id")
+        )
         await self._apply_text_result(user_id, chat_id, result, msg.get("message_id"))
 
     async def _handle_callback_query(self, cq: dict) -> None:
@@ -228,7 +233,9 @@ class App:
             await self._answer(cq_id, "Неизвестная кнопка")
             return
         try:
-            result = await self.controller.handle_callback(user_id, chat_id, message_id, data, cq_id)
+            result = await self.controller.handle_callback(
+                user_id, chat_id, message_id, data, cq_id
+            )
         except Exception:
             log.exception("сбой callback %s", data)
             await self._answer(cq_id, "Ошибка, попробуйте ещё раз")
@@ -244,7 +251,9 @@ class App:
                 self.repo.set_member_dm_ok(uid, True)
             except TelegramError as exc:
                 log.warning("личное уведомление %s не доставлено: %s", uid, exc)
-                self.repo.upsert_poll_delivery(self._active_session_id(), uid, "no_dm", error=str(exc))
+                self.repo.upsert_poll_delivery(
+                    self._active_session_id(), uid, "no_dm", error=str(exc)
+                )
         if not result.answered:
             await self._answer(cq_id, result.alert)
 
@@ -270,7 +279,9 @@ class App:
             return
         try:
             info = await self.api.get_chat_member(self.settings.target_chat_id, user_id)
-            self.repo.set_member_group_flag(user_id, info.get("status") in ("member", "administrator", "creator"))
+            self.repo.set_member_group_flag(
+                user_id, info.get("status") in ("member", "administrator", "creator")
+            )
         except TelegramError as exc:
             log.info("не удалось проверить членство %s: %s", user_id, exc)
 
@@ -293,8 +304,12 @@ def main() -> None:
             "заполните .env (см. .env.example)"
         )
     if not settings.live_confirmed:
-        raise SystemExit("Безопасный режим: установите SECRETARY_LIVE=yes, чтобы запустить бота вживую")
-    logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        raise SystemExit(
+            "Безопасный режим: установите SECRETARY_LIVE=yes, чтобы запустить бота вживую"
+        )
+    logging.basicConfig(
+        level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
     # токен бота часть URL каждого запроса: httpx на INFO пишет URL в лог — глушим
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)

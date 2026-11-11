@@ -17,7 +17,9 @@ log = logging.getLogger("secretary.publisher")
 MAX_ATTEMPTS = 5
 
 
-def enqueue_final(repo, session_id: int, doc: FinalDoc, protocol_message: dict | None = None) -> int | None:
+def enqueue_final(
+    repo, session_id: int, doc: FinalDoc, protocol_message: dict | None = None
+) -> int | None:
     """Поставить итоговый документ в очередь. Идемпотентно: одна запись на сессию.
 
     Записи 'sent' (уже в Telegram) и 'pending' (ещё не доставлен) блокируют
@@ -59,7 +61,9 @@ def enqueue_notice(repo, session_id: int, text: str, kind: str = "notice") -> in
     return repo.enqueue_outbox(session_id, kind, {"text": text, "kind": kind})
 
 
-async def deliver_one(repo, api, row: dict, chat_id: int, thread_id: int | None, use_rich: str) -> bool:
+async def deliver_one(
+    repo, api, row: dict, chat_id: int, thread_id: int | None, use_rich: str
+) -> bool:
     """Отправить один outbox-элемент. Возвращает True при подтверждённой доставке."""
     payload = row["payload"]
     kind = payload.get("kind") or row["kind"]
@@ -88,7 +92,10 @@ async def deliver_one(repo, api, row: dict, chat_id: int, thread_id: int | None,
         # отправка удалась, отметка не успела: at-least-once, повтор может продублировать
         log.error("outbox #%s отправлен, но отметка в БД не удалась: %s", row["id"], exc)
         return False
-    repo.log("published", f"outbox={row['id']} method={result.sent_method} fell_back={result.fell_back} note={result.note}")
+    repo.log(
+        "published",
+        f"outbox={row['id']} method={result.sent_method} fell_back={result.fell_back} note={result.note}",
+    )
     return True
 
 
@@ -106,7 +113,9 @@ def _mark_attempt(repo, row: dict, status: str, error: str) -> None:
         log.error("outbox #%s исчерпаны попытки (%s): помечен failed", row["id"], error)
 
 
-async def deliver_pending(repo, api, chat_id: int, thread_id: int | None, use_rich: str = "auto") -> int:
+async def deliver_pending(
+    repo, api, chat_id: int, thread_id: int | None, use_rich: str = "auto"
+) -> int:
     """Отправить все ожидающие элементы. Ограничение попыток от вечного повтора."""
     sent = 0
     for row in repo.pending_outbox():

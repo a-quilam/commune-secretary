@@ -119,7 +119,9 @@ class FakeApi:
             "username": self.bot_username,
         }
 
-    async def get_updates(self, offset: int, timeout: int, allowed_updates: list[str]) -> list[dict]:
+    async def get_updates(
+        self, offset: int, timeout: int, allowed_updates: list[str]
+    ) -> list[dict]:
         self.get_updates_calls += 1
         if timeout:
             await asyncio.sleep(0)
@@ -184,8 +186,14 @@ class FakeApi:
         self._known_message_texts[(chat_id, mid)] = text
         return self._record(
             "sendMessage",
-            {"chat_id": chat_id, "text": text, "reply_markup": reply_markup,
-             "message_thread_id": message_thread_id, "parse_mode": parse_mode, **extra},
+            {
+                "chat_id": chat_id,
+                "text": text,
+                "reply_markup": reply_markup,
+                "message_thread_id": message_thread_id,
+                "parse_mode": parse_mode,
+                **extra,
+            },
             result,
         )
 
@@ -208,8 +216,14 @@ class FakeApi:
         result = {"message_id": message_id, "chat": {"id": chat_id}, "text": text}
         return self._record(
             "editMessageText",
-            {"chat_id": chat_id, "message_id": message_id, "text": text,
-             "reply_markup": reply_markup, "parse_mode": parse_mode, **extra},
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "reply_markup": reply_markup,
+                "parse_mode": parse_mode,
+                **extra,
+            },
             result,
         )
 
@@ -233,8 +247,14 @@ class FakeApi:
         }
         return self._record(
             "sendDocument",
-            {"chat_id": chat_id, "document": document, "filename": filename,
-             "caption": caption, "message_thread_id": message_thread_id, **extra},
+            {
+                "chat_id": chat_id,
+                "document": document,
+                "filename": filename,
+                "caption": caption,
+                "message_thread_id": message_thread_id,
+                **extra,
+            },
             result,
         )
 
@@ -243,16 +263,22 @@ class FakeApi:
         if (chat_id, message_id) not in self._known_message_texts:
             raise TelegramError(400, "Bad Request: message to delete not found")
         self._known_message_texts.pop((chat_id, message_id))
-        return self._record("deleteMessage", {"chat_id": chat_id, "message_id": message_id}, {"ok": True})
+        return self._record(
+            "deleteMessage", {"chat_id": chat_id, "message_id": message_id}, {"ok": True}
+        )
 
     async def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> dict:
         return self._record(
-            "answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text}, {"ok": True}
+            "answerCallbackQuery",
+            {"callback_query_id": callback_query_id, "text": text},
+            {"ok": True},
         )
 
     async def get_chat_member(self, chat_id: int, user_id: int) -> dict:
         return self._record(
-            "getChatMember", {"chat_id": chat_id, "user_id": user_id}, {"status": "member", "user": {"id": user_id}}
+            "getChatMember",
+            {"chat_id": chat_id, "user_id": user_id},
+            {"status": "member", "user": {"id": user_id}},
         )
 
     # удобное чтение последнего экрана
@@ -305,7 +331,11 @@ def make_callback_update(
     update_id: int = 90001,
     thread_id: int | None = None,
 ) -> dict:
-    msg: dict[str, Any] = {"message_id": message_id, "date": 0, "chat": {"id": chat_id, "type": "private"}}
+    msg: dict[str, Any] = {
+        "message_id": message_id,
+        "date": 0,
+        "chat": {"id": chat_id, "type": "private"},
+    }
     if thread_id is not None:
         msg["message_thread_id"] = thread_id
     return {
@@ -373,7 +403,9 @@ def make_rich_message(
     return {"update_id": uid, "message": msg}
 
 
-def mk_member(user_id: int, name: str, username: str | None = None, variants: list[str] | None = None) -> Member:
+def mk_member(
+    user_id: int, name: str, username: str | None = None, variants: list[str] | None = None
+) -> Member:
     return Member(
         tg_user_id=user_id,
         display_name=name,
@@ -419,7 +451,9 @@ class Harness:
         """Выполнить все запланированные переходы, назначенные на текущий момент."""
         await self.app.handle_scheduled(self.clock.now())
 
-    async def group_message(self, text: str, user_id: int | None = None, message_id: int | None = None) -> None:
+    async def group_message(
+        self, text: str, user_id: int | None = None, message_id: int | None = None
+    ) -> None:
         """Отправить сообщение в целевой топик от имени участника группы."""
         self.api.push_update(
             make_message(

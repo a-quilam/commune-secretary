@@ -23,11 +23,13 @@ class _ApiLike(Protocol):
 
     async def send_rich_message(self, chat_id, blocks, message_thread_id=None, **extra) -> dict: ...
 
-    async def send_document(self, chat_id, document, filename=..., caption=None,
-                            message_thread_id=None, **extra) -> dict: ...
+    async def send_document(
+        self, chat_id, document, filename=..., caption=None, message_thread_id=None, **extra
+    ) -> dict: ...
 
-    async def send_message(self, chat_id, text, reply_markup=None, message_thread_id=None,
-                           parse_mode=None, **extra) -> dict: ...
+    async def send_message(
+        self, chat_id, text, reply_markup=None, message_thread_id=None, parse_mode=None, **extra
+    ) -> dict: ...
 
 
 @dataclass
@@ -110,7 +112,9 @@ async def publish(
                 note = f"sendRichMessage упал: {e!r}"
             return await _fallback(api, chat_id, thread_id, text, document, note, filename=filename)
     plain_note = "документ отправлен файлом" if document is not None else "use_rich=off"
-    return await _fallback(api, chat_id, thread_id, text, document, plain_note, fell_back=False, filename=filename)
+    return await _fallback(
+        api, chat_id, thread_id, text, document, plain_note, fell_back=False, filename=filename
+    )
 
 
 async def _send_rich(api, chat_id: int, blocks: list[dict], thread_id: int | None) -> dict:

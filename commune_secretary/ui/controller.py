@@ -38,6 +38,12 @@ from .screens import WEEKDAYS_RU
 _STATUS_BY_CODE = {k: v for k, v in STATUS_CODES.items() if isinstance(v, Status)}
 
 
+def _is_not_modified(exc: Exception) -> bool:
+    """Telegram «message is not modified» — экран уже показывает этот текст."""
+    s = str(exc).lower()
+    return "not modified" in s or "message is not modified" in s
+
+
 class UIClientPort(Protocol):
     """Порт Telegram. FakeApi из tests/fake_env совместим."""
 
@@ -180,7 +186,7 @@ class UIController:
 
     def _rf(self, user_id: int) -> tuple[Screen, dict]:
         """Перерисовать текущий экран (кнопка 🔄 Обновить)."""
-        st = (self.repo.get_ui_state(user_id).get("screen") or {})
+        st = self.repo.get_ui_state(user_id).get("screen") or {}
         s = st.get("s")
         if s in ("q", "cm", "fw") and st.get("qid") is not None:
             qid = st["qid"]
@@ -271,7 +277,9 @@ class UIController:
             await self.ui.answer_callback_query(callback_query_id, res.alert)
         return res
 
-    async def _q_callback(self, user_id: int, parsed: dict) -> tuple[Screen, dict, str | None, list]:
+    async def _q_callback(
+        self, user_id: int, parsed: dict
+    ) -> tuple[Screen, dict, str | None, list]:
         qid: int = parsed["qid"]
         ver: int = parsed["ver"]
         action: str = parsed["action"]
@@ -367,7 +375,9 @@ class UIController:
         screen, state = self._render_q(q, viewer=user_id)
         return screen, state, "Не понял кнопку", []
 
-    async def _forward(self, user_id: int, q: Question, arg: str | None) -> tuple[Screen, dict, str | None, list]:
+    async def _forward(
+        self, user_id: int, q: Question, arg: str | None
+    ) -> tuple[Screen, dict, str | None, list]:
         try:
             new_uid = int(arg or "")
         except ValueError:
@@ -385,7 +395,10 @@ class UIController:
         arch = f"Передано {target.display_name}: {was}"
         if q.llm_notes:
             arch = f"{q.llm_notes} | {arch}"
-        hist = [*q.forward_history, ForwardEvent(user_id, new_uid, target.display_name, self.clock.now())]
+        hist = [
+            *q.forward_history,
+            ForwardEvent(user_id, new_uid, target.display_name, self.clock.now()),
+        ]
         self.repo.update_question(
             qid=q.id,
             forward_history=hist,
@@ -395,7 +408,12 @@ class UIController:
             comment=None,
             llm_notes=arch,
         )
-        dm = [(new_uid, f"📥 Тебе передали вопрос {q.local_no}: {scr.title_of(q)}. Открой 📋 Мои вопросы")]
+        dm = [
+            (
+                new_uid,
+                f"📥 Тебе передали вопрос {q.local_no}: {scr.title_of(q)}. Открой 📋 Мои вопросы",
+            )
+        ]
 
         queue = self.user_queue(user_id)  # переданный вопрос уже не в очереди
         alert = "✅ Вопрос передан"
@@ -406,7 +424,9 @@ class UIController:
         return screen, state, alert, dm
 
     # ==== текстовый ввод ====
-    async def handle_text(self, user_id: int, chat_id: int, text: str, message_id: int | None = None) -> TextResult:
+    async def handle_text(
+        self, user_id: int, chat_id: int, text: str, message_id: int | None = None
+    ) -> TextResult:
         st = self.repo.get_ui_state(user_id).get("screen") or {}
         s = st.get("s")
         if s == "cm":
@@ -425,7 +445,9 @@ class UIController:
             return TextResult(screen=screen)
         if not text.strip():  # пустой — отмена
             screen, state = self._question(user_id, q.id)
-            deleted = await self._apply_screen(user_id, chat_id, screen, state, user_message_id=message_id)
+            deleted = await self._apply_screen(
+                user_id, chat_id, screen, state, user_message_id=message_id
+            )
             return TextResult(screen=screen, delete=deleted)
         if q.assignee_id != user_id:
             screen, state = self._question(user_id, q.id)
@@ -433,13 +455,19 @@ class UIController:
         try:
             self.repo.update_question(q.id, comment=text.strip())
         except Exception:
-            prompt = replace(scr.comment_prompt_screen(q), alert="Не получилось сохранить, попробуй ещё раз")
+            prompt = replace(
+                scr.comment_prompt_screen(q), alert="Не получилось сохранить, попробуй ещё раз"
+            )
             return TextResult(screen=prompt, keep_user_message=True)
         screen, state = self._question(user_id, q.id)
-        deleted = await self._apply_screen(user_id, chat_id, screen, state, user_message_id=message_id)
+        deleted = await self._apply_screen(
+            user_id, chat_id, screen, state, user_message_id=message_id
+        )
         return TextResult(screen=screen, delete=deleted)
 
-    async def _text_name(self, user_id: int, chat_id: int, text: str, message_id: int | None) -> TextResult:
+    async def _text_name(
+        self, user_id: int, chat_id: int, text: str, message_id: int | None
+    ) -> TextResult:
         name = text.strip()
         if not name:
             screen, state = self._name(user_id)
@@ -459,7 +487,9 @@ class UIController:
         if old and old != name:
             self.repo.add_name_variant(user_id, old)
         screen = replace(scr.welcome_screen(name, False), alert="✏️ Имя записал")
-        deleted = await self._apply_screen(user_id, chat_id, screen, {"s": "welcome"}, user_message_id=message_id)
+        deleted = await self._apply_screen(
+            user_id, chat_id, screen, {"s": "welcome"}, user_message_id=message_id
+        )
         return TextResult(screen=screen, delete=deleted)
 
     # ==== применение экрана через порт ====
@@ -486,9 +516,12 @@ class UIController:
         if main_mid:
             try:
                 await self.ui.edit_message_text(chat_id, main_mid, screen.text, kb)
-            except Exception:
-                sent = await self._send(chat_id, screen)
-                new_mid = sent["message_id"]
+            except Exception as exc:
+                if _is_not_modified(exc):
+                    pass  # экран уже показывает этот текст — дубль не нужен
+                else:
+                    sent = await self._send(chat_id, screen)
+                    new_mid = sent["message_id"]
         else:
             sent = await self._send(chat_id, screen)
             new_mid = sent["message_id"]

@@ -89,6 +89,7 @@ class FlakyApi(FakeApi):
 
 # ==== инфраструктура ====
 
+
 def make_app(tmp_path, now, api: FakeApi | None = None):
     clock = FakeClock(now)
     api = api or FakeApi()
@@ -126,14 +127,27 @@ async def seed(
     bounds = compute_cycle(clock.now(), "Europe/Moscow")
     sid = repo.create_session(bounds.start, bounds.end, state, clock.now()).id
     if protocol_text:
-        upd = make_message(protocol_text, user_id=5002, chat_id=CHAT, thread_id=THREAD, message_id=101)
+        upd = make_message(
+            protocol_text, user_id=5002, chat_id=CHAT, thread_id=THREAD, message_id=101
+        )
         await app.handle_update(upd)
     blocks = extract_blocks(protocol_text) if protocol_text else []
     return app, repo, clock, api, sid, blocks
 
 
-def add_question(repo: Repo, sid: int, blocks, needle: str, *, at, status=Status.NO_ANSWER,
-                 category: Category = Category.TASK, assignee_id=None, assignee_name=None, **extra) -> int:
+def add_question(
+    repo: Repo,
+    sid: int,
+    blocks,
+    needle: str,
+    *,
+    at,
+    status=Status.NO_ANSWER,
+    category: Category = Category.TASK,
+    assignee_id=None,
+    assignee_name=None,
+    **extra,
+) -> int:
     b = next(b for b in blocks if needle in b.text)
     return repo.insert_question(
         sid,
@@ -170,7 +184,7 @@ def segment_for(text: str, needle: str, next_needle: str | None) -> str:
     start = text.find(needle)
     assert start >= 0, f"блок {needle!r} не найден в документе"
     end = text.find(next_needle, start) if next_needle else len(text)
-    return text[start:end if end > start else len(text)]
+    return text[start : end if end > start else len(text)]
 
 
 def db_count(repo: Repo, table: str, sid: int) -> int:
@@ -194,8 +208,9 @@ async def test_e01_all_answered_markers_and_responsible(tmp_path):
     ]
     qids = []
     for needle, (uid, name), st in zip(NEEDLES, ASSIGNEES, statuses, strict=False):
-        qid = add_question(repo, sid, blocks, needle, at=clock.now(),
-                           assignee_id=uid, assignee_name=name)
+        qid = add_question(
+            repo, sid, blocks, needle, at=clock.now(), assignee_id=uid, assignee_name=name
+        )
         repo.update_question(qid, status=st, answered_at=clock.now())
         qids.append(qid)
     await close_at_deadline(app, clock)
@@ -210,8 +225,7 @@ async def test_e02_no_answers_shown(tmp_path):
     """Никто не ответил: в тексте «⚪» и «Нет ответа»."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
     for needle, (uid, name) in zip(NEEDLES, ASSIGNEES, strict=False):
-        add_question(repo, sid, blocks, needle, at=clock.now(),
-                     assignee_id=uid, assignee_name=name)
+        add_question(repo, sid, blocks, needle, at=clock.now(), assignee_id=uid, assignee_name=name)
     await close_at_deadline(app, clock)
     text = final_text(repo, sid)
     assert "⚪" in text
@@ -222,13 +236,16 @@ async def test_e02_no_answers_shown(tmp_path):
 async def test_e03_partial_answers_responsible_named(tmp_path):
     """Частично ответили: у неотвеченных указан «Ответственный: <имя>»."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
-    q1 = add_question(repo, sid, blocks, NEEDLES[0], at=clock.now(),
-                      assignee_id=5001, assignee_name="Ян")
+    q1 = add_question(
+        repo, sid, blocks, NEEDLES[0], at=clock.now(), assignee_id=5001, assignee_name="Ян"
+    )
     repo.update_question(q1, status=Status.DONE, answered_at=clock.now())
-    add_question(repo, sid, blocks, NEEDLES[1], at=clock.now(),
-                 assignee_id=5002, assignee_name="Влад")
-    add_question(repo, sid, blocks, NEEDLES[2], at=clock.now(),
-                 assignee_id=5005, assignee_name="Лиза")
+    add_question(
+        repo, sid, blocks, NEEDLES[1], at=clock.now(), assignee_id=5002, assignee_name="Влад"
+    )
+    add_question(
+        repo, sid, blocks, NEEDLES[2], at=clock.now(), assignee_id=5005, assignee_name="Лиза"
+    )
     await close_at_deadline(app, clock)
     text = final_text(repo, sid)
     seg2 = segment_for(text, NEEDLES[1], NEEDLES[2])
@@ -241,15 +258,14 @@ async def test_e03_partial_answers_responsible_named(tmp_path):
 async def test_e04_forwarded_question_shows_last_addressee(tmp_path):
     """Передача вопроса: в тексте имя НОВОГО адресата (последний в forward_history)."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
-    q1 = add_question(repo, sid, blocks, NEEDLES[0], at=clock.now(),
-                      assignee_id=5001, assignee_name="Ян")
+    q1 = add_question(
+        repo, sid, blocks, NEEDLES[0], at=clock.now(), assignee_id=5001, assignee_name="Ян"
+    )
     repo.update_question(
         q1,
         assignee_id=5003,
         assignee_name="Яся",
-        forward_history=[
-            ForwardEvent(from_user=5001, to_user=5003, to_name="Яся", at=clock.now())
-        ],
+        forward_history=[ForwardEvent(from_user=5001, to_user=5003, to_name="Яся", at=clock.now())],
     )
     await close_at_deadline(app, clock)
     text = final_text(repo, sid)
@@ -261,8 +277,9 @@ async def test_e04_forwarded_question_shows_last_addressee(tmp_path):
 async def test_e05_not_task_discussion_no_no_answer_line(tmp_path):
     """«Это не задача»: категория discussion -> «💬 Обсуждение», без строки «Нет ответа»."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
-    q1 = add_question(repo, sid, blocks, NEEDLES[0], at=clock.now(),
-                      assignee_id=5001, assignee_name="Ян")
+    q1 = add_question(
+        repo, sid, blocks, NEEDLES[0], at=clock.now(), assignee_id=5001, assignee_name="Ян"
+    )
     repo.update_question(q1, not_task=1, category=Category.DISCUSSION)
     await close_at_deadline(app, clock)
     text = final_text(repo, sid)
@@ -275,8 +292,16 @@ async def test_e05_not_task_discussion_no_no_answer_line(tmp_path):
 async def test_e06_long_protocol_sent_as_document(tmp_path):
     """Протокол > 4096 символов: отправка через sendDocument, filename protocol_*."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path, protocol_text=long_protocol())
-    add_question(repo, sid, blocks, "материал номер 3", at=clock.now(),
-                 assignee_id=5001, assignee_name="Ян", status=Status.DONE)
+    add_question(
+        repo,
+        sid,
+        blocks,
+        "материал номер 3",
+        at=clock.now(),
+        assignee_id=5001,
+        assignee_name="Ян",
+        status=Status.DONE,
+    )
     await close_at_deadline(app, clock)
     docs = api.messages(CHAT, "sendDocument")
     assert docs, "длинный протокол должен уйти файлом"
@@ -290,8 +315,16 @@ async def test_e06_long_protocol_sent_as_document(tmp_path):
 async def test_e07_short_protocol_sent_as_message(tmp_path):
     """Короткий протокол: обычный sendMessage, без документа."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
-    add_question(repo, sid, blocks, NEEDLES[0], at=clock.now(),
-                 assignee_id=5001, assignee_name="Ян", status=Status.IN_PROGRESS)
+    add_question(
+        repo,
+        sid,
+        blocks,
+        NEEDLES[0],
+        at=clock.now(),
+        assignee_id=5001,
+        assignee_name="Ян",
+        status=Status.IN_PROGRESS,
+    )
     await close_at_deadline(app, clock)
     assert api.messages(CHAT, "sendDocument") == []
     msgs = api.messages(CHAT, "sendMessage")
@@ -303,8 +336,16 @@ async def test_e07_short_protocol_sent_as_message(tmp_path):
 async def test_e08_preserve_check_and_original_lines_kept(tmp_path):
     """Сохранность исходного текста: preserve_check ok и все строки протокола в документе."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
-    add_question(repo, sid, blocks, NEEDLES[0], at=clock.now(),
-                 assignee_id=5001, assignee_name="Ян", status=Status.DONE)
+    add_question(
+        repo,
+        sid,
+        blocks,
+        NEEDLES[0],
+        at=clock.now(),
+        assignee_id=5001,
+        assignee_name="Ян",
+        status=Status.DONE,
+    )
     await close_at_deadline(app, clock)
     snapshot = repo.get_snapshot(sid)
     assert snapshot is not None
@@ -324,8 +365,16 @@ async def test_e09_send_failure_keeps_pending_then_retry_delivers(tmp_path):
     app, repo, clock, api, sid, blocks = await seed(
         tmp_path, protocol_text=long_protocol(), api=flaky
     )
-    add_question(repo, sid, blocks, "материал номер 3", at=clock.now(),
-                 assignee_id=5001, assignee_name="Ян", status=Status.DONE)
+    add_question(
+        repo,
+        sid,
+        blocks,
+        "материал номер 3",
+        at=clock.now(),
+        assignee_id=5001,
+        assignee_name="Ян",
+        status=Status.DONE,
+    )
     clock.set(TUE_END)
     await app.handle_scheduled(clock.now())
     rows = final_rows(repo, sid)
@@ -370,8 +419,9 @@ async def test_e11_old_session_purged_after_new_cycle(tmp_path):
     """После публикации и старта нового цикла старая сессия удалена целиком."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
     for needle, (uid, name) in zip(NEEDLES, ASSIGNEES, strict=False):
-        qid = add_question(repo, sid, blocks, needle, at=clock.now(),
-                           assignee_id=uid, assignee_name=name)
+        qid = add_question(
+            repo, sid, blocks, needle, at=clock.now(), assignee_id=uid, assignee_name=name
+        )
         repo.update_question(qid, status=Status.DONE, answered_at=clock.now())
     await close_at_deadline(app, clock)
     assert repo.get_session(sid).published_at is not None
@@ -389,8 +439,16 @@ async def test_e11_old_session_purged_after_new_cycle(tmp_path):
 async def test_e12_published_to_target_thread(tmp_path):
     """Публикация идёт в целевой топик: message_thread_id == 55."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
-    add_question(repo, sid, blocks, NEEDLES[0], at=clock.now(),
-                 assignee_id=5001, assignee_name="Ян", status=Status.DONE)
+    add_question(
+        repo,
+        sid,
+        blocks,
+        NEEDLES[0],
+        at=clock.now(),
+        assignee_id=5001,
+        assignee_name="Ян",
+        status=Status.DONE,
+    )
     await close_at_deadline(app, clock)
     msgs = api.messages(CHAT, "sendMessage")
     assert msgs
@@ -408,9 +466,7 @@ async def test_e13_no_protocol_closed_no_protocol_zero_questions(tmp_path):
     assert session.closed_at is not None
     assert repo.list_questions(sid) == []
     assert repo.get_snapshot(sid) is not None  # снимок (пустой) фиксируется один раз
-    notices = [
-        o for o in repo.outbox_by_session(sid) if o["kind"] == "notice"
-    ]
+    notices = [o for o in repo.outbox_by_session(sid) if o["kind"] == "notice"]
     assert len(notices) == 1 and notices[0]["status"] == "sent"
     assert "Протокол собрания не поступил" in notices[0]["payload"]["text"]
 

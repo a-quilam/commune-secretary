@@ -70,7 +70,9 @@ class FakeClock(Clock):
     def advance(self, **kwargs) -> None:
         self._now = self._now + timedelta(**kwargs)
 
-    def set_msk(self, weekday: int, hour: int, minute: int = 0, second: int = 0, weeks_ahead: int = 0) -> datetime:
+    def set_msk(
+        self, weekday: int, hour: int, minute: int = 0, second: int = 0, weeks_ahead: int = 0
+    ) -> datetime:
         """Поставить часы на ближайший указанный день недели в MSK.
 
         Если сегодня уже этот день недели и время прошло — берём следующую неделю.
@@ -137,7 +139,9 @@ def compute_cycle(now: datetime, tz_name: str = DEFAULT_TZ) -> CycleBounds:
         raise ValueError("compute_cycle: ожидается aware datetime (с tzinfo), получен наивный")
     msk_now = now.astimezone(tz_of(DEFAULT_TZ))
     # ближайший вторник 22:00, который мог бы быть стартом текущего цикла
-    anchor = msk_now.replace(hour=SESSION_START_TIME[0], minute=SESSION_START_TIME[1], second=0, microsecond=0)
+    anchor = msk_now.replace(
+        hour=SESSION_START_TIME[0], minute=SESSION_START_TIME[1], second=0, microsecond=0
+    )
     days = (SESSION_START_WD - anchor.weekday()) % 7
     anchor = anchor + timedelta(days=days)
     if anchor > msk_now:  # вторник до 22:00: текущий цикл начался неделю назад

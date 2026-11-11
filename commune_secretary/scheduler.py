@@ -59,13 +59,17 @@ class SessionFlow:
         except Exception:
             log.exception("доставка outbox не удалась (повторится)")
 
-    async def ensure_session(self, now: datetime, bounds: CycleBounds | None = None) -> Session | None:
+    async def ensure_session(
+        self, now: datetime, bounds: CycleBounds | None = None
+    ) -> Session | None:
         bounds = bounds or compute_cycle(now, self.settings.tz)
         if bounds.gap_after_deadline(now):
             return None  # вторник 21:30–22:00: между сессиями
         session = self.repo.find_session_by_cycle(bounds.start)
         if session is None:
-            session = self.repo.create_session(bounds.start, bounds.end, SessionState.AWAITING_PROTOCOL, now)
+            session = self.repo.create_session(
+                bounds.start, bounds.end, SessionState.AWAITING_PROTOCOL, now
+            )
             self.repo.log("session_created", f"id={session.id} start={bounds.start.isoformat()}")
         return session
 
@@ -84,11 +88,18 @@ class SessionFlow:
             return
         if session.state == SessionState.AWAITING_PROTOCOL:
             candidate = self._protocol_candidate(session)
-            need_analysis = session.analysis_done or (now >= bounds.analysis_at and candidate is not None)
+            need_analysis = session.analysis_done or (
+                now >= bounds.analysis_at and candidate is not None
+            )
             if need_analysis and not session.analysis_done:
                 await self.run_analysis(session, now)
                 return
-            if not need_analysis and now >= bounds.reminder_at and not session.reminder_sent and candidate is None:
+            if (
+                not need_analysis
+                and now >= bounds.reminder_at
+                and not session.reminder_sent
+                and candidate is None
+            ):
                 await self._send_reminder(session)
         elif session.state == SessionState.COLLECTING:
             await self._retry_polls(session)
@@ -150,7 +161,10 @@ class SessionFlow:
                 [Block(index=b.index, text=b.text, heading=b.heading) for b in blocks], refs
             )
         except LLMError as exc:
-            log.error("LLM недоступна (%s); применяю детерминированный MockLLM — ПОДМЕНА ЯВНАЯ, не тихая", exc)
+            log.error(
+                "LLM недоступна (%s); применяю детерминированный MockLLM — ПОДМЕНА ЯВНАЯ, не тихая",
+                exc,
+            )
             llm = MockLLM()
             llm_mode = "mock_fallback"
             result = await llm.classify_blocks(
@@ -172,11 +186,15 @@ class SessionFlow:
             category = item.category
             if category == Category.TASK:
                 status = Status.NO_ANSWER
-                assignee_id, assignee_name = self._resolve_assignee(item.owner, item.owner_candidates, members)
+                assignee_id, assignee_name = self._resolve_assignee(
+                    item.owner, item.owner_candidates, members
+                )
             else:
                 # упоминание человека в решении/обсуждении — НЕ назначение
                 # (см. ТЗ); имя сохраняем как owner_guess для протокола
-                status = Status.NEEDS_DECISION if category == Category.DECISION else Status.DISCUSSION
+                status = (
+                    Status.NEEDS_DECISION if category == Category.DECISION else Status.DISCUSSION
+                )
                 assignee_id, assignee_name = None, None
             self.repo.insert_question(
                 session.id,
@@ -231,8 +249,13 @@ class SessionFlow:
 
         questions = self.repo.list_questions(session.id)
         for member in self.repo.list_members():
-            mine = [q for q in questions if q.assignee_id == member.tg_user_id and q.category == Category.TASK
-                    and not q.not_task]
+            mine = [
+                q
+                for q in questions
+                if q.assignee_id == member.tg_user_id
+                and q.category == Category.TASK
+                and not q.not_task
+            ]
             if not mine:
                 continue
             screen = screens.main_screen(
@@ -252,7 +275,9 @@ class SessionFlow:
         delivery = self.repo.poll_delivery(session.id, user_id)
         try:
             if delivery and delivery.get("message_id"):
-                await self.api.edit_message_text(user_id, delivery["message_id"], screen.text, keyboard)
+                await self.api.edit_message_text(
+                    user_id, delivery["message_id"], screen.text, keyboard
+                )
                 mid = delivery["message_id"]
             else:
                 msg = await self.api.send_message(user_id, screen.text, keyboard)
@@ -260,7 +285,9 @@ class SessionFlow:
         except Exception as exc:  # TelegramError/сеть: помечаем и повторим позже
             status = "no_dm" if _is_blocked(str(exc)) else "failed"
             self.repo.upsert_poll_delivery(session.id, user_id, status, error=str(exc))
-            self.repo.log("poll_delivery_failed", f"session={session.id} user={user_id} {status}: {exc}")
+            self.repo.log(
+                "poll_delivery_failed", f"session={session.id} user={user_id} {status}: {exc}"
+            )
             return
         self.repo.upsert_poll_delivery(session.id, user_id, "sent", message_id=mid)
         self.repo.set_member_dm_ok(user_id, True)
@@ -275,13 +302,17 @@ class SessionFlow:
                 mine = [
                     q
                     for q in self.repo.list_questions(session.id)
-                    if q.assignee_id == member.tg_user_id and q.category == Category.TASK and not q.not_task
+                    if q.assignee_id == member.tg_user_id
+                    and q.category == Category.TASK
+                    and not q.not_task
                 ]
                 if not mine:
                     continue
                 from .ui import screens
 
-                screen = screens.main_screen(member.display_name, self._stats(mine), session_active=True)
+                screen = screens.main_screen(
+                    member.display_name, self._stats(mine), session_active=True
+                )
                 await self._deliver_screen(session, member.tg_user_id, screen)
 
     # ==== напоминание ====
@@ -291,7 +322,10 @@ class SessionFlow:
         # напоминание уже в очереди/доставлено (переживает сбой после отправки)?
         rows = [r for r in self.repo.outbox_by_session(session.id) if r["kind"] == "reminder"]
         if any(r["status"] in ("pending", "sent") for r in rows):
-            if any(r["status"] == "sent" for r in rows) and not self.repo.get_session(session.id).reminder_sent:
+            if (
+                any(r["status"] == "sent" for r in rows)
+                and not self.repo.get_session(session.id).reminder_sent
+            ):
                 self.repo.update_session(session.id, reminder_sent=True)
             return
         enqueue_notice(self.repo, session.id, REMINDER_TEXT, kind="reminder")
@@ -311,7 +345,11 @@ class SessionFlow:
         ok = False
         for row in rows:
             if await deliver_one(
-                self.repo, self.api, row, self.settings.target_chat_id, self.settings.target_thread_id,
+                self.repo,
+                self.api,
+                row,
+                self.settings.target_chat_id,
+                self.settings.target_thread_id,
                 self.settings.use_rich,
             ):
                 ok = True
@@ -332,7 +370,9 @@ class SessionFlow:
         snap = snapshot_questions(questions, session)
         snap["supplements"] = supplements
         if candidate:
-            snap["protocol_text"] = candidate["payload"].get("text") or candidate["payload"].get("doc_text") or ""
+            snap["protocol_text"] = (
+                candidate["payload"].get("text") or candidate["payload"].get("doc_text") or ""
+            )
             snap["protocol_chat_id"] = candidate["chat_id"]
             snap["protocol_message_id"] = candidate["message_id"]
         created = self.repo.save_snapshot(session.id, snap, now)  # один раз (уникальность)
@@ -347,7 +387,9 @@ class SessionFlow:
         if candidate is None and not questions:
             enqueue_notice(self.repo, session.id, NO_PROTOCOL_TEXT, kind="notice")
             await self._deliver_notice(session)
-            self.repo.update_session(session.id, state=SessionState.CLOSED_NO_PROTOCOL, closed_at=now)
+            self.repo.update_session(
+                session.id, state=SessionState.CLOSED_NO_PROTOCOL, closed_at=now
+            )
             self.repo.log("closed_no_protocol", f"session={session.id}")
             return
 
@@ -358,14 +400,20 @@ class SessionFlow:
             if row["kind"] != "final_protocol" or row["status"] != "pending":
                 continue
             if await deliver_one(
-                self.repo, self.api, row, self.settings.target_chat_id, self.settings.target_thread_id,
+                self.repo,
+                self.api,
+                row,
+                self.settings.target_chat_id,
+                self.settings.target_thread_id,
                 self.settings.use_rich,
             ):
                 delivered = True
         if delivered:
             self.repo.update_session(session.id, published_at=now)
         self.repo.update_session(session.id, state=SessionState.CLOSED, closed_at=now)
-        self.repo.log("closed", f"session={session.id} snapshot_created={created} delivered={delivered}")
+        self.repo.log(
+            "closed", f"session={session.id} snapshot_created={created} delivered={delivered}"
+        )
 
     async def _flush_outbox(self) -> None:
         from .publisher import deliver_pending
@@ -383,7 +431,8 @@ class SessionFlow:
         """Удаляет содержимое закрытых сессий (все доставки подтверждены). Возвращает число."""
         purged = 0
         for s_row in self.repo.conn.execute(
-            "SELECT id FROM sessions WHERE id != ? AND state IN ('closed','closed_no_protocol')", (keep_session_id,)
+            "SELECT id FROM sessions WHERE id != ? AND state IN ('closed','closed_no_protocol')",
+            (keep_session_id,),
         ).fetchall():
             sid = s_row["id"]
             rows = self.repo.outbox_by_session(sid)

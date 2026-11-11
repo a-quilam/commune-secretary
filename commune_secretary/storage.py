@@ -261,12 +261,16 @@ class Repo:
         return self._member_from_row(row) if row else None
 
     def list_members(self) -> list[Member]:
-        rows = self.conn.execute("SELECT * FROM members ORDER BY display_name COLLATE NOCASE").fetchall()
+        rows = self.conn.execute(
+            "SELECT * FROM members ORDER BY display_name COLLATE NOCASE"
+        ).fetchall()
         return [self._member_from_row(r) for r in rows]
 
     def set_member_group_flag(self, user_id: int, in_group: bool) -> None:
         with self.tx() as c:
-            c.execute("UPDATE members SET is_group_member=? WHERE tg_user_id=?", (int(in_group), user_id))
+            c.execute(
+                "UPDATE members SET is_group_member=? WHERE tg_user_id=?", (int(in_group), user_id)
+            )
 
     def set_member_dm_ok(self, user_id: int, ok: bool) -> None:
         with self.tx() as c:
@@ -297,7 +301,9 @@ class Repo:
         )
 
     # ==== сессии ====
-    def create_session(self, cycle_start: datetime, cycle_end: datetime, state: SessionState, at: datetime) -> Session:
+    def create_session(
+        self, cycle_start: datetime, cycle_end: datetime, state: SessionState, at: datetime
+    ) -> Session:
         with self.tx() as c:
             cur = c.execute(
                 """INSERT INTO sessions(cycle_start, cycle_end, state, created_at) VALUES(?,?,?,?)""",
@@ -311,7 +317,8 @@ class Repo:
 
     def find_session_by_cycle(self, cycle_start: datetime) -> Session | None:
         row = self.conn.execute(
-            "SELECT * FROM sessions WHERE cycle_start=? ORDER BY id DESC LIMIT 1", (iso(cycle_start),)
+            "SELECT * FROM sessions WHERE cycle_start=? ORDER BY id DESC LIMIT 1",
+            (iso(cycle_start),),
         ).fetchone()
         return self._session_from_row(row) if row else None
 
@@ -366,7 +373,9 @@ class Repo:
         )
 
     # ==== сообщения протокола ====
-    def upsert_protocol_message(self, session_id: int, msg: SourceMessage, score: float, at: datetime) -> int:
+    def upsert_protocol_message(
+        self, session_id: int, msg: SourceMessage, score: float, at: datetime
+    ) -> int:
         """Вставка/обновление сообщения по (chat_id, message_id).
 
         Повторная доставка того же message_id и поздние edit обновляют существующую строку.
@@ -385,7 +394,10 @@ class Repo:
                     "is_bot": msg.is_bot,
                     "kind": msg.kind,
                     "text": msg.text,
-                    "blocks": [{"text": b.text, "kind": b.kind, "entities_json": b.entities_json} for b in msg.blocks],
+                    "blocks": [
+                        {"text": b.text, "kind": b.kind, "entities_json": b.entities_json}
+                        for b in msg.blocks
+                    ],
                     "doc_name": msg.doc_name,
                     "doc_text": msg.doc_text,
                     "raw": msg.raw_json,
@@ -475,7 +487,8 @@ class Repo:
             except sqlite3.IntegrityError:
                 # (session_id, local_no) уже есть: идемпотентный повтор анализа
                 row = c.execute(
-                    "SELECT id FROM questions WHERE session_id=? AND local_no=?", (session_id, local_no)
+                    "SELECT id FROM questions WHERE session_id=? AND local_no=?",
+                    (session_id, local_no),
                 ).fetchone()
                 return int(row["id"])
 
@@ -554,7 +567,12 @@ class Repo:
             if k == "forward_history":
                 v = json.dumps(
                     [
-                        {"from_user": e.from_user, "to_user": e.to_user, "to_name": e.to_name, "at": iso(e.at)}
+                        {
+                            "from_user": e.from_user,
+                            "to_user": e.to_user,
+                            "to_name": e.to_name,
+                            "at": iso(e.at),
+                        }
                         for e in v
                     ],
                     ensure_ascii=False,
@@ -581,7 +599,12 @@ class Repo:
     def get_ui_state(self, user_id: int) -> dict:
         row = self.conn.execute("SELECT * FROM ui_state WHERE user_id=?", (user_id,)).fetchone()
         if not row:
-            return {"user_id": user_id, "chat_id": None, "message_id": None, "screen": {"s": "main"}}
+            return {
+                "user_id": user_id,
+                "chat_id": None,
+                "message_id": None,
+                "screen": {"s": "main"},
+            }
         return {
             "user_id": user_id,
             "chat_id": row["chat_id"],
@@ -589,23 +612,39 @@ class Repo:
             "screen": json.loads(row["screen"]),
         }
 
-    def set_ui_state(self, user_id: int, chat_id: int | None, message_id: int | None, screen: dict) -> None:
+    def set_ui_state(
+        self, user_id: int, chat_id: int | None, message_id: int | None, screen: dict
+    ) -> None:
         with self.tx() as c:
             c.execute(
                 """INSERT INTO ui_state(user_id, chat_id, message_id, screen, updated_at)
                    VALUES(?,?,?,?,?)
                    ON CONFLICT(user_id) DO UPDATE SET chat_id=excluded.chat_id,
                        message_id=excluded.message_id, screen=excluded.screen, updated_at=excluded.updated_at""",
-                (user_id, chat_id, message_id, json.dumps(screen, ensure_ascii=False), utcnow_iso()),
+                (
+                    user_id,
+                    chat_id,
+                    message_id,
+                    json.dumps(screen, ensure_ascii=False),
+                    utcnow_iso(),
+                ),
             )
 
     # ==== доставка опросов ====
-    def upsert_poll_delivery(self, session_id: int, user_id: int, status: str, message_id: int | None = None,
-                             error: str | None = None, attempts: int | None = None) -> None:
+    def upsert_poll_delivery(
+        self,
+        session_id: int,
+        user_id: int,
+        status: str,
+        message_id: int | None = None,
+        error: str | None = None,
+        attempts: int | None = None,
+    ) -> None:
         with self.tx() as c:
             if attempts is None:
                 row = c.execute(
-                    "SELECT attempts FROM poll_delivery WHERE session_id=? AND user_id=?", (session_id, user_id)
+                    "SELECT attempts FROM poll_delivery WHERE session_id=? AND user_id=?",
+                    (session_id, user_id),
                 ).fetchone()
                 attempts = (row["attempts"] if row else 0) + 1
             c.execute(
@@ -644,7 +683,9 @@ class Repo:
                 return False
 
     def get_snapshot(self, session_id: int) -> dict | None:
-        row = self.conn.execute("SELECT * FROM snapshots WHERE session_id=?", (session_id,)).fetchone()
+        row = self.conn.execute(
+            "SELECT * FROM snapshots WHERE session_id=?", (session_id,)
+        ).fetchone()
         return json.loads(row["data"]) if row else None
 
     def enqueue_outbox(self, session_id: int, kind: str, payload: dict) -> int:
@@ -656,15 +697,24 @@ class Repo:
             return int(cur.lastrowid)
 
     def pending_outbox(self) -> list[dict]:
-        rows = self.conn.execute("SELECT * FROM outbox WHERE status='pending' ORDER BY id").fetchall()
+        rows = self.conn.execute(
+            "SELECT * FROM outbox WHERE status='pending' ORDER BY id"
+        ).fetchall()
         return [{**r, "payload": json.loads(r["payload"])} for r in rows]
 
     def outbox_by_session(self, session_id: int) -> list[dict]:
-        rows = self.conn.execute("SELECT * FROM outbox WHERE session_id=? ORDER BY id", (session_id,)).fetchall()
+        rows = self.conn.execute(
+            "SELECT * FROM outbox WHERE session_id=? ORDER BY id", (session_id,)
+        ).fetchall()
         return [{**r, "payload": json.loads(r["payload"])} for r in rows]
 
-    def mark_outbox(self, outbox_id: int, status: str, tg_message_id: int | None = None,
-                    error: str | None = None) -> None:
+    def mark_outbox(
+        self,
+        outbox_id: int,
+        status: str,
+        tg_message_id: int | None = None,
+        error: str | None = None,
+    ) -> None:
         with self.tx() as c:
             c.execute(
                 """UPDATE outbox SET status=?, attempts=attempts+1, last_error=?,
@@ -677,10 +727,15 @@ class Repo:
     # ==== журнал ====
     def log(self, kind: str, detail: str = "") -> None:
         with self.tx() as c:
-            c.execute("INSERT INTO event_log(at, kind, detail) VALUES(?,?,?)", (utcnow_iso(), kind, detail))
+            c.execute(
+                "INSERT INTO event_log(at, kind, detail) VALUES(?,?,?)",
+                (utcnow_iso(), kind, detail),
+            )
 
     def last_log(self, limit: int = 50) -> list[dict]:
-        rows = self.conn.execute("SELECT * FROM event_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        rows = self.conn.execute(
+            "SELECT * FROM event_log ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -705,7 +760,12 @@ def snapshot_questions(questions: list[Question], session: Session) -> dict:
                 "not_task": q.not_task,
                 "comment": q.comment,
                 "forward_history": [
-                    {"from_user": e.from_user, "to_user": e.to_user, "to_name": e.to_name, "at": iso(e.at)}
+                    {
+                        "from_user": e.from_user,
+                        "to_user": e.to_user,
+                        "to_name": e.to_name,
+                        "at": iso(e.at),
+                    }
                     for e in q.forward_history
                 ],
             }

@@ -41,7 +41,11 @@ def _status_lines(q: dict) -> list[str]:
     comment = (q.get("comment") or "").strip()
     lines: list[str] = []
     if q.get("not_task") or cat in ("decision", "discussion"):
-        label = "🗳️ Требует решения собрания" if (cat == "decision" or status == "needs_decision") else "💬 Обсуждение"
+        label = (
+            "🗳️ Требует решения собрания"
+            if (cat == "decision" or status == "needs_decision")
+            else "💬 Обсуждение"
+        )
         lines.append(label)
         if comment:
             lines.append(f"Комментарий: {comment}")
@@ -112,7 +116,9 @@ def build_final_document(snapshot: dict) -> FinalDoc:
                 parts.append(sup_text.rstrip())
                 parts.append("")
     parts.append("—")
-    parts.append("Собрано «Распределённым секретарём коммуны». Полный исходный текст протокола включён без изменений.")
+    parts.append(
+        "Собрано «Распределённым секретарём коммуны». Полный исходный текст протокола включён без изменений."
+    )
     text = "\n".join(parts).rstrip() + "\n"
     filename = f"protocol_{header_date.replace('.', '') or 'unknown'}.txt"
     return FinalDoc(text=text, filename=filename, is_long=len(text) > TG_TEXT_LIMIT)

@@ -215,8 +215,14 @@ class CallbackParseError(ValueError):
 _CB_SIMPLE = re.compile(r"^(mn|rf|hp|qs|nme)$")
 _CB_Q = re.compile(r"^q(\d+):(\d+):([a-z]{2})(?::([-\w]+))?$")
 
-STATUS_CODES = {"d": Status.DONE, "i": Status.IN_PROGRESS, "u": Status.UNCHANGED, "b": Status.BLOCKED,
-                "r": Status.NEEDS_DECISION, "nt": "not_task"}
+STATUS_CODES = {
+    "d": Status.DONE,
+    "i": Status.IN_PROGRESS,
+    "u": Status.UNCHANGED,
+    "b": Status.BLOCKED,
+    "r": Status.NEEDS_DECISION,
+    "nt": "not_task",
+}
 CODE_OF = {v: k for k, v in STATUS_CODES.items() if not isinstance(v, str)}
 
 

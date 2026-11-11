@@ -29,10 +29,14 @@ class AnalysisItem(BaseModel):
 
     block: int = Field(ge=0)
     category: Category
-    owner: str | None = Field(default=None, description="предполагаемый исполнитель: имя из списка участников")
+    owner: str | None = Field(
+        default=None, description="предполагаемый исполнитель: имя из списка участников"
+    )
     owner_candidates: list[str] = Field(default_factory=list)
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
-    notes: str | None = Field(default=None, description="примечания модели, отделённые от исходного текста")
+    notes: str | None = Field(
+        default=None, description="примечания модели, отделённые от исходного текста"
+    )
 
 
 class ClassificationResult(BaseModel):
@@ -63,7 +67,9 @@ class LLMClient(ABC):
     model_name: str = ""
 
     @abstractmethod
-    async def classify_blocks(self, blocks: list[Block], members: list[MemberRef]) -> ClassificationResult:
+    async def classify_blocks(
+        self, blocks: list[Block], members: list[MemberRef]
+    ) -> ClassificationResult:
         """Классифицировать каждый блок протокола."""
 
     @abstractmethod

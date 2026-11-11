@@ -47,6 +47,7 @@ def _refs() -> list[MemberRef]:
 
 # ==== parser ====
 
+
 def test_extract_blocks_sample1_structure():
     blocks = extract_blocks(SAMPLE1)
     assert len(blocks) >= 10
@@ -109,6 +110,7 @@ def test_extract_blocks_no_markers_single_block():
 
 # ==== looks_like_protocol ====
 
+
 def test_looks_like_protocol_sample1_high():
     score, reasons = looks_like_protocol(SAMPLE1)
     assert score >= 0.7
@@ -126,6 +128,7 @@ def test_looks_like_protocol_chat_low():
 
 
 # ==== MockLLM ====
+
 
 async def test_mock_classify_blocks_schema_and_header_skip():
     blocks = extract_blocks(SAMPLE1)
@@ -166,6 +169,7 @@ async def test_mock_skips_short_and_header_blocks():
 
 # ==== Golden: контрольный прогон MockLLM ====
 
+
 async def test_golden_mock_llm_90pct():
     """Ключевой тест: MockLLM ≥90% категорий на 30 золотых вопросах."""
     llm = MockLLM()
@@ -187,6 +191,7 @@ async def test_golden_mock_llm_90pct():
 
 
 # ==== matcher ====
+
 
 def test_match_name_exact_and_prefix():
     members = _members()
@@ -230,6 +235,7 @@ def test_resolve_owner_unknown_keeps_name():
 
 # ==== схемы pydantic ====
 
+
 def test_classification_result_validation():
     ok = ClassificationResult(
         items=[AnalysisItem(block=0, category="task", owner="Влад", confidence=0.9)]
@@ -244,6 +250,7 @@ def test_classification_result_validation():
 
 
 # ==== OpenAICompatLLM (httpx.MockTransport, БЕЗ сети) ====
+
 
 def _client_with(handler) -> tuple[OpenAICompatLLM, httpx.AsyncClient]:
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://llm.test")
@@ -261,8 +268,14 @@ async def test_openai_compat_ok_response():
         content = json.dumps(
             {
                 "items": [
-                    {"block": 0, "category": "task", "owner": "Влад",
-                     "owner_candidates": ["Влад"], "confidence": 0.9, "notes": "купить"},
+                    {
+                        "block": 0,
+                        "category": "task",
+                        "owner": "Влад",
+                        "owner_candidates": ["Влад"],
+                        "confidence": 0.9,
+                        "notes": "купить",
+                    },
                     {"block": 5, "category": "decision", "confidence": 0.7},
                     {"block": 99, "category": "discussion"},  # вне диапазона
                 ],
@@ -293,12 +306,14 @@ async def test_openai_compat_ok_response():
 
 async def test_openai_compat_fences_are_stripped():
     def handler(request: httpx.Request) -> httpx.Response:
-        content = "```json\n{\"items\": [{\"block\": 0, \"category\": \"discussion\"}]}\n```"
+        content = '```json\n{"items": [{"block": 0, "category": "discussion"}]}\n```'
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
     llm, http = _client_with(handler)
     try:
-        res = await llm.classify_blocks([Block(index=0, text="Кто последний — закройте форточку!")], _refs())
+        res = await llm.classify_blocks(
+            [Block(index=0, text="Кто последний — закройте форточку!")], _refs()
+        )
         assert [i.category.value for i in res.items] == ["discussion"]
     finally:
         await http.aclose()
@@ -306,6 +321,7 @@ async def test_openai_compat_fences_are_stripped():
 
 async def test_openai_compat_garbage_content_is_llm_error():
     for bad in ("привет, я не json", "```json\n{оборванный\n```", "{}"):
+
         def handler(request: httpx.Request, _bad=bad) -> httpx.Response:
             return httpx.Response(200, json={"choices": [{"message": {"content": _bad}}]})
 
@@ -361,9 +377,10 @@ async def test_openai_compat_pick_category():
 
 async def test_openai_compat_pick_category_task_is_rejected():
     """pick_category по контракту не возвращает task: невалидная схема -> LLMError."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
-            200, json={"choices": [{"message": {"content": "{\"category\": \"task\"}"}}]}
+            200, json={"choices": [{"message": {"content": '{"category": "task"}'}}]}
         )
 
     llm, http = _client_with(handler)

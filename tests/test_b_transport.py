@@ -224,7 +224,10 @@ async def test_botapi_send_document_multipart():
         assert b'name="caption"' in content
         return httpx.Response(
             200,
-            json={"ok": True, "result": {"message_id": 88, "document": {"file_name": "protocol_test.txt"}}},
+            json={
+                "ok": True,
+                "result": {"message_id": 88, "document": {"file_name": "protocol_test.txt"}},
+            },
         )
 
     async with _bot(handler) as api:
@@ -288,7 +291,9 @@ async def test_poller_survives_network_error():
         stop.set()
 
     async with _bot(handler) as api:
-        poller = Poller(api, on_update, lambda: store[0], lambda v: store.__setitem__(0, v), stop=stop)
+        poller = Poller(
+            api, on_update, lambda: store[0], lambda v: store.__setitem__(0, v), stop=stop
+        )
         poller.pause = 0  # тест без реальных таймингов
         await asyncio.wait_for(poller.run_forever(), timeout=5)
     assert processed == [7]
@@ -300,7 +305,9 @@ async def test_poller_survives_network_error():
 # ==== регистрация ====
 
 
-async def _register(repo: Repo, api, uid: int, first: str = "", last: str = "", username: str = "") -> Member:
+async def _register(
+    repo: Repo, api, uid: int, first: str = "", last: str = "", username: str = ""
+) -> Member:
     tg_user: dict = {"id": uid}
     if first:
         tg_user["first_name"] = first
@@ -400,7 +407,10 @@ async def test_publish_rich_success():
     class RichOkApi(FakeApi):
         async def send_rich_message(self, chat_id, blocks, message_thread_id=None, **extra):
             # ВЕСЬ текст уходит блоками (не только первая строка)
-            assert blocks == [{"type": "paragraph", "text": "Протокол:"}, {"type": "paragraph", "text": "1. Вопрос"}]
+            assert blocks == [
+                {"type": "paragraph", "text": "Протокол:"},
+                {"type": "paragraph", "text": "1. Вопрос"},
+            ]
             return {"message_id": 321}
 
     api = RichOkApi()
@@ -412,7 +422,9 @@ async def test_publish_rich_success():
 
 async def test_publish_rich_does_not_lose_long_text():
     """P0-регресс: текст длиннее лимита уходит файлом, rich не применяется."""
-    long_text = "\n".join(f"Пункт {i}. текст вопроса с подробным описанием состояния" for i in range(1, 80))
+    long_text = "\n".join(
+        f"Пункт {i}. текст вопроса с подробным описанием состояния" for i in range(1, 80)
+    )
     assert len(long_text) > 4096, "тест должен использовать длинный текст"
 
     class RichOkApi(FakeApi):

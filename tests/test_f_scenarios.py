@@ -80,7 +80,7 @@ async def press(app: App, repo: Repo, user: int, data: str, update_id: int) -> s
     app.api.push_update(cb)
     await app.handle_update(cb)
     answers = [c for c in app.api.calls if c.method == "answerCallbackQuery"]
-    return (answers[-1].payload.get("text") if answers else None)
+    return answers[-1].payload.get("text") if answers else None
 
 
 def status_code_of(q) -> str:
@@ -98,7 +98,9 @@ async def answer_all(app: App, repo: Repo, uid: int, update_id_base: int) -> Non
     for i, q in enumerate(mine):
         q = repo.get_question(q.id)
         codes = ["d", "i", "u", "b", "r"]
-        await press(app, repo, uid, f"q{q.id}:{q.version}:st:{codes[i % len(codes)]}", update_id_base + i)
+        await press(
+            app, repo, uid, f"q{q.id}:{q.version}:st:{codes[i % len(codes)]}", update_id_base + i
+        )
 
 
 def final_doc(repo: Repo, session_id: int) -> dict:
@@ -153,7 +155,11 @@ async def test_f1_normal_week_full_cycle(tmp_path) -> None:
     assert "⚪ Нет ответа" in text  # коврик никому не назначен
     assert "Ответственный не найден" in text
     # напоминание не отправлялось (протокол был)
-    reminders = [c for c in api.messages(CHAT, "sendMessage") if "Пришлите протокол" in c.payload.get("text", "")]
+    reminders = [
+        c
+        for c in api.messages(CHAT, "sendMessage")
+        if "Пришлите протокол" in c.payload.get("text", "")
+    ]
     assert reminders == []
 
 
@@ -284,7 +290,11 @@ async def test_f3_not_task_question_excluded_from_queue(tmp_path) -> None:
     clock.set(msk(2026, 1, 13, 21, 30, 0))
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
-    assert "Нет ответа" not in text.split("Серия постов")[1].split("\n")[0:2][0] if "Серия постов" in text else True
+    assert (
+        "Нет ответа" not in text.split("Серия постов")[1].split("\n")[0:2][0]
+        if "Серия постов" in text
+        else True
+    )
 
 
 # ==== F4: аварийная неделя ====
@@ -313,7 +323,11 @@ async def test_f4_late_protocol_llm_failure_duplicates_restart(tmp_path) -> None
     # среда 06:00: напоминание, протокола нет
     clock.set(msk(2026, 1, 7, 6, 0, 0))
     await app.handle_scheduled(clock.now())
-    reminders = [c for c in api.messages(CHAT, "sendMessage") if "Пришлите протокол" in c.payload.get("text", "")]
+    reminders = [
+        c
+        for c in api.messages(CHAT, "sendMessage")
+        if "Пришлите протокол" in c.payload.get("text", "")
+    ]
     assert len(reminders) == 1
     # дубликат того же update не должен ничего менять
     upd = make_message("ок", user_id=5001, chat_id=CHAT, thread_id=THREAD, message_id=90)
@@ -325,7 +339,10 @@ async def test_f4_late_protocol_llm_failure_duplicates_restart(tmp_path) -> None
     clock.advance(minutes=30)  # 10:30
     await send_protocol(app, PROTOCOL, mid=102)
     # дубликат протокола (тот же message_id) — не должен плодить вопросы
-    await app.handle_update(api.calls and make_message(PROTOCOL, user_id=5001, chat_id=CHAT, thread_id=THREAD, message_id=102))
+    await app.handle_update(
+        api.calls
+        and make_message(PROTOCOL, user_id=5001, chat_id=CHAT, thread_id=THREAD, message_id=102)
+    )
 
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
@@ -387,7 +404,9 @@ async def test_f5_no_protocol_week(tmp_path) -> None:
     s = repo.active_session() or repo.find_session_by_cycle(compute_start(clock))
     s = repo.get_session(s.id)
     assert s.state.value == "closed_no_protocol"
-    notices = [c for c in api.messages(CHAT, "sendMessage") if "не поступил" in c.payload.get("text", "")]
+    notices = [
+        c for c in api.messages(CHAT, "sendMessage") if "не поступил" in c.payload.get("text", "")
+    ]
     assert len(notices) == 1
     assert repo.list_questions(s.id) == []
     # следующий цикл начинается в 22:00 и независим от предыдущего
@@ -406,9 +425,7 @@ async def test_f5_no_protocol_week(tmp_path) -> None:
 
 
 # Дополнение-«маркер»: короткое, с явным «дополнение к протоколу» (score < 0.5)
-SUPPLEMENT_MARKED = (
-    "Дополнение к протоколу: 6. Нужно покрасить забор в прихожей до конца недели — Ян вызывает маляра."
-)
+SUPPLEMENT_MARKED = "Дополнение к протоколу: 6. Нужно покрасить забор в прихожей до конца недели — Ян вызывает маляра."
 
 # Дополнение-«фрагмент»: похож на протокол (score >= 0.5), без слов «дополн/добав»
 SUPPLEMENT_SCORED = """Итоги внеочередного обсуждения лестничной площадки.
@@ -419,7 +436,9 @@ SUPPLEMENT_SCORED = """Итоги внеочередного обсуждени�
 """
 
 # «Ранний» фрагмент до основного протокола: с маркером, но после-основного правила не проходит
-EARLY_MARKED = "Добавляю к вчерашнему обсуждению: 7. Нужно повесить зеркала в ванной — Влад вешает в субботу."
+EARLY_MARKED = (
+    "Добавляю к вчерашнему обсуждению: 7. Нужно повесить зеркала в ванной — Влад вешает в субботу."
+)
 
 
 async def test_f6_supplements_published_after_main(tmp_path) -> None:
@@ -474,7 +493,11 @@ async def test_f6_supplements_published_after_main(tmp_path) -> None:
     assert "1. Домофон" in text, "исходный протокол на месте"
     ok, missing = preserve_check(snap)
     assert ok, f"строки потеряны: {missing}"
-    reminders = [c for c in api.messages(CHAT, "sendMessage") if "Пришлите протокол" in c.payload.get("text", "")]
+    reminders = [
+        c
+        for c in api.messages(CHAT, "sendMessage")
+        if "Пришлите протокол" in c.payload.get("text", "")
+    ]
     assert reminders == [], "основной протокол был — напоминание не нужно"
 
 

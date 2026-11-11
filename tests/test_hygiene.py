@@ -32,16 +32,17 @@ SECRET_PATTERNS = [
     # OpenAI-подобный ключ
     re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
     # присвоение длинного литерала «секретной» переменной
-    re.compile(
-        r"(?i)\b(api_key|token|password|secret)\s*=\s*['\"][A-Za-z0-9/+_-]{24,}['\"]"
-    ),
+    re.compile(r"(?i)\b(api_key|token|password|secret)\s*=\s*['\"][A-Za-z0-9/+_-]{24,}['\"]"),
 ]
 FORBIDDEN_TRACKED_SUFFIXES = (".env", ".db", ".sqlite", ".sqlite3", ".pem", ".key")
 FORBIDDEN_TRACKED_NAMES = {".env", "secretary.db"}
 
 
 def package_modules() -> list[str]:
-    return [m.name for m in pkgutil.walk_packages(commune_secretary.__path__, prefix="commune_secretary.")]
+    return [
+        m.name
+        for m in pkgutil.walk_packages(commune_secretary.__path__, prefix="commune_secretary.")
+    ]
 
 
 def test_all_modules_importable() -> None:
@@ -112,7 +113,8 @@ def test_no_forbidden_files_tracked() -> None:
     bad = [
         f
         for f in _tracked_files()
-        if f.endswith(FORBIDDEN_TRACKED_SUFFIXES) or pathlib.PurePosixPath(f).name in FORBIDDEN_TRACKED_NAMES
+        if f.endswith(FORBIDDEN_TRACKED_SUFFIXES)
+        or pathlib.PurePosixPath(f).name in FORBIDDEN_TRACKED_NAMES
     ]
     assert not bad, f"в git не должно быть секретов/баз: {bad}"
 

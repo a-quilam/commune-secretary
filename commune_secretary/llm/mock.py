@@ -72,7 +72,9 @@ _DEC_RE = [re.compile(p, re.IGNORECASE) for p in DECISION_PATTERNS]
 _DIS_RE = [re.compile(p, re.IGNORECASE) for p in DISCUSSION_PATTERNS]
 
 _DONE_RE = re.compile(r"сделан[оы]?|готово|выполнено|завершено|куплено|установлен", re.IGNORECASE)
-_TRANS_RE = re.compile(r"переносим|перенесено|переносится|отложим|отложено|на\s+следующ\w*\s+собрани", re.IGNORECASE)
+_TRANS_RE = re.compile(
+    r"переносим|перенесено|переносится|отложим|отложено|на\s+следующ\w*\s+собрани", re.IGNORECASE
+)
 
 
 def _score(text: str, patterns: list[re.Pattern[str]]) -> int:
@@ -119,7 +121,9 @@ class MockLLM(LLMClient):
     mode = "mock"
     model_name = "mock-rules-v1"
 
-    async def classify_blocks(self, blocks: list[Block], members: list[MemberRef]) -> ClassificationResult:
+    async def classify_blocks(
+        self, blocks: list[Block], members: list[MemberRef]
+    ) -> ClassificationResult:
         items = []
         for b in blocks:
             text = b.text
@@ -129,8 +133,12 @@ class MockLLM(LLMClient):
                 continue
             cat = classify_text(head)
             owner, candidates = find_owner(head, members)
-            conf = {("task", True): 0.8, ("task", False): 0.6, ("decision", False): 0.65,
-                    ("discussion", False): 0.6}.get((cat, bool(owner)), 0.6)
+            conf = {
+                ("task", True): 0.8,
+                ("task", False): 0.6,
+                ("decision", False): 0.65,
+                ("discussion", False): 0.6,
+            }.get((cat, bool(owner)), 0.6)
             notes = None
             if cat == "task":
                 if _DONE_RE.search(head) and "не" not in head[:20].lower():

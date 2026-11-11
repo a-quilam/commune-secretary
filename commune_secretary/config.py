@@ -24,7 +24,7 @@ def _load_dotenv(path: str = ".env") -> None:
         key, _, value = line.partition("=")
         key, value = key.strip(), value.strip()
         if key.startswith("export "):
-            key = key[len("export "):].strip()
+            key = key[len("export ") :].strip()
         # inline-комментарий после значения без кавычек отрезаем
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
@@ -81,9 +81,7 @@ class Settings:
             pass
         llm_mode = (e.get("SECRETARY_LLM_MODE") or "auto").strip().lower()
         if llm_mode not in ("auto", "real", "mock"):
-            raise ConfigError(
-                f"SECRETARY_LLM_MODE={llm_mode!r}: допустимо auto|real|mock"
-            )
+            raise ConfigError(f"SECRETARY_LLM_MODE={llm_mode!r}: допустимо auto|real|mock")
         use_rich = (e.get("SECRETARY_USE_RICH") or "auto").strip().lower()
         if use_rich not in ("auto", "on", "off"):
             raise ConfigError(f"SECRETARY_USE_RICH={use_rich!r}: допустимо auto|on|off")
@@ -105,7 +103,9 @@ class Settings:
 
     @property
     def telegram_ready(self) -> bool:
-        return bool(self.bot_token and self.target_chat_id is not None and self.target_thread_id is not None)
+        return bool(
+            self.bot_token and self.target_chat_id is not None and self.target_thread_id is not None
+        )
 
     @property
     def llm_wants_real(self) -> bool:

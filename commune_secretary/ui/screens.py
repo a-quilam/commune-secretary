@@ -72,7 +72,9 @@ def main_screen(display_name: str, stats: dict, session_active: bool) -> Screen:
     return Screen("\n".join(lines), kb)
 
 
-def questions_list_screen(items: list[tuple[int, str, str]], unanswered_first: bool = True) -> Screen:
+def questions_list_screen(
+    items: list[tuple[int, str, str]], unanswered_first: bool = True
+) -> Screen:
     """items: (qid, title, icon_status). Кнопки по 2 в строке, незакрытые сверху."""
     if unanswered_first:
         items = sorted(items, key=lambda it: it[2] == "✅")
@@ -80,14 +82,19 @@ def questions_list_screen(items: list[tuple[int, str, str]], unanswered_first: b
         return Screen("📋 Твоих вопросов нет.", ((NAV_MAIN,),))
     rows: list[tuple[Btn, ...]] = []
     for i in range(0, len(items), 2):
-        row = [Btn(f"{icon} {_clip(t, LIST_CLIP)}", encode_q(qid, 0, "op")) for qid, t, icon in items[i : i + 2]]
+        row = [
+            Btn(f"{icon} {_clip(t, LIST_CLIP)}", encode_q(qid, 0, "op"))
+            for qid, t, icon in items[i : i + 2]
+        ]
         rows.append(tuple(row))
     rows.append((NAV_MAIN,))
     text = "📋 Твои вопросы\n\nНезакрытые — сверху. Нажми на вопрос, чтобы ответить."
     return Screen(text, tuple(rows))
 
 
-def question_screen(q: Question, idx: int, total: int, member_name_of_assignee: str | None = None) -> Screen:
+def question_screen(
+    q: Question, idx: int, total: int, member_name_of_assignee: str | None = None
+) -> Screen:
     """Экран одного вопроса со статусными кнопками.
 
     callback_data строится через encode_q(qid, q.version, ...) — устаревшие
@@ -201,9 +208,13 @@ def name_screen(current: str) -> Screen:
 
 def welcome_screen(name: str, first_time: bool) -> Screen:
     if first_time:
-        text = f"Привет, {name}! Ты зарегистрирован. К следующему собранию пришлю твои вопросы сюда."
+        text = (
+            f"Привет, {name}! Ты зарегистрирован. К следующему собранию пришлю твои вопросы сюда."
+        )
     else:
-        text = f"С возвращением, {name}! Ты уже в списке. К следующему собранию пришлю вопросы сюда."
+        text = (
+            f"С возвращением, {name}! Ты уже в списке. К следующему собранию пришлю вопросы сюда."
+        )
     return Screen(text, ((Btn("ℹ️ Как это работает", "hp"),),))
 
 

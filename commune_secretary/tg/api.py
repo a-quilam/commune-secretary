@@ -64,7 +64,11 @@ class BotApi:
     ) -> dict:
         """Multipart-запрос (sendDocument): файлы в files=, поля — form-data."""
         url = f"{self._base}/bot{self._token}/{method}"
-        data = {k: ("true" if v else "false") if isinstance(v, bool) else v for k, v in fields.items() if v is not None}
+        data = {
+            k: ("true" if v else "false") if isinstance(v, bool) else v
+            for k, v in fields.items()
+            if v is not None
+        }
         client = await self._client()
         try:
             resp = await client.post(url, files=files, data=data, timeout=timeout)
@@ -137,7 +141,12 @@ class BotApi:
         parse_mode: str | None = None,
         **extra,
     ) -> dict:
-        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": text, **extra}
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            **extra,
+        }
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         if parse_mode is not None:

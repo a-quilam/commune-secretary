@@ -343,3 +343,62 @@ async def test_t14_foreign_command_reply_in_test_thread(tmp_path):
     await app.handle_update(upd)
     call = api.calls[-1]
     assert call.payload.get("message_thread_id") == TEST_THREAD
+
+
+# ==== задача 4: SECRETARY_TEST_ONLY — обычный цикл полностью выключен ====
+
+
+async def test_t15_test_only_disables_regular_cycle(tmp_path):
+    """TEST_ONLY: тик не создаёт регулярную сессию, напоминания не уходят."""
+    app, repo, clock, api = make_tapp(tmp_path, test_only=True)
+    # доходим до момента автосоздания сессии (вт 22:05, цикл уже начался)
+    clock.set_msk(2, 22, 5)  # вторник вечер
+    await app.handle_scheduled(clock.now())
+    assert repo.active_regular_session() is None, "регулярная сессия не создана"
+    assert not [c for c in api.calls if c.method == "sendMessage"], "никаких рассылок цикла"
+    # но тестовый режим продолжает работать
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    call = await send_cmd(app, "/test_start", mid=901)
+    assert "Тест-анализ" in call.payload["text"], "тестовый цикл жив"
+    assert repo.test_session() is not None
+
+
+async def test_t16_test_only_off_by_default(tmp_path):
+    """Без TEST_ONLY обычный цикл работает как раньше (не сломали)."""
+    app, repo, clock, api = make_tapp(tmp_path, test_only=False)
+    clock.set_msk(2, 22, 5)
+    await app.handle_scheduled(clock.now())
+    assert repo.active_regular_session() is not None, "обычный цикл жив без TEST_ONLY"
+
+
+async def test_t17_test_only_env_parsing(tmp_path):
+    """SECRETARY_TEST_ONLY=yes парсится из env; прочие значения — False."""
+    from commune_secretary.config import Settings
+
+    base = dict(
+        bot_token=None,
+        target_chat_id=-1,
+        target_thread_id=1,
+        db_path=":memory:",
+        tz="Europe/Moscow",
+        llm_mode="mock",
+        llm_api_base="",
+        llm_api_key="",
+        llm_model="m",
+        llm_timeout=1,
+        use_rich="off",
+        live_confirmed=False,
+        log_level="ERROR",
+    )
+    assert Settings(**base).test_only is False
+    assert Settings(**base, test_only=True).test_only is True
+
+    env = {
+        "SECRETARY_TARGET_CHAT_ID": "-1",
+        "SECRETARY_TARGET_THREAD_ID": "1",
+        "SECRETARY_DB_PATH": ":memory:",
+        "SECRETARY_TEST_ONLY": "yes",
+    }
+    assert Settings.from_env(env, dotenv=False).test_only is True
+    env["SECRETARY_TEST_ONLY"] = "no"
+    assert Settings.from_env(env, dotenv=False).test_only is False

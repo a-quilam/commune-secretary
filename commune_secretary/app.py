@@ -114,6 +114,10 @@ class App:
 
     # ==== планировщик ====
     async def handle_scheduled(self, now) -> None:
+        if self.settings.test_only:
+            # ручная проверка: недельный планировщик полностью выключен,
+            # работает только тестовый режим (/test_start, /test_finish)
+            return
         try:
             await self.flow.tick(now)
         except Exception:
@@ -124,6 +128,8 @@ class App:
             log.exception("очистка старых сессий не удалась")
 
     def _purge_old_sessions(self) -> None:
+        if self.settings.test_only:
+            return  # ручная проверка: ничего не чистим
         s = self.repo.active_regular_session()
         if s is None:
             return

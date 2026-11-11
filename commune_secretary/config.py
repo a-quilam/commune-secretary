@@ -74,6 +74,9 @@ class Settings:
     test_chat_id: int | None = None
     test_thread_id: int | None = None
     test_initiator_id: int | None = None
+    # TEST_ONLY: обычный недельный цикл полностью отключён (ручная проверка,
+    # пока единственная группа Telegram используется и как целевая, и как тестовая).
+    test_only: bool = False
 
     @property
     def test_mode_enabled(self) -> bool:
@@ -112,6 +115,7 @@ class Settings:
             llm_timeout=_to_float(e, "SECRETARY_LLM_TIMEOUT", 60.0),
             use_rich=use_rich,
             live_confirmed=(e.get("SECRETARY_LIVE") or "").strip().lower() == "yes",
+            test_only=(e.get("SECRETARY_TEST_ONLY") or "").strip().lower() == "yes",
             log_level=e.get("SECRETARY_LOG_LEVEL") or "INFO",
             test_chat_id=_to_int(e, "SECRETARY_TEST_CHAT_ID"),
             test_thread_id=_to_int(e, "SECRETARY_TEST_THREAD_ID"),

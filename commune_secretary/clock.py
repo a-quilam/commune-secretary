@@ -75,7 +75,7 @@ class FakeClock(Clock):
         """
         cur = self.moscow_now()
         days = (weekday - cur.weekday()) % 7
-        cand = cur + timedelta(days=days, weeks_ahead=weeks_ahead)
+        cand = cur + timedelta(days=days, weeks=weeks_ahead)
         cand = cand.replace(hour=hour, minute=minute, second=second, microsecond=0)
         if cand <= cur:
             cand += timedelta(days=7)
@@ -124,10 +124,11 @@ def compute_cycle(now: datetime, tz_name: str = DEFAULT_TZ) -> CycleBounds:
     """Вычислить границы цикла, содержащего момент now.
 
     Цикл привязан к вторнику 22:00 MSK и длится до следующего вторника 21:30 MSK.
-    Теперь корректно работает независимо от часового пояса ОС (тестируется это).
+    Параметр tz_name оставлен для совместимости API, но на результат не влияет:
+    расписание по спецификации закреплено за Europe/Moscow, поэтому один и тот же
+    момент из любой таймзоны даёт одинаковые границы (проверяется тестом A13).
     """
-    tz = tz_of(tz_name)
-    msk_now = now.astimezone(tz)
+    msk_now = now.astimezone(tz_of(DEFAULT_TZ))
     # ближайший вторник 22:00, который мог бы быть стартом текущего цикла
     anchor = msk_now.replace(hour=SESSION_START_TIME[0], minute=SESSION_START_TIME[1], second=0, microsecond=0)
     days = (SESSION_START_WD - anchor.weekday()) % 7

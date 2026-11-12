@@ -90,7 +90,11 @@ async def test_g2_reclosed_uses_snapshot_not_live_questions(tmp_path):
     # повторный тик после дедлайна: должен опубликовать снимок 21:30, а не живые данные
     clock.set(msk(2026, 1, 13, 21, 40, 0))
     await app.handle_scheduled(clock.now())
-    rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert rows, "документ из снимка поставлен"
     text = rows[0]["payload"]["text"]
     assert "1. Домофон" in text
@@ -235,8 +239,8 @@ async def test_g7_rich_publish_full_text(tmp_path):
             super().__init__()
             self.rich_blocks = None
 
-        async def send_rich_message(self, chat_id, blocks, message_thread_id=None, **extra):
-            self.rich_blocks = blocks
+        async def send_rich_message(self, chat_id, rich_message, message_thread_id=None, **extra):
+            self.rich_blocks = rich_message.get("blocks", [])
             return {"message_id": 777}
 
     text = "Заголовок документа\n\n1. Пункт первый с текстом вопроса\n\n2. Пункт второй"

@@ -103,7 +103,11 @@ async def answer_all(app: App, repo: Repo, uid: int, update_id_base: int) -> Non
 
 
 def final_doc(repo: Repo, session_id: int) -> dict:
-    rows = [o for o in repo.outbox_by_session(session_id) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(session_id)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert rows, "финальный протокол не поставлен в outbox"
     return rows[0]["payload"]
 
@@ -174,7 +178,11 @@ async def test_f1_protocol_text_preserved_line_by_line(tmp_path) -> None:
     clock.set(msk(2026, 1, 13, 21, 30, 0))
     await app.handle_scheduled(clock.now())
     assert repo.get_session(sid).state.value == "closed"
-    rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     text = rows[0]["payload"]["text"]
     # Документ v2 перенумеровывает ведущие числовые маркеры пунктов (§31),
     # поэтому сравниваем строки с отбрасыванием маркера «N.»/«N)».
@@ -396,7 +404,11 @@ async def test_f4_deadline_snapshot_created_once(tmp_path) -> None:
     await app.handle_scheduled(clock.now())
     await app.handle_scheduled(clock.now())  # повторный tick
     await app.handle_scheduled(clock.now())
-    rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert len(rows) == 1, "снимок/документ продублирован"
     snaps = repo.conn.execute("SELECT count(*) c FROM snapshots").fetchone()
     assert snaps["c"] == 1

@@ -170,7 +170,13 @@ def close_at_deadline(app: App, clock: FakeClock, minutes: int = 0):
 
 
 def final_rows(repo: Repo, sid: int) -> list[dict]:
-    return [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    """Итоговый протокол в outbox: одна запись final_protocol ИЛИ N частей."""
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
+    return rows
 
 
 def final_text(repo: Repo, sid: int) -> str:

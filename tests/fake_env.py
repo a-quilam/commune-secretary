@@ -141,6 +141,7 @@ class FakeApi:
             "sendMessage": self.send_message,
             "editMessageText": self.edit_message_text,
             "sendDocument": self.send_document,
+            "sendRichMessage": self.send_rich_message,
             "deleteMessage": self.delete_message,
             "answerCallbackQuery": self.answer_callback_query,
             "editMessageReplyMarkup": self.edit_message_reply_markup,
@@ -148,9 +149,7 @@ class FakeApi:
             "getMe": self.get_me,
         }.get(method)
         if handler is None:
-            # неизвестный метод: реальные API отвечают 404; sendRichMessage — защитный путь
-            if method == "sendRichMessage":
-                raise TelegramError(404, "Not Found: method not found")
+            # неизвестный метод: реальные API отвечают 404
             raise TelegramError(404, f"Method not found: {method}")
         return await handler(**payload)
 
@@ -273,6 +272,56 @@ class FakeApi:
                 **extra,
             },
             result,
+        )
+
+    async def send_rich_message(
+        self, chat_id: int, rich_message: dict, message_thread_id: int | None = None, **extra
+    ) -> dict:
+        """sendRichMessage: rich_message ОБЯЗАТЕЛЕН (blocks|html|markdown).
+
+        Блоки собираются в плоский текст (walker по blocks/items/text),
+        лимит 32768 UTF-8 символов проверяется. Вызовы пишутся в журнал.
+        """
+        self._maybe_fail("sendRichMessage")
+        blocks = (rich_message or {}).get("blocks")
+        if blocks is None:
+            raise TelegramError(400, "Bad Request: rich_message is required")
+        if not isinstance(blocks, list):
+            raise TelegramError(400, "Bad Request: blocks must be a list")
+
+        def walk(obj: Any, joined: list[str]) -> None:
+            if isinstance(obj, str):
+                joined.append(obj)
+                return
+            if isinstance(obj, list):
+                for x in obj:
+                    walk(x, joined)
+                return
+            if isinstance(obj, dict):
+                t = obj.get("text")
+                if isinstance(t, str):
+                    joined.append(t)
+                elif isinstance(t, list):
+                    walk(t, joined)
+                for key in ("blocks", "items"):
+                    for sub in obj.get(key) or []:
+                        walk(sub, joined)
+
+        joined: list[str] = []
+        for b in blocks:
+            walk(b, joined)
+        if len("\n".join(joined)) > 32768:
+            raise TelegramError(400, "Bad Request: RICH_MESSAGE_TOO_LONG")
+        mid = self._alloc_id(chat_id)
+        return self._record(
+            "sendRichMessage",
+            {
+                "chat_id": chat_id,
+                "rich_message": rich_message,
+                "message_thread_id": message_thread_id,
+                **extra,
+            },
+            {"message_id": mid, "chat": {"id": chat_id}, "rich_message": rich_message},
         )
 
     async def delete_message(self, chat_id: int, message_id: int) -> dict:

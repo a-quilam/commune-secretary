@@ -187,7 +187,7 @@ async def test_t6_no_duplicate_publication(tmp_path):
     n_docs = sum(
         1
         for o in repo.outbox_by_session(sid)
-        if o["kind"] == "final_protocol" and o["status"] == "sent"
+        if o["kind"] in ("final_protocol", "final_protocol_part") and o["status"] == "sent"
     )
     assert n_docs == 1
     await send_cmd(app, "/test_finish", mid=903)
@@ -196,7 +196,7 @@ async def test_t6_no_duplicate_publication(tmp_path):
     n_docs = sum(
         1
         for o in repo.outbox_by_session(sid)
-        if o["kind"] == "final_protocol" and o["status"] == "sent"
+        if o["kind"] in ("final_protocol", "final_protocol_part") and o["status"] == "sent"
     )
     assert n_docs == 1, "повторные команды/тики не дублируют публикацию"
     sent_to_test = [

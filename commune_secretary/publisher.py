@@ -18,7 +18,11 @@ MAX_ATTEMPTS = 5
 
 
 def enqueue_final(
-    repo, session_id: int, doc: FinalDoc, protocol_message: dict | None = None
+    repo,
+    session_id: int,
+    doc: FinalDoc,
+    protocol_message: dict | None = None,
+    use_rich: str = "auto",
 ) -> int | None:
     """Поставить итоговый документ в очередь. Идемпотентно: одна запись на сессию.
 
@@ -27,21 +31,52 @@ def enqueue_final(
     доставить протокол после починки (дедуп не теряет документ).
     Координаты доставки (chat_id/thread_id) — в payload: тестовая сессия
     публикуется в тестовый чат, обычная — в основной.
+
+    use_rich in (on, auto) и длинный документ (is_long > 4096): ставится
+    НЕСКОЛЬКИМИ записями kind="final_protocol_part" (part_no/total) —
+    rich-публикация по частям, каждая часть доставляется и повторяется
+    независимо: сбой одной части не дублирует уже отправленные. Полный
+    архивный TXT — в payload последней части.
+    use_rich="off" или короткий документ: одна kind="final_protocol"
+    (прежний контракт: sendMessage/sendDocument).
     """
     existing = [
         o
         for o in repo.outbox_by_session(session_id)
-        if o["kind"] == "final_protocol" and o["status"] in ("pending", "sent")
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+        and o["status"] in ("pending", "sent")
     ]
     if existing:
         return int(existing[0]["id"])
-    payload = {
+    base_payload = {
         "text": doc.text,
         "filename": doc.filename,
         "is_long": doc.is_long,
         "kind": "final_protocol",
     }
-    return repo.enqueue_outbox(session_id, "final_protocol", payload)
+    if not doc.is_long or use_rich == "off":
+        return repo.enqueue_outbox(session_id, "final_protocol", base_payload)
+    # длинный протокол: заранее делим на rich-части — по одной outbox-записи;
+    # полный архивный TXT кладём в payload ПОСЛЕДНЕЙ части (send_document уйдёт
+    # после доставки последней части, один раз; сбой файла не теряет публикацию)
+    from .tg.rich_adapter import build_protocol_blocks, flat_text_of, split_protocol_blocks
+
+    parts = split_protocol_blocks(build_protocol_blocks(doc.text))
+    part_rows: list[int] = []
+    total = len(parts)
+    for no, part in enumerate(parts, start=1):
+        payload = {
+            "text": flat_text_of(part),
+            "filename": doc.filename,
+            "is_long": True,
+            "kind": "final_protocol_part",
+            "part_no": no,
+            "total": total,
+        }
+        if no == total:
+            payload["full_text"] = doc.text  # архивный TXT при последней части
+        part_rows.append(repo.enqueue_outbox(session_id, "final_protocol_part", payload))
+    return part_rows[0] if part_rows else None
 
 
 def enqueue_notice(
@@ -69,6 +104,13 @@ def enqueue_notice(
     return repo.enqueue_outbox(session_id, kind, payload)
 
 
+def _last_part_caption(payload: dict) -> str:
+    """Подпись архивного файла при многочастной публикации."""
+    if int(payload.get("total") or 0) > 1:
+        return f"Протокол: часть {payload.get('part_no')}/{payload.get('total')} + полный файл"
+    return "Протокол сессии"
+
+
 async def deliver_one(
     repo, api, row: dict, chat_id: int, thread_id: int | None, use_rich: str
 ) -> bool:
@@ -91,12 +133,33 @@ async def deliver_one(
         document = text.encode("utf-8")
     try:
         result = await rich_publish(
-            api, chat_id, thread_id, text, document, use_rich, filename=payload.get("filename")
+            api,
+            chat_id,
+            thread_id,
+            text,
+            document,
+            use_rich,
+            filename=payload.get("filename"),
+            is_final_protocol=kind in ("final_protocol", "final_protocol_part"),
         )
     except Exception as exc:  # сеть/Telegram/неизвестное: остаётся pending для повтора
         log.warning("outbox #%s доставка не удалась: %s", row["id"], exc)
         _mark_attempt(repo, row, "pending", str(exc))
         return False
+    if kind == "final_protocol_part" and payload.get("full_text"):
+        # архивный TXT при multi-part уходит один раз — при доставке последней части
+        try:
+            await api.send_document(
+                chat_id,
+                payload["full_text"].encode("utf-8"),
+                filename=payload.get("filename") or "protocol.txt",
+                caption=_last_part_caption(payload),
+                message_thread_id=thread_id,
+            )
+        except Exception as exc:
+            # файл не архивный критерий: rich-публикация доставлена, сбой журналируем
+            log.warning("outbox #%s архивный файл не отправлен: %s", row["id"], exc)
+            repo.log("publish_archive_failed", f"outbox={row['id']} error={exc!r}")
     try:
         repo.mark_outbox(
             int(row["id"]),

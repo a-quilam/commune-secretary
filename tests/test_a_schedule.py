@@ -283,13 +283,26 @@ async def test_a11_tue_2130_snapshot_once_then_closed(tmp_path):
     assert snapshot_count(repo, sid) == 1
     snap = repo.get_snapshot(sid)
     assert snap is not None and snap["protocol_text"].strip()
-    final_rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    final_rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert len(final_rows) == 1
     assert final_rows[0]["status"] == "sent"
     clock.advance(minutes=1)  # 21:31 — всё ещё зазор, повторный tick
     await app.handle_scheduled(clock.now())
     assert snapshot_count(repo, sid) == 1
-    assert len([o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]) == 1
+    assert (
+        len(
+            [
+                o
+                for o in repo.outbox_by_session(sid)
+                if o["kind"] in ("final_protocol", "final_protocol_part")
+            ]
+        )
+        == 1
+    )
     assert repo.get_session(sid).state is SessionState.CLOSED
 
 
@@ -309,7 +322,11 @@ async def test_a12_restart_between_stages_publishes_without_duplicates(tmp_path)
     session = repo2.get_session(sid)
     assert session.state is SessionState.CLOSED
     assert snapshot_count(repo2, sid) == 1
-    finals = [o for o in repo2.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    finals = [
+        o
+        for o in repo2.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert len(finals) == 1 and finals[0]["status"] == "sent"
     assert api2.messages(CHAT, "sendMessage"), "публикация должна уйти в новый FakeApi"
 

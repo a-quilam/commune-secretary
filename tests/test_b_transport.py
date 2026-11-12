@@ -392,9 +392,14 @@ async def test_publish_rich_falls_back_to_document():
 
 
 async def test_publish_rich_fallback_on_404():
-    """Rich-метод недоступен (404) -> откат на sendMessage с журналированием."""
+    """Rich-метод недоступен (404) -> в auto откат на sendMessage с журналированием.
+
+    (FakeApi теперь поддерживает sendRichMessage: ломаем его через fail();
+    в режиме "on" вместо отката кидается RichPublishError — см. test_d.)
+    """
     api = FakeApi()
-    res = await publish(api, CHAT, THREAD, "Протокол:\n1. Вопрос", None, "on")
+    api.fail("sendRichMessage", TelegramError(404, "Not Found: method not found"))
+    res = await publish(api, CHAT, THREAD, "Протокол:\n1. Вопрос", None, "auto")
     assert res.sent_method == "sendMessage"
     assert res.fell_back is True
     assert "404" in res.note or "Not Found" in res.note
@@ -405,7 +410,8 @@ async def test_publish_rich_fallback_on_404():
 
 async def test_publish_rich_success():
     class RichOkApi(FakeApi):
-        async def send_rich_message(self, chat_id, blocks, message_thread_id=None, **extra):
+        async def send_rich_message(self, chat_id, rich_message, message_thread_id=None, **extra):
+            blocks = rich_message.get("blocks", [])
             # ВЕСЬ текст уходит блоками (не только первая строка)
             assert blocks == [
                 {"type": "paragraph", "text": "Протокол:"},
@@ -421,16 +427,19 @@ async def test_publish_rich_success():
 
 
 async def test_publish_rich_does_not_lose_long_text():
-    """P0-регресс: текст длиннее лимита уходит файлом, rich не применяется."""
+    """P0-регресс: длинный НЕ-протокольный текст (is_final_protocol=False)
+    уходит файлом, rich не применяется."""
     long_text = "\n".join(
         f"Пункт {i}. текст вопроса с подробным описанием состояния" for i in range(1, 80)
     )
     assert len(long_text) > 4096, "тест должен использовать длинный текст"
 
     class RichOkApi(FakeApi):
-        async def send_rich_message(self, chat_id, blocks, message_thread_id=None, **extra):
+        async def send_rich_message(self, chat_id, rich_message, message_thread_id=None, **extra):
+            blocks = rich_message.get("blocks", [])
             joined = "\n".join(b["text"] for b in blocks)
             assert "Пункт 59" in joined, "rich получил не весь текст"
+            raise AssertionError("rich не должен применяться к длинному не-протокольному тексту")
 
     api = RichOkApi()
     res = await publish(api, CHAT, THREAD, long_text, None, "on")
@@ -445,7 +454,8 @@ async def test_publish_rich_short_text_no_first_line_loss():
     text = "Напоминание\nПришлите протокол собрания в чат"
 
     class RichOkApi(FakeApi):
-        async def send_rich_message(self, chat_id, blocks, message_thread_id=None, **extra):
+        async def send_rich_message(self, chat_id, rich_message, message_thread_id=None, **extra):
+            blocks = rich_message.get("blocks", [])
             joined = "\n".join(b["text"] for b in blocks)
             assert "Пришлите протокол" in joined
 

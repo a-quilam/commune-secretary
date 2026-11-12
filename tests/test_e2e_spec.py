@@ -158,7 +158,11 @@ def last_screen_text(api, repo, user):
 
 
 def final_doc(repo, session_id):
-    rows = [o for o in repo.outbox_by_session(session_id) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(session_id)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert rows, "финальный протокол не поставлен в outbox"
     return rows[0]["payload"]
 
@@ -654,7 +658,7 @@ async def test_e2e05_test_cycle(tmp_path):
     n_docs = sum(
         1
         for o in repo.outbox_by_session(sid)
-        if o["kind"] == "final_protocol" and o["status"] == "sent"
+        if o["kind"] in ("final_protocol", "final_protocol_part") and o["status"] == "sent"
     )
     assert n_docs == 1
     await send_cmd(app, "/test_finish", mid=85005)
@@ -663,7 +667,7 @@ async def test_e2e05_test_cycle(tmp_path):
     n_docs = sum(
         1
         for o in repo.outbox_by_session(sid)
-        if o["kind"] == "final_protocol" and o["status"] == "sent"
+        if o["kind"] in ("final_protocol", "final_protocol_part") and o["status"] == "sent"
     )
     assert n_docs == 1, "повторная команда/тик не дублируют"
 

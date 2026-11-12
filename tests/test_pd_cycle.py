@@ -98,7 +98,11 @@ async def press(app: App, repo: Repo, user: int, data: str, update_id: int) -> s
 
 
 def final_doc(repo: Repo, session_id: int) -> dict:
-    rows = [o for o in repo.outbox_by_session(session_id) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(session_id)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert rows, "финальный протокол не поставлен в outbox"
     return rows[0]["payload"]
 
@@ -584,7 +588,11 @@ async def test_p17_long_protocol_full_document(tmp_path):
     await app.handle_scheduled(clock.now())
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
-    rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert rows[0]["status"] == "sent"
     docs = api.messages(CHAT, "sendDocument")
     assert docs, "длинный документ должен уйти файлом"
@@ -596,12 +604,22 @@ async def test_p17_long_protocol_full_document(tmp_path):
 async def test_p18_repeated_finish_no_double_publication(tmp_path):
     """P18/S26: повторная публикация (тики после дедлайна) не создаёт второй документ."""
     app, repo, clock, api, sid = await _published(tmp_path)
-    n = len([o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"])
+    n = len(
+        [
+            o
+            for o in repo.outbox_by_session(sid)
+            if o["kind"] in ("final_protocol", "final_protocol_part")
+        ]
+    )
     assert n == 1
     clock.advance(minutes=5)
     await app.handle_scheduled(clock.now())
     await app.handle_scheduled(clock.now())
-    rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert len(rows) == 1, "дубликата нет"
 
 
@@ -675,13 +693,21 @@ async def test_d12_send_failure_pending_then_retry(tmp_path):
     app2 = App(app.settings, repo, flaky, clock, MockLLM())
     clock.set(DEADLINE)
     await app2.handle_scheduled(clock.now())
-    rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert len(rows) == 1 and rows[0]["status"] == "pending", rows[0]["status"]
     assert repo.get_session(sid).state is SessionState.CLOSED
     # сбой прошёл -> тик доставляет
     clock.advance(minutes=5)
     await app2.handle_scheduled(clock.now())
-    rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
     assert rows[0]["status"] == "sent"
     assert len(flaky.messages(CHAT, "sendMessage")) == 1
 

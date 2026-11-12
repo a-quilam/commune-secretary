@@ -189,9 +189,14 @@ class BotApi:
         return await self.call("getChatMember", {"chat_id": chat_id, "user_id": user_id})
 
     async def send_rich_message(
-        self, chat_id: int, blocks: list[dict], message_thread_id: int | None = None, **extra
+        self, chat_id: int, rich_message: dict, message_thread_id: int | None = None, **extra
     ) -> dict:
-        payload: dict[str, Any] = {"chat_id": chat_id, "blocks": blocks, **extra}
+        """sendRichMessage: rich_message (InputRichMessage) — обязательный параметр.
+
+        InputRichMessage содержит РОВНО ОДНО из полей: blocks | html | markdown
+        (верхнеуровневое поле blocks в sendRichMessage — ошибка API).
+        """
+        payload: dict[str, Any] = {"chat_id": chat_id, "rich_message": rich_message, **extra}
         if message_thread_id is not None:
             payload["message_thread_id"] = message_thread_id
         return await self.call("sendRichMessage", payload)

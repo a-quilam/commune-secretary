@@ -658,7 +658,7 @@ class SessionFlow:
             return
 
         doc = build_final_document(snap)
-        enqueue_final(self.repo, session.id, doc)
+        enqueue_final(self.repo, session.id, doc, use_rich=self.settings.use_rich)
         delivered = False
         for row in self.repo.outbox_by_session(session.id):
             if row["kind"] != "final_protocol" or row["status"] != "pending":
@@ -806,7 +806,7 @@ class SessionFlow:
         doc = build_final_document(snap)
         chat_id = self.settings.test_chat_id
         thread_id = self.settings.test_thread_id
-        enqueue_final(self.repo, session.id, doc)
+        enqueue_final(self.repo, session.id, doc, use_rich=self.settings.use_rich)
         delivered = False
         for row in self.repo.outbox_by_session(session.id):
             if row["kind"] != "final_protocol" or row["status"] != "pending":

@@ -62,6 +62,7 @@ class App:
     _chains: dict[int, asyncio.Task] = field(default_factory=dict)
     _answered_cqs: set[str] = field(default_factory=set)
     _pending: set = field(default_factory=set)
+    _test_analysis_tasks: dict[int, asyncio.Task] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         from .scheduler import SessionFlow
@@ -160,10 +161,14 @@ class App:
             await poller.run_forever()
         finally:
             sched_task.cancel()
+            # корректная остановка (Ctrl+C): не ждать «вечный» анализ бесконечно
             try:
-                await self.drain()
+                await self.drain(timeout=15.0)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 log.exception("drain при остановке не удался")
+            await self._shutdown_analysis_tasks(timeout=15.0)
 
     async def _scheduler_loop(self, stop: asyncio.Event) -> None:
         try:
@@ -262,10 +267,55 @@ class App:
 
         task.add_done_callback(_cleanup)
 
-    async def drain(self) -> None:
-        """Дождаться завершения всех незавершённых задач обработки updates."""
-        if self._pending:
-            await asyncio.gather(*list(self._pending), return_exceptions=True)
+    async def drain(self, timeout: float | None = None) -> None:
+        """Дождаться завершения задач обработки updates И фоновых анализов.
+
+        Задачи анализа создаются ВНУТРИ задач цепочек: drain циклически
+        пересобирает множество, пока появляются новые. timeout ограничивает
+        всё ожидание (корректная остановка: Ctrl+C не должен висеть на
+        «вечном» анализе); по истечении незавершённые задачи отменяются.
+        None — ждать без ограничения (используется тестами).
+        """
+        if timeout is None:
+            while True:
+                tasks = list(self._pending) + list(self._test_analysis_tasks.values())
+                if not tasks:
+                    return
+                await asyncio.gather(*tasks, return_exceptions=True)
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            tasks = list(self._pending) + list(self._test_analysis_tasks.values())
+            if not tasks:
+                return
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                log.warning("drain: %d задач отменены по таймауту", len(tasks))
+                return
+            done, _ = await asyncio.wait(tasks, timeout=remaining)
+
+    async def _shutdown_analysis_tasks(self, timeout: float = 10.0) -> None:
+        """Останов анализов: не запускать новые, текущие — отменить/дождаться."""
+        for t in list(self._test_analysis_tasks.values()):
+            t.cancel()
+        if self._test_analysis_tasks:
+            await asyncio.gather(*self._test_analysis_tasks.values(), return_exceptions=True)
+        # флаг analysis_running:<sid> снят в finally самого анализа;
+        # отмена до finally — флаг чистим здесь (иначе рестарт не возобновит)
+        for sid in list(self._test_analysis_tasks):
+            key = f"analysis_running:{sid}"
+            if (self.repo.meta_get(key) or "") == "1":
+                with self.repo.tx() as c:
+                    c.execute("DELETE FROM meta WHERE key=?", (key,))
+
+    async def aclose(self, timeout: float = 15.0) -> None:
+        """Полная корректная остановка: анализы, затем updates, SQLite закрыт."""
+        await self._shutdown_analysis_tasks(timeout=timeout)
+        await self.drain(timeout=timeout)
+        with contextlib.suppress(Exception):
+            self.repo.conn.close()
 
     async def _dispatch(self, update: dict) -> None:
         from .tg.normalize import parse_update
@@ -546,6 +596,12 @@ class App:
         При выключенном тестовом режиме команда выглядит как неизвестная —
         в обычном чате коммуны она недоступна вовсе. Ответы всегда идут в
         тестовый топик (message_thread_id), а не в General.
+
+        /test_start НЕ ждёт LLM: долгий анализ — фоновая задача вне очереди
+        пользователя (иначе личные callbacks инициатора стояли бы за сетевым
+        ожиданием десятки секунд — живой дефект 12.11.2026). Команда отвечает
+        мгновенно; завершение/ошибка анализа придут отдельным сообщением в
+        тестовый топик. Повторная команда получает «уже выполняется».
         """
         s = self.settings
         thread = s.test_thread_id
@@ -555,10 +611,11 @@ class App:
             )
             return
         cmd = text.split()[0].split("@")[0].lower()
+        if cmd == "/test_start":
+            await self._test_start_command(chat_id, user_id)
+            return
         try:
-            if cmd == "/test_start":
-                reply = await self.flow.test_start(user_id, self.clock.now())
-            elif cmd == "/test_finish":
+            if cmd == "/test_finish":
                 reply = await self.flow.test_finish(user_id, self.clock.now())
             else:
                 reply = "Неизвестная тестовая команда. Доступны: /test_start, /test_finish"
@@ -567,6 +624,38 @@ class App:
             reply = f"Ошибка тестовой команды: {exc}"
         # ответ строго в тестовый топик (реальный дефект: reply уходил в General)
         await self.api.send_message(chat_id, reply, message_thread_id=thread)
+
+    async def _test_start_command(self, chat_id: int, user_id: int) -> None:
+        """/test_start: мгновенный статус + фоновый анализ (одна задача на сессию)."""
+        s = self.settings
+        try:
+            status = await self.flow.test_start(user_id, self.clock.now())
+        except Exception as exc:
+            log.exception("/test_start подготовка не удалась")
+            await self.api.send_message(
+                chat_id,
+                f"Ошибка тестовой команды: {exc}",
+                message_thread_id=s.test_thread_id,
+            )
+            return
+        if status != "started":
+            # «не найден протокол» / «уже проанализирована» / «уже выполняется»
+            await self.api.send_message(chat_id, status, message_thread_id=s.test_thread_id)
+            return
+        sid = self.repo.test_session().id
+        task = asyncio.create_task(self.flow.run_test_analysis_detached(sid, self.clock.now()))
+        self._test_analysis_tasks[sid] = task
+
+        def _cleanup(t: asyncio.Task) -> None:
+            if self._test_analysis_tasks.get(sid) is t:
+                del self._test_analysis_tasks[sid]
+
+        task.add_done_callback(_cleanup)
+        await self.api.send_message(
+            chat_id,
+            "⏳ Анализ протокола запущен — уведомлю в этом топике по завершении.",
+            message_thread_id=s.test_thread_id,
+        )
 
     async def _send_screen(
         self,

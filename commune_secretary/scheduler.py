@@ -320,7 +320,7 @@ class SessionFlow:
         # D15: анализ выполняется ровно один раз на сессию (analysis_done) —
         # повторные тики/перезапуски сюда не возвращаются.
         await self._after_analysis(fresh, now)
-        return {"created": created, "model": result.model}
+        return {"created": created, "model": result.model, "llm_mode": llm_mode}
 
     async def _after_analysis(self, session: Session, now: datetime) -> None:
         """Единый пост-анализ: опросы + запросы неизвестных имён (D03/D04)."""
@@ -741,6 +741,10 @@ class SessionFlow:
         при отказе реального LLM включается явный mock_fallback, как в обычном
         режиме. Повтор команды ничего не меняет (анализ уже выполнен).
         Возвращает текст для ответа инициатору.
+
+        Долгий анализ выполняется фоновой задачей (не блокирует очередь
+        пользователя, см. App._test_analysis): команда мгновенно отвечает
+        «анализ выполняется», завершение придёт отдельным сообщением.
         """
         session = await self.test_ensure_session(now)
         session = self.repo.get_session(session.id) or session
@@ -756,12 +760,60 @@ class SessionFlow:
                 f"Тестовая сессия #{session.id} уже проанализирована: "
                 f"вопросов {len(questions)}, опросы разосланы. Завершите: /test_finish"
             )
-        result = await self.run_analysis(session, now)
-        created = result.get("created", 0)
-        return (
-            f"Тест-анализ выполнен: вопросов {created}, модель {result.get('model', '?')}. "
-            "Опросы отправлены зарегистрированным участникам. Завершение: /test_finish"
-        )
+        if self.test_analysis_running(session.id):
+            return (
+                f"Анализ сессии #{session.id} уже выполняется — ожидайте уведомления в этом топике."
+            )
+        return "started"
+
+    def test_analysis_running(self, session_id: int) -> bool:
+        """Идёт ли анализ тестовой сессии (флаг переживёт рестарт — в meta)."""
+        return (self.repo.meta_get(f"analysis_running:{session_id}") or "") == "1"
+
+    def _set_analysis_running(self, session_id: int, running: bool) -> None:
+        key = f"analysis_running:{session_id}"
+        if running:
+            self.repo.meta_set(key, "1")
+        else:
+            with self.repo.tx() as c:
+                c.execute("DELETE FROM meta WHERE key=?", (key,))
+
+    async def run_test_analysis_detached(self, session_id: int, now: datetime) -> None:
+        """Полный анализ тестовой сессии БЕЗ ожидания вызывающим.
+
+        Флаг analysis_running:<sid> в meta ставится ДО сетевого вызова LLM и
+        снимается после: повторный /test_start получает немедленный отказ,
+        рестарт посреди анализа видит флаг и не стартует второй (дорогие
+        запросы не дублируются; зависший флаг чистится в test_start, когда
+        задача не жива — App контролирует свои задачи).
+        Транзакции SQLite не удерживаются во время сетевого ожидания: между
+        шагами repo открывает/закрывает их сам.
+        """
+        session = self.repo.get_session(session_id)
+        if session is None or session.analysis_done:
+            return
+        if self.test_analysis_running(session_id):
+            return
+        self._set_analysis_running(session_id, True)
+        try:
+            try:
+                result = await self.run_analysis(session, now)
+                created = result.get("created", 0)
+                model = result.get("model", "?")
+                mode = result.get("llm_mode", "")
+                suffix = f" (режим {mode})" if mode == "mock_fallback" else ""
+                text = (
+                    f"✅ Тест-анализ выполнен: вопросов {created}, модель {model}{suffix}. "
+                    "Ответьте на вопросы в личке. Завершение: /test_finish"
+                )
+            except Exception as exc:
+                log.exception("тест-анализ сессии %s не удался", session_id)
+                text = f"❌ Ошибка анализа: {exc}"
+            await self.api.send_message(
+                self.settings.test_chat_id, text, message_thread_id=self.settings.test_thread_id
+            )
+        finally:
+            self._set_analysis_running(session_id, False)
 
     async def test_finish(self, initiator_id: int, now: datetime) -> str:
         """/test_finish: снимок статусов + публикация в тестовый топик + закрытие.

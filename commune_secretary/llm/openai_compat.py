@@ -92,7 +92,9 @@ class OpenAICompatLLM(LLMClient):
                 client = await self._client()
                 resp = await client.post(url, json=body, headers=headers)
         except (httpx.HTTPError, OSError) as e:
-            raise LLMError(f"LLM: сетевая ошибка: {e!r}") from e
+            from ..neterr import net_err
+
+            raise LLMError(net_err("LLM chat/completions", e)) from e
         try:
             resp.raise_for_status()
         except httpx.HTTPStatusError as e:

@@ -28,6 +28,13 @@ def is_expired_callback_error(exc: Exception) -> bool:
     return "query is too old" in s or "response timeout expired" in s or "query id is invalid" in s
 
 
+def _net_err(op: str, e: Exception) -> str:
+    """Диагностика сетевого сбоя — единая таксономия (см. neterr.net_err)."""
+    from ..neterr import net_err
+
+    return net_err(op, e)
+
+
 class BotApi:
     """HTTP-клиент Bot API. Все вызовы идут через call(); JSON-режим по умолчанию."""
 
@@ -62,7 +69,7 @@ class BotApi:
         try:
             resp = await client.post(url, json=payload)
         except httpx.HTTPError as e:  # сеть/таймаут
-            raise TelegramError(0, f"network error: {e}") from e
+            raise TelegramError(0, _net_err(method, e)) from e
         return self._result(resp, method)
 
     async def _call_multipart(
@@ -79,7 +86,7 @@ class BotApi:
         try:
             resp = await client.post(url, files=files, data=data, timeout=timeout)
         except httpx.HTTPError as e:
-            raise TelegramError(0, f"network error: {e}") from e
+            raise TelegramError(0, _net_err(method, e)) from e
         return self._result(resp, method)
 
     @staticmethod
@@ -117,7 +124,7 @@ class BotApi:
         try:
             resp = await client.post(url, json=payload, timeout=http_timeout)
         except httpx.HTTPError as e:
-            raise TelegramError(0, f"network error: {e}") from e
+            raise TelegramError(0, _net_err("getUpdates", e)) from e
         return self._result(resp, "getUpdates")  # type: ignore[return-value]
 
     async def send_message(

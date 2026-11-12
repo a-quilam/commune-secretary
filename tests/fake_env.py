@@ -78,6 +78,9 @@ class FakeApi:
 
     # ---- управление ----
     def push_update(self, update: dict) -> None:
+        msg = update.get("message") or update.get("edited_message")
+        if msg is not None and not (msg.get("from") or {}).get("is_bot", False):
+            self._note_incoming(msg)
         self.updates.append(update)
 
     def fail(self, method: str, error: TelegramError) -> None:
@@ -159,6 +162,16 @@ class FakeApi:
         nxt = self._next_msg_id.get(chat_id, 0) + 1
         self._next_msg_id[chat_id] = nxt
         return 1000 + nxt
+
+    def _note_incoming(self, payload: dict) -> None:
+        """Запомнить сообщение пользователя (update): в реальном Telegram бот
+        может удалить своё сообщение в личке ≤48 ч; FakeApi должен знать его
+        message_id, иначе deleteMessage отбивается «not found»."""
+        chat = payload.get("chat") or {}
+        cid, mid = chat.get("id"), payload.get("message_id")
+        if isinstance(cid, int) and isinstance(mid, int):
+            self._known_message_texts.setdefault((cid, mid), payload.get("text") or "")
+            self._known_message_markups.setdefault((cid, mid), {})
 
     def _check_kb(self, reply_markup: dict | None) -> None:
         if not reply_markup:
@@ -263,9 +276,24 @@ class FakeApi:
         )
 
     async def delete_message(self, chat_id: int, message_id: int) -> dict:
-        self._maybe_fail("deleteMessage")
+        try:
+            self._maybe_fail("deleteMessage")
+        except Exception as err:
+            # неудавшаяся попытка тоже в журнале: тесты считают попытки удаления
+            self._record(
+                "deleteMessage",
+                {"chat_id": chat_id, "message_id": message_id},
+                {"ok": False, "error": str(err)},
+            )
+            raise
         if (chat_id, message_id) not in self._known_message_texts:
-            raise TelegramError(400, "Bad Request: message to delete not found")
+            err = TelegramError(400, "Bad Request: message to delete not found")
+            self._record(
+                "deleteMessage",
+                {"chat_id": chat_id, "message_id": message_id},
+                {"ok": False, "error": str(err)},
+            )
+            raise err
         self._known_message_texts.pop((chat_id, message_id))
         return self._record(
             "deleteMessage", {"chat_id": chat_id, "message_id": message_id}, {"ok": True}

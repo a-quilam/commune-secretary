@@ -101,7 +101,7 @@ class App:
         ui_state читается прямым SQL: отдельного list-метода в Repo нет
         (storage.py вне зоны пакета D), контракт таблицы тот же.
         """
-        from .scheduler import _kb
+        from .ui.controller import keyboard_of
 
         rows = self.repo.conn.execute(
             "SELECT user_id, message_id FROM ui_state WHERE message_id IS NOT NULL"
@@ -112,11 +112,36 @@ class App:
             if screen is None:
                 continue
             try:
-                await self.api.edit_message_text(uid, mid, screen.text, _kb(screen.keyboard))
+                await self.api.edit_message_text(uid, mid, screen.text, keyboard_of(screen))
             except Exception as exc:
                 if "not modified" in str(exc).lower():
                     continue  # экран уже актуален
-                log.info("восстановление экрана %s (mid=%s) не удалось: %s", uid, mid, exc)
+                log.info(
+                    "восстановление экрана %s (mid=%s) не удалось (%s): отправляю новым сообщением",
+                    uid,
+                    mid,
+                    exc,
+                )
+                # старое сообщение недоступно для edit: экран должен дойти.
+                # Новый ID фиксируем в ui_state ДО удаления старого, чтобы
+                # не осталось двух активных клавиатур
+                try:
+                    msg = await self.api.send_message(uid, screen.text, keyboard_of(screen))
+                except Exception as send_exc:
+                    log.warning("восстановление экрана %s не доставлено: %s", uid, send_exc)
+                    continue
+                self.repo.set_ui_state(
+                    uid, uid, msg["message_id"], self.repo.get_ui_state(uid).get("screen") or {}
+                )
+                try:
+                    await self.api.delete_message(uid, mid)
+                except Exception:
+                    # старше 48 ч: остаётся неинтерактивным (ui_state уже
+                    # указывает на новое сообщение, старые callbacks отклоняются)
+                    with contextlib.suppress(Exception):
+                        edit_kb = getattr(self.api, "edit_message_reply_markup", None)
+                        if edit_kb is not None:
+                            await edit_kb(uid, mid, None)
 
     async def run(self, stop: asyncio.Event | None = None) -> None:
         from .tg.poller import Poller
@@ -362,6 +387,7 @@ class App:
             return  # правки в личке не меняют ответы
         text = msg.get("text") or msg.get("caption") or ""
         user_id = user.get("id")
+        user_msg_id = msg.get("message_id")
         if text.startswith("/start"):
             # prev_mid читаем ДО handle_start: тот вызывает set_ui_state(..., None),
             # затирая прежний message_id — после него edit-цель уже потеряна.
@@ -374,26 +400,28 @@ class App:
             # состояние контроллер уже записал сам (set_ui_state); повторно
             # не перетираем: передаём фактическое состояние для фиксации ID
             state = self.repo.get_ui_state(user_id).get("screen") if user_id else None
-            if is_main:
-                # активные вопросы: показываем опрос; предпочтительно edit
-                # прежнего UI-сообщения, при невозможности — новое сообщение,
-                # и новый ID сохраняется (state уже записан контроллером)
-                await self._send_screen(
-                    chat_id, screen, user_id, state=state, edit_message_id=prev_mid
-                )
-            else:
-                await self._send_screen(
-                    chat_id, screen, user_id, state=state, edit_message_id=prev_mid
-                )
+            # активные вопросы: показываем опрос; предпочтительно edit
+            # прежнего UI-сообщения, при невозможности — новое сообщение,
+            # и новый ID сохраняется (state уже записан контроллером)
+            await self._send_screen(chat_id, screen, user_id, state=state, edit_message_id=prev_mid)
+            # служебное сообщение пользователя (/start) удалено ПОСЛЕ успешной
+            # обработки (private only, «единственное сообщение в личке»)
+            if user_msg_id is not None:
+                with contextlib.suppress(Exception):
+                    await self.api.delete_message(chat_id, user_msg_id)
             await self._check_membership(user_id)
             return
         if text.startswith("/test_"):
             await self._handle_test_command(text, chat_id, user_id)
+            if user_msg_id is not None:
+                with contextlib.suppress(Exception):
+                    await self.api.delete_message(chat_id, user_msg_id)
             return
         if text.startswith("/"):
-            await self.api.send_message(
-                chat_id, "Команды: /start — регистрация. Всё остальное — кнопками."
-            )
+            await self._send_unknown_command(chat_id, user_id)
+            if user_msg_id is not None:
+                with contextlib.suppress(Exception):
+                    await self.api.delete_message(chat_id, user_msg_id)
             return
         result = await self.controller.handle_text(
             user_id, chat_id, text, message_id=msg.get("message_id")
@@ -448,10 +476,10 @@ class App:
         фиксация message_id в ui_state получателя (контроллер записал экран
         с message_id=None), отметка доступности лички."""
         for uid, screen in dm_screens or []:
-            from .scheduler import _kb
+            from .ui.controller import keyboard_of
 
             try:
-                msg = await self.api.send_message(uid, screen.text, _kb(screen.keyboard))
+                msg = await self.api.send_message(uid, screen.text, keyboard_of(screen))
             except TelegramError as exc:
                 log.warning("личный экран %s не доставлен: %s", uid, exc)
                 continue
@@ -469,20 +497,20 @@ class App:
         edit по сохранённому message_id получателя; при сбое — новое сообщение
         с записью его ID (экран не должен потеряться)."""
         for uid, screen in restore or []:
-            from .scheduler import _kb
+            from .ui.controller import keyboard_of
 
             st = self.repo.get_ui_state(uid)
             mid = st.get("message_id")
             if mid is not None:
                 try:
-                    await self.api.edit_message_text(uid, mid, screen.text, _kb(screen.keyboard))
+                    await self.api.edit_message_text(uid, mid, screen.text, keyboard_of(screen))
                     continue
                 except TelegramError as exc:
                     if "not modified" in str(exc).lower():
                         continue
                     log.info("восстановление экрана %s edit не удался: %s", uid, exc)
             try:
-                msg = await self.api.send_message(uid, screen.text, _kb(screen.keyboard))
+                msg = await self.api.send_message(uid, screen.text, keyboard_of(screen))
             except TelegramError as exc:
                 log.warning("восстановление экрана %s не доставлено: %s", uid, exc)
                 continue
@@ -493,6 +521,25 @@ class App:
         return
 
     # ==== ручной тестовый режим ====
+    async def _send_unknown_command(self, chat_id: int, user_id: int | None) -> None:
+        """Ответ на неизвестную команду в личке: экраном (edit текущего UI-
+        сообщения), а не новым сообщением — иначе в личке накапливаются экраны.
+        Если ui_state пуст, _send_screen отправит новое сообщение и запишет ID."""
+        from .domain import Btn, Screen
+
+        screen = Screen(
+            "Команды: /start — регистрация. Всё остальное — кнопками.",
+            ((Btn("◀️ Главное", "mn"),),),
+        )
+        st = self.repo.get_ui_state(user_id) if user_id else {}
+        await self._send_screen(
+            chat_id,
+            screen,
+            user_id,
+            state=st.get("screen") or {"s": "main"},
+            edit_message_id=st.get("message_id"),
+        )
+
     async def _handle_test_command(self, text: str, chat_id: int, user_id: int | None) -> None:
         """/test_start и /test_finish: только настроенный тестовый чат + инициатор.
 
@@ -530,10 +577,11 @@ class App:
         edit_message_id: int | None = None,
     ) -> None:
         """Показать экран «бота как приложения»: edit существующего сообщения,
-        новое — только когда редактировать нечего."""
-        from .scheduler import _kb
+        новое — только когда редактировать нечего. При фолбэке на новое
+        сообщение старое удаляется (≤48 ч), иначе у него снимается клавиатура."""
+        from .ui.controller import keyboard_of
 
-        kb = _kb(screen.keyboard)
+        kb = keyboard_of(screen)
         if edit_message_id:
             try:
                 msg = await self.api.edit_message_text(chat_id, edit_message_id, screen.text, kb)
@@ -552,6 +600,15 @@ class App:
                     )
             except Exception:
                 log.exception("edit экрана не удался: отправляю новым сообщением")
+            # старое сообщение больше не актуально: удаляем (48-часовой лимит
+            # Telegram может не позволить — тогда снимаем клавиатуру)
+            try:
+                await self.api.delete_message(chat_id, edit_message_id)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    edit_kb = getattr(self.api, "edit_message_reply_markup", None)
+                    if edit_kb is not None:
+                        await edit_kb(chat_id, edit_message_id, None)
         msg = await self.api.send_message(chat_id, screen.text, kb)
         if user_id:
             self.repo.set_ui_state(user_id, chat_id, msg["message_id"], state or {"s": "main"})

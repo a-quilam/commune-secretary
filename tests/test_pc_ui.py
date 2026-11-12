@@ -478,14 +478,18 @@ async def test_u24_new_question_after_poll_answer_back_to_ui02(tmp_repo, clock, 
 async def test_k01_new_screen_removes_old_keyboard(tmp_repo, clock, api):
     """K01: создан новый экран — клавиатура старого удалена.
 
-    При сбое edit контроллер отправляет новое сообщение и снимает клавиатуру
-    старого через editMessageReplyMarkup.
+    При сбое edit контроллер отправляет новое сообщение, затем пытается
+    УДАЛИТЬ старое; Telegram может запретить удаление (старше 48 ч) —
+    тогда клавиатура старого снимается через editMessageReplyMarkup.
     """
     register(tmp_repo, UID, "Ян", "yan")
     seed_session(tmp_repo, clock, [(Q1, "")], [UID])
     ctrl = make_ctrl(tmp_repo, clock, api)
     mid = await prime(api)
     api.fail("editMessageText", TelegramError(400, "Bad Request: message to edit not found"))
+    api.fail(
+        "deleteMessage", TelegramError(400, "Bad Request: message can't be deleted for everyone")
+    )
     await ctrl.handle_callback(UID, CHAT, mid, "mn")
     kb_calls = [c for c in api.calls if c.method == "editMessageReplyMarkup"]
     assert kb_calls, "клавиатура старого сообщения снимается"

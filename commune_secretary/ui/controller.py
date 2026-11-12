@@ -1027,7 +1027,8 @@ class UIController:
 
         main_message_id — сообщение из callback (приоритет над сохранённым).
         K03: при сбое edit отправляем новое сообщение, сохраняем ID атомарно
-        с состоянием, затем пытаемся снять клавиатуру старого (ошибки глушим).
+        с состоянием, затем пытаемся удалить старое (≤48 ч); если удалить
+        нельзя — снимаем клавиатуру старого (ошибки глушим).
         """
         deleted: list[tuple[int, int]] = []
         ui_st = self.repo.get_ui_state(user_id)
@@ -1043,14 +1044,22 @@ class UIController:
                 else:
                     sent = await self._send(chat_id, screen)
                     new_mid = sent["message_id"]
-                    with contextlib.suppress(Exception):
-                        edit_kb = getattr(self.ui, "edit_message_reply_markup", None)
-                        if edit_kb is not None:
-                            await edit_kb(chat_id, main_mid, None)
         else:
             sent = await self._send(chat_id, screen)
             new_mid = sent["message_id"]
+        # новое экранное сообщение уже актуально: фиксируем ID ДО удаления
+        # старого (атомарность — одна SQL-операция upsert)
         self.repo.set_ui_state(user_id, chat_id, new_mid, state)
+        # фолбэк на новое сообщение: старое больше не актуально. Порядок:
+        # delete; если Telegram не дал удалить (старше 48 ч) — снять клавиатуру
+        if main_mid and new_mid != main_mid:
+            try:
+                await self.ui.delete_message(chat_id, main_mid)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    edit_kb = getattr(self.ui, "edit_message_reply_markup", None)
+                    if edit_kb is not None:
+                        await edit_kb(chat_id, main_mid, None)
         if user_message_id:
             deleted.append((chat_id, user_message_id))
             with contextlib.suppress(Exception):

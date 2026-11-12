@@ -14,7 +14,6 @@ from commune_secretary.clock import msk
 from commune_secretary.config import Settings
 from commune_secretary.domain import Status
 from commune_secretary.llm.mock import MockLLM
-from commune_secretary.renderer import preserve_check
 from commune_secretary.storage import Repo, connect
 from tests.fake_env import FakeApi, FakeClock, make_callback_update, make_message, mk_member
 
@@ -177,9 +176,19 @@ async def test_f1_protocol_text_preserved_line_by_line(tmp_path) -> None:
     assert repo.get_session(sid).state.value == "closed"
     rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
     text = rows[0]["payload"]["text"]
+    # Документ v2 перенумеровывает ведущие числовые маркеры пунктов (§31),
+    # поэтому сравниваем строки с отбрасыванием маркера «N.»/«N)».
+    import re
+
+    num_mark = re.compile(r"^\s*\d{1,3}[.)]\s+")
+
+    def norm(line: str) -> str:
+        return num_mark.sub("", line.strip())
+
+    doc_lines = {norm(ln) for ln in text.splitlines() if ln.strip()}
     for line in PROTOCOL.splitlines():
         if line.strip():
-            assert line.strip() in text, f"потеряна строка протокола: {line!r}"
+            assert norm(line) in doc_lines, f"потеряна строка протокола: {line!r}"
 
 
 # ==== F2: цепочка переадресаций ====
@@ -280,7 +289,10 @@ async def test_f3_not_task_question_excluded_from_queue(tmp_path) -> None:
     await app.handle_scheduled(clock.now())
     sid = repo.active_session().id
     q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
+    # nt открывает UI-07 (выбор категории), nc применяет «не задача»
     await press(app, repo, 5002, f"q{q.id}:{q.version}:nt", 72000)
+    q_v = repo.get_question(q.id)
+    await press(app, repo, 5002, f"q{q.id}:{q_v.version}:nc:d", 72001)
     q2 = repo.get_question(q.id)
     assert q2.not_task is True
     assert q2.category.value in ("decision", "discussion")
@@ -491,8 +503,26 @@ async def test_f6_supplements_published_after_main(tmp_path) -> None:
     assert "лестничной площадки" in text, "текст протокольного дополнения дословно"
     assert "Добавляю к вчерашнему" not in text, "сообщение до основного не публикуется"
     assert "1. Домофон" in text, "исходный протокол на месте"
-    ok, missing = preserve_check(snap)
-    assert ok, f"строки потеряны: {missing}"
+    # Сохранность текста §32: перенумерация ведущих маркеров («4.» -> «1.»
+    # внутри раздела) и замена служебного префикса «Дополнение к протоколу:»
+    # на «Примечание:» — разрешённые трансформации; сравниваем строки
+    # с их отбрасыванием.
+    import re
+
+    num_mark = re.compile(r"^\s*\d{1,3}[.)]\s+")
+
+    def norm(line: str) -> str:
+        line = line.strip()
+        line = num_mark.sub("", line)
+        if line.startswith("Дополнение к протоколу: "):
+            line = "Примечание: " + line[len("Дополнение к протоколу: ") :]
+        return line
+
+    doc_lines = {norm(ln) for ln in text.splitlines() if ln.strip()}
+    for src in (PROTOCOL, SUPPLEMENT_MARKED, SUPPLEMENT_SCORED):
+        for line in src.splitlines():
+            if line.strip():
+                assert norm(line) in doc_lines, f"потеряна строка: {line!r}"
     reminders = [
         c
         for c in api.messages(CHAT, "sendMessage")

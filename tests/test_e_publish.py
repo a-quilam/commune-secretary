@@ -215,7 +215,7 @@ async def test_e01_all_answered_markers_and_responsible(tmp_path):
         qids.append(qid)
     await close_at_deadline(app, clock)
     text = final_text(repo, sid)
-    for marker in ("✅", "🔄", "💤", "🧱", "🗳️"):
+    for marker in ("✅", "🛠", "💤", "🧱", "🗳️"):
         assert marker in text, marker
     assert text.count("Ответственный:") == 5
     assert [repo.get_question(q).status for q in qids] == statuses
@@ -275,18 +275,26 @@ async def test_e04_forwarded_question_shows_last_addressee(tmp_path):
 
 
 async def test_e05_not_task_discussion_no_no_answer_line(tmp_path):
-    """«Это не задача»: категория discussion -> «💬 Обсуждение», без строки «Нет ответа»."""
+    """«Это не задача» (discussion): вопрос в разделе «Обсуждения:», без
+    статусных строк и маркеров."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
     q1 = add_question(
         repo, sid, blocks, NEEDLES[0], at=clock.now(), assignee_id=5001, assignee_name="Ян"
     )
     repo.update_question(q1, not_task=1, category=Category.DISCUSSION)
+    for needle, (uid, name) in zip(NEEDLES[1:], ASSIGNEES[1:], strict=False):
+        add_question(repo, sid, blocks, needle, at=clock.now(), assignee_id=uid, assignee_name=name)
     await close_at_deadline(app, clock)
     text = final_text(repo, sid)
-    seg = segment_for(text, NEEDLES[0], NEEDLES[1])
-    assert "💬 Обсуждение" in seg
-    assert "Нет ответа" not in seg
-    assert "🗳️" not in seg
+    # вопрос ушёл в раздел «Обсуждения:» — вне раздела «Задачи:»
+    tasks_zone = text.split("Задачи:", 1)[1].split("Обсуждения:", 1)[0]
+    assert NEEDLES[0] not in tasks_zone, "not_task-вопрос не должен остаться в разделе задач"
+    assert "Обсуждения:" in text
+    disc_zone = text.split("Обсуждения:", 1)[1].split("Коллективные решения:", 1)[0]
+    assert NEEDLES[0] in disc_zone
+    # в обсуждении нет статусных строк: ни «Нет ответа», ни маркера решения
+    assert "Нет ответа" not in disc_zone
+    assert "🗳️" not in disc_zone
 
 
 async def test_e06_long_protocol_sent_as_document(tmp_path):

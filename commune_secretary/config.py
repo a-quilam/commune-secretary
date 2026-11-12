@@ -77,6 +77,10 @@ class Settings:
     # TEST_ONLY: обычный недельный цикл полностью отключён (ручная проверка,
     # пока единственная группа Telegram используется и как целевая, и как тестовая).
     test_only: bool = False
+    # Админ (пакет D, §23–27): tg id администратора и требование подтверждения
+    # регистрации новичков (admin_gate). Пустые значения — админ-функции отключены.
+    admin_user_id: int | None = None
+    require_admin_approval: bool = False
 
     @property
     def test_mode_enabled(self) -> bool:
@@ -120,6 +124,9 @@ class Settings:
             test_chat_id=_to_int(e, "SECRETARY_TEST_CHAT_ID"),
             test_thread_id=_to_int(e, "SECRETARY_TEST_THREAD_ID"),
             test_initiator_id=_to_int(e, "SECRETARY_TEST_INITIATOR_ID"),
+            admin_user_id=_to_int(e, "SECRETARY_ADMIN_USER_ID"),
+            require_admin_approval=(e.get("SECRETARY_REQUIRE_ADMIN_APPROVAL") or "").strip().lower()
+            == "yes",
         )
 
     @property

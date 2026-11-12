@@ -13,6 +13,7 @@ from .clock import CycleBounds, compute_cycle
 from .config import Settings
 from .domain import (
     Category,
+    MembershipState,
     Question,
     Session,
     SessionState,
@@ -28,6 +29,12 @@ REMINDER_TEXT = "Пришлите протокол собрания в чат"
 NO_PROTOCOL_TEXT = (
     "Протокол собрания не поступил — вопросов нет, ничего не рассылаю. "
     "Присылайте протокол после следующего собрания, сессия начнётся заново."
+)
+# Личное напоминание в день дедлайна (§34): вт 18:00 = дедлайн - 3ч30м.
+PERSONAL_REMINDER_BEFORE = timedelta(hours=3, minutes=30)
+PERSONAL_REMINDER_TEXT = (
+    "⏰ До дедлайна осталось меньше 3,5 часов. У тебя есть неотвеченные вопросы "
+    "— открой «Мои вопросы» и ответь, пожалуйста."
 )
 
 
@@ -103,6 +110,71 @@ class SessionFlow:
                 await self._send_reminder(session)
         elif session.state == SessionState.COLLECTING:
             await self._retry_polls(session)
+            await self._retry_whois_delivery(session)
+            await self._send_personal_reminder(session, now, bounds)
+
+    # ==== личное напоминание (D06, §34) ====
+    def _personal_reminder_flag(self, session_id: int) -> bool:
+        """Флаг personal_reminder_sent читается напрямую: колонка добавлена
+        миграцией (пакет A), а dataclass Session/Repo.update_session её не
+        знают (storage.py вне зоны пакета D)."""
+        row = self.repo.conn.execute(
+            "SELECT personal_reminder_sent FROM sessions WHERE id=?", (session_id,)
+        ).fetchone()
+        return bool(row and row["personal_reminder_sent"])
+
+    def _set_personal_reminder_flag(self, session_id: int, value: bool = True) -> None:
+        # идемпотентно: пишем флаг одной константой; вне Repo.update_session,
+        # потому что тот допускает только фиксированный набор полей
+        self.repo.conn.execute(
+            "UPDATE sessions SET personal_reminder_sent=? WHERE id=?",
+            (1 if value else 0, session_id),
+        )
+        self.repo.conn.commit()
+
+    async def _send_personal_reminder(
+        self, session: Session, now: datetime, bounds: CycleBounds
+    ) -> None:
+        """Однократное личное напоминание в 18:00 MSK дня дедлайна (§34).
+
+        Флаг ставится ДО отправки: сбой доставки не приведёт к повтору на
+        каждый тик (идемпотентность важнее гарантии доставки). Отправка —
+        каждому ACTIVE с неотвеченными вопросами, без клавиатуры: напоминание
+        не разрушает актуальный экран и не создаёт вторую клавиатуру.
+        """
+        deadline_18 = bounds.deadline - PERSONAL_REMINDER_BEFORE  # вт 18:00 MSK
+        if now < deadline_18:
+            return
+        if self._personal_reminder_flag(session.id):
+            return  # уже отправлялось (после перезапуска повтор запрещён)
+        self._set_personal_reminder_flag(session.id, True)  # флаг ДО отправки (§34)
+        for member in self.repo.list_active_members():
+            mine = self._my_tasks(session.id, member.tg_user_id)
+            if not any(q.status == Status.NO_ANSWER for q in mine):
+                continue  # все отвечены / вопросов нет — не отправляем (§34)
+            try:
+                await self.api.send_message(member.tg_user_id, PERSONAL_REMINDER_TEXT)
+                self.repo.set_member_dm_ok(member.tg_user_id, True)
+            except Exception as exc:
+                # чат недоступен: не утверждаем, что доставлено (§34)
+                self.repo.log(
+                    "personal_reminder_failed",
+                    f"session={session.id} user={member.tg_user_id} {exc}",
+                )
+        self.repo.log("personal_reminder_sent", f"session={session.id}")
+
+    async def _retry_whois_delivery(self, session: Session) -> None:
+        """Дополучить whois-экраны, не отправленные при анализе (сбой лички)."""
+        for req in self.repo.list_name_requests(session.id):
+            if req.state.value != "open":
+                continue
+            undelivered = [
+                r["user_id"]
+                for r in self.repo.list_recipients(req.id)
+                if r["state"] == "waiting" and not r["message_id"]
+            ]
+            if undelivered:
+                await self._deliver_whois(session, req.id, self.clock.now())
 
     # ==== протокол ====
     def _protocol_candidate(self, session: Session) -> dict | None:
@@ -152,7 +224,9 @@ class SessionFlow:
         from .parser import extract_blocks
 
         blocks = extract_blocks(text)
-        members = self.repo.list_members()
+        # D02/D05: закрытый список — refs для LLM и матчинг строятся только
+        # по ACTIVE-участникам (PENDING/ARCHIVED и синтетические id исключены).
+        members = self.repo.list_active_members()
         refs = members_to_refs(members)
         llm_mode = self.llm.mode
         llm = self.llm
@@ -223,8 +297,16 @@ class SessionFlow:
             "analysis_done",
             f"session={session.id} blocks={len(blocks)} questions={created} llm={llm_mode} model={result.model}",
         )
-        await self._send_polls(self.repo.get_session(session.id) or session)
+        fresh = self.repo.get_session(session.id) or session
+        # D15: анализ выполняется ровно один раз на сессию (analysis_done) —
+        # повторные тики/перезапуски сюда не возвращаются.
+        await self._after_analysis(fresh, now)
         return {"created": created, "model": result.model}
+
+    async def _after_analysis(self, session: Session, now: datetime) -> None:
+        """Единый пост-анализ: опросы + запросы неизвестных имён (D03/D04)."""
+        await self._send_polls(session)
+        await self._create_name_requests(session, now)
 
     def _resolve_assignee(
         self, owner: str | None, candidates: list[str], members
@@ -233,6 +315,9 @@ class SessionFlow:
             return None, None
         from .matcher import match_name
 
+        # D02/D05: закрытый список — совпадение ищем ТОЛЬКО среди ACTIVE
+        # (list_active_members исключает PENDING/ARCHIVED и синтетические id).
+        members = self.repo.list_active_members() or members
         refs = members_to_refs(members)
         pool = [owner, *candidates]
         for name in pool:
@@ -244,33 +329,46 @@ class SessionFlow:
         return None, owner  # исполнитель не зарегистрирован — храним имя как есть
 
     # ==== рассылка опросов ====
+    def _my_tasks(self, session_id: int, user_id: int) -> list[Question]:
+        """Задачи пользователя в сессии (не «не задача»), по порядку local_no."""
+        return [
+            q
+            for q in self.repo.list_questions(session_id)
+            if q.assignee_id == user_id and q.category == Category.TASK and not q.not_task
+        ]
+
     async def _send_polls(self, session: Session) -> None:
+        """D03: каждому участнику с назначенными задачами — его ПЕРВЫЙ
+        неотвеченный вопрос (UI-01), без команды и без /start (§10, E2E-01).
+        Участников без задач не трогаем; ARCHIVED/PENDING исключены через
+        list_active_members (D05)."""
         from .ui import screens
 
-        questions = self.repo.list_questions(session.id)
-        for member in self.repo.list_members():
-            mine = [
-                q
-                for q in questions
-                if q.assignee_id == member.tg_user_id
-                and q.category == Category.TASK
-                and not q.not_task
-            ]
+        for member in self.repo.list_active_members():
+            mine = self._my_tasks(session.id, member.tg_user_id)
             if not mine:
-                continue
-            screen = screens.main_screen(
-                member.display_name,
-                self._stats(mine),
-                session_active=True,
-            )
-            await self._deliver_screen(session, member.tg_user_id, screen)
+                continue  # опрос не отправляется: вопросов нет (§10)
+            first_open = next((q for q in mine if q.status == Status.NO_ANSWER), None)
+            if first_open is None:
+                # все отвечены: показываем UI-02 (актуальное состояние очереди)
+                screen = screens.questions_list_screen(
+                    [(q.id, screens.title_of(q), q.status.icon) for q in mine]
+                )
+                state = {"s": "qs", "page": 0}
+            else:
+                idx = mine.index(first_open) + 1
+                screen = screens.question_screen(first_open, idx, len(mine))
+                state = {"s": "q", "qid": first_open.id, "ver": first_open.version}
+            await self._deliver_screen(session, member.tg_user_id, screen, state)
 
     @staticmethod
     def _stats(mine: list[Question]) -> dict:
         answered = [q for q in mine if q.status != Status.NO_ANSWER]
         return {"total": len(mine), "done": len(answered), "open": len(mine) - len(answered)}
 
-    async def _deliver_screen(self, session: Session, user_id: int, screen) -> None:
+    async def _deliver_screen(
+        self, session: Session, user_id: int, screen, state: dict | None = None
+    ) -> None:
         keyboard = _kb(screen.keyboard)
         delivery = self.repo.poll_delivery(session.id, user_id)
         prev_mid = delivery.get("message_id") if delivery else None
@@ -307,29 +405,138 @@ class SessionFlow:
         # /start мог только что перерисовать его в welcome — не затираем выбор
         st = self.repo.get_ui_state(user_id)
         if not st.get("message_id") or st.get("message_id") == mid:
-            self.repo.set_ui_state(user_id, user_id, mid, {"s": "main"})
+            self.repo.set_ui_state(user_id, user_id, mid, state or {"s": "main"})
 
     async def _retry_polls(self, session: Session) -> None:
+        from .ui import screens
+
         for row in self.repo.list_poll_delivery(session.id):
             if row["status"] in ("pending", "failed") and row["attempts"] < 3:
                 member = self.repo.get_member(row["user_id"])
-                if member is None:
-                    continue
-                mine = [
-                    q
-                    for q in self.repo.list_questions(session.id)
-                    if q.assignee_id == member.tg_user_id
-                    and q.category == Category.TASK
-                    and not q.not_task
-                ]
+                if member is None or member.membership_state is not MembershipState.ACTIVE:
+                    continue  # D05: архивных/ожидающих не опрашиваем
+                mine = self._my_tasks(session.id, member.tg_user_id)
                 if not mine:
                     continue
-                from .ui import screens
+                first_open = next((q for q in mine if q.status == Status.NO_ANSWER), None)
+                if first_open is None:
+                    screen = screens.questions_list_screen(
+                        [(q.id, screens.title_of(q), q.status.icon) for q in mine]
+                    )
+                    state = {"s": "qs", "page": 0}
+                else:
+                    idx = mine.index(first_open) + 1
+                    screen = screens.question_screen(first_open, idx, len(mine))
+                    state = {"s": "q", "qid": first_open.id, "ver": first_open.version}
+                await self._deliver_screen(session, member.tg_user_id, screen, state)
 
-                screen = screens.main_screen(
-                    member.display_name, self._stats(mine), session_active=True
+    # ==== запросы неизвестных имён (D04, §28–29) ====
+    async def _create_name_requests(self, session: Session, now: datetime) -> None:
+        """После анализа: вопросы с именем, но без зарегистрированного
+        исполнителя, порождают запросы «Кто это?» (UI-17, INV-11: дедуп по
+        (session, norm_name) в Repo). Получатели — только свободные: БЕЗ
+        активных неотвеченных вопросов (§22.1: не прерывать собственный опрос).
+        Отправившему экран whois-запроса message_id пишется в recipient-строку.
+        """
+        from .recognize import create_request_for_name, norm_name
+
+        questions = self.repo.list_questions(session.id)
+        # §28: назначение исполнителя существует только у ЗАДАЧ; упоминание
+        # человека в обсуждении/решении (owner_guess) — не назначение, whois
+        # по нему не открывается.
+        pending = [
+            q
+            for q in questions
+            if q.assignee_id is None
+            and q.category == Category.TASK
+            and not q.not_task
+            and (q.assignee_name or q.owner_guess)
+        ]
+        if not pending:
+            return
+        busy: set[int] = set()
+        for member in self.repo.list_active_members():
+            mine = [
+                q
+                for q in questions
+                if q.assignee_id == member.tg_user_id
+                and q.category == Category.TASK
+                and not q.not_task
+                and q.status == Status.NO_ANSWER
+            ]
+            if mine:
+                busy.add(member.tg_user_id)  # свой опрос важнее whois-очереди (§22.1)
+
+        # уникальные имена в порядке появления (INV-11 внутри Repo)
+        seen_names: set[str] = set()
+        for q in pending:
+            name = q.assignee_name or q.owner_guess
+            norm = norm_name(name or "")
+            if not norm or norm in seen_names:
+                continue
+            seen_names.add(norm)
+            rid, created = await create_request_for_name(
+                self.repo, self.clock, session.id, name or ""
+            )
+            if rid is None:
+                continue  # доступных получателей нет — имя остаётся неразрешённым
+            if created:
+                self.repo.link_questions_to_request(
+                    [
+                        x.id
+                        for x in pending
+                        if norm_name(x.assignee_name or x.owner_guess or "") == norm
+                    ],
+                    rid,
                 )
-                await self._deliver_screen(session, member.tg_user_id, screen)
+                self.repo.log(
+                    "name_request_created",
+                    f"session={session.id} request={rid} name={name!r}",
+                )
+            await self._deliver_whois(session, rid, now, skip=busy)
+
+    async def _deliver_whois(
+        self, session: Session, rid: int, now: datetime, skip: set[int] | None = None
+    ) -> None:
+        """Разослать экран whois получателям запроса, свободным от опроса (§22.1).
+
+        message_id отправленного экрана сохраняется в name_request_recipients
+        (контроллер edit-ит именно его); при сбое доставки получатель остаётся
+        waiting с message_id=NULL — повтор возможен на следующем тике COLLECTING.
+        """
+        from .ui import screens
+
+        skip = skip or set()
+        req = self.repo.get_name_request(rid)
+        if req is None or req.state.value != "open":
+            return  # закрыт (ответ/дедлайн) — рассылать нечего
+        recipients = self.repo.list_recipients(rid)
+        members = self.repo.list_active_members()
+        for r in recipients:
+            uid = r["user_id"]
+            if r["state"] != "waiting" or uid in skip:
+                continue
+            member = next((m for m in members if m.tg_user_id == uid), None)
+            if member is None:
+                continue  # D05: не-ACTIVE (архив/синтетический) не получает
+            screen = screens.whois_screen(req, members, 0)
+            mid = await self._send_dm_screen(uid, screen)
+            if mid is not None:
+                self.repo.set_recipient(rid, uid, message_id=mid)
+
+    async def _send_dm_screen(self, user_id: int, screen) -> int | None:
+        """Отправить экран в личку новым сообщением. Возвращает message_id или
+        None при сбое (без записи ложной доставки)."""
+        from .scheduler import _kb
+
+        try:
+            msg = await self.api.send_message(user_id, screen.text, _kb(screen.keyboard))
+            mid = msg["message_id"]
+        except Exception as exc:  # TelegramError/сеть: повторим на следующем тике
+            self.repo.log("whois_delivery_failed", f"user={user_id} error={exc}")
+            return None
+        self.repo.set_member_dm_ok(user_id, True)
+        return mid
 
     # ==== напоминание ====
     async def _send_reminder(self, session: Session) -> None:
@@ -375,11 +582,16 @@ class SessionFlow:
     async def _close_and_publish(self, session: Session, now: datetime) -> None:
         from .ingest import select_supplements
         from .publisher import deliver_one, enqueue_final, enqueue_notice
+        from .recognize import expire_requests
         from .renderer import build_final_document
 
         session = self.repo.get_session(session.id) or session
         if session.state in (SessionState.CLOSED, SessionState.CLOSED_NO_PROTOCOL):
             return
+        # §29.6: открытые whois-запросы закрываются — публикацию нельзя удерживать
+        expired = await expire_requests(self.repo, self.clock, session.id)
+        if expired:
+            self.repo.log("name_requests_expired", f"session={session.id} count={expired}")
         candidate = self._protocol_candidate(session)
         supplements = select_supplements(self.repo.list_protocol_messages(session.id), candidate)
         questions = self.repo.list_questions(session.id)
@@ -530,8 +742,13 @@ class SessionFlow:
 
         from .ingest import select_supplements
         from .publisher import deliver_one, enqueue_final
+        from .recognize import expire_requests
         from .renderer import build_final_document
 
+        # §29.6: открытые whois-запросы закрываются перед публикацией
+        expired = await expire_requests(self.repo, self.clock, session.id)
+        if expired:
+            self.repo.log("name_requests_expired", f"session={session.id} count={expired}")
         candidate = self._protocol_candidate(session)
         supplements = select_supplements(self.repo.list_protocol_messages(session.id), candidate)
         questions = self.repo.list_questions(session.id)

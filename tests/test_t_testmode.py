@@ -226,8 +226,14 @@ async def test_t7_start_after_finish_new_session(tmp_path):
 
 
 async def test_t8_text_preserved_in_snapshot(tmp_path):
-    """Снимок/документ содержат исходный текст дословно."""
-    from commune_secretary.renderer import preserve_check
+    """Снимок содержит исходный текст дословно; документ v2 сохраняет строки.
+
+    §31 разрешает перенумерацию ведущих числовых маркеров пунктов —
+    строки документа сравниваются с отбрасыванием маркера «N.»/«N)».
+    """
+    import re
+
+    from commune_secretary.renderer import build_final_document
 
     app, repo, clock, api = make_tapp(tmp_path)
     await send_test_protocol(app, PROTOCOL, mid=300)
@@ -236,8 +242,12 @@ async def test_t8_text_preserved_in_snapshot(tmp_path):
     await send_cmd(app, "/test_finish", mid=902)
     snap = repo.get_snapshot(sid)
     assert snap["protocol_text"] == PROTOCOL, "текст протокола дословно"
-    ok, diff = preserve_check(snap)
-    assert ok, f"preserve_check: {diff}"
+    num_mark = re.compile(r"^\s*\d{1,3}[.)]\s+")
+    doc = build_final_document(snap)
+    doc_lines = {num_mark.sub("", ln.strip()) for ln in doc.text.splitlines() if ln.strip()}
+    for line in PROTOCOL.splitlines():
+        if line.strip():
+            assert num_mark.sub("", line.strip()) in doc_lines, f"потеряна строка: {line!r}"
 
 
 async def test_t9_finish_without_start(tmp_path):

@@ -65,20 +65,53 @@ class App:
         from .ui.controller import UIController
 
         self.controller = UIController(
-            self.repo, self.clock, self.llm, self.api, group_chat_id=self.settings.target_chat_id
+            self.repo,
+            self.clock,
+            self.llm,
+            self.api,
+            group_chat_id=self.settings.target_chat_id,
+            admin_id=self.settings.admin_user_id,
+            admin_gate=self.settings.require_admin_approval,
         )
+        self.controller.settings = self.settings
         self.flow = SessionFlow(self.repo, self.clock, self.llm, self.api, self.settings)
 
     # ==== жизненный цикл ====
     async def recover(self) -> None:
-        """Восстановление после перезапуска: бот-identity, сессия, исходящая очередь."""
+        """Восстановление после перезапуска: бот-identity, сессия, исходящая очередь,
+        актуальные экраны участников (§22: resume-приоритеты)."""
         try:
             me = await self.api.get_me()
             self.bot_id = me["id"]
         except TelegramError as exc:
             log.error("get_me не удался: %s", exc)
+        await self._restore_ui_screens()
         await self.handle_scheduled(self.clock.now())
         log.info("recovery завершён: bot_id=%s", self.bot_id)
+
+    async def _restore_ui_screens(self) -> None:
+        """Перерисовать последнее UI-сообщение каждого пользователя его
+        актуальным экраном (build_resume_screen): у кого оно есть и доставляемо.
+
+        ui_state читается прямым SQL: отдельного list-метода в Repo нет
+        (storage.py вне зоны пакета D), контракт таблицы тот же.
+        """
+        from .scheduler import _kb
+
+        rows = self.repo.conn.execute(
+            "SELECT user_id, message_id FROM ui_state WHERE message_id IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            uid, mid = row["user_id"], row["message_id"]
+            screen = self.controller.build_resume_screen(uid)
+            if screen is None:
+                continue
+            try:
+                await self.api.edit_message_text(uid, mid, screen.text, _kb(screen.keyboard))
+            except Exception as exc:
+                if "not modified" in str(exc).lower():
+                    continue  # экран уже актуален
+                log.info("восстановление экрана %s (mid=%s) не удалось: %s", uid, mid, exc)
 
     async def run(self, stop: asyncio.Event | None = None) -> None:
         from .tg.poller import Poller
@@ -277,16 +310,19 @@ class App:
             st = self.repo.get_ui_state(user_id) if user_id else {}
             prev_mid = st.get("message_id")
             screen, is_main = await self.controller.handle_start(user, chat_id)
+            # состояние контроллер уже записал сам (set_ui_state); повторно
+            # не перетираем: передаём фактическое состояние для фиксации ID
+            state = self.repo.get_ui_state(user_id).get("screen") if user_id else None
             if is_main:
                 # активные вопросы: показываем опрос; предпочтительно edit
                 # прежнего UI-сообщения, при невозможности — новое сообщение,
                 # и новый ID сохраняется (state уже записан контроллером)
                 await self._send_screen(
-                    chat_id, screen, user_id, state={"s": "main"}, edit_message_id=prev_mid
+                    chat_id, screen, user_id, state=state, edit_message_id=prev_mid
                 )
             else:
                 await self._send_screen(
-                    chat_id, screen, user_id, state={"s": "welcome"}, edit_message_id=prev_mid
+                    chat_id, screen, user_id, state=state, edit_message_id=prev_mid
                 )
             await self._check_membership(user_id)
             return
@@ -327,7 +363,7 @@ class App:
 
     async def _apply_cb_result(self, chat_id, message_id, user_id, cq_id, result) -> None:
         # экран и ответ на callback контроллер применяет сам через порт;
-        # приложению остаётся доставка личных уведомлений
+        # приложению остаётся доставка личных уведомлений и личных экранов
         for uid, text in result.dm:
             try:
                 await self.api.send_message(uid, text)
@@ -337,8 +373,55 @@ class App:
                 self.repo.upsert_poll_delivery(
                     self._active_session_id(), uid, "no_dm", error=str(exc)
                 )
+        await self._deliver_dm_screens(result.dm_screens)
+        await self._apply_restores(result.restore)
         if not result.answered:
             await self._answer(cq_id, result.alert)
+
+    async def _deliver_dm_screens(self, dm_screens: list[tuple[int, object]]) -> None:
+        """Новые экраны в личку другим пользователям (K12/U17): отправка,
+        фиксация message_id в ui_state получателя (контроллер записал экран
+        с message_id=None), отметка доступности лички."""
+        for uid, screen in dm_screens or []:
+            from .scheduler import _kb
+
+            try:
+                msg = await self.api.send_message(uid, screen.text, _kb(screen.keyboard))
+            except TelegramError as exc:
+                log.warning("личный экран %s не доставлен: %s", uid, exc)
+                continue
+            mid = msg["message_id"]
+            self.repo.set_member_dm_ok(uid, True)
+            st = self.repo.get_ui_state(uid)
+            # контроллер уже записал screen-состояние с message_id=None:
+            # вписываем фактический ID отправленного сообщения
+            if not st.get("message_id"):
+                self.repo.set_ui_state(uid, uid, mid, st.get("screen") or {"s": "main"})
+
+    async def _apply_restores(self, restore: list[tuple[int, object]]) -> None:
+        """Восстановление обычных экранов прочим получателям закрытого whois-запроса (§29.4).
+
+        edit по сохранённому message_id получателя; при сбое — новое сообщение
+        с записью его ID (экран не должен потеряться)."""
+        for uid, screen in restore or []:
+            from .scheduler import _kb
+
+            st = self.repo.get_ui_state(uid)
+            mid = st.get("message_id")
+            if mid is not None:
+                try:
+                    await self.api.edit_message_text(uid, mid, screen.text, _kb(screen.keyboard))
+                    continue
+                except TelegramError as exc:
+                    if "not modified" in str(exc).lower():
+                        continue
+                    log.info("восстановление экрана %s edit не удался: %s", uid, exc)
+            try:
+                msg = await self.api.send_message(uid, screen.text, _kb(screen.keyboard))
+            except TelegramError as exc:
+                log.warning("восстановление экрана %s не доставлено: %s", uid, exc)
+                continue
+            self.repo.set_ui_state(uid, uid, msg["message_id"], st.get("screen") or {"s": "main"})
 
     async def _apply_text_result(self, user_id, chat_id, result, user_msg_id) -> None:
         # контроллер сам редактирует экран и удаляет ввод через порт

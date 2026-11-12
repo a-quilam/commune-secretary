@@ -117,10 +117,12 @@ async def test_h2_start_keeps_poll_message(tmp_path):
 
     Реальная БД: poll_delivery mid=11 sent, затем ui_state mid=11 screen=welcome —
     опрос превратился в приветствие. Теперь при активных вопросах /start
-    показывает опрос, текст сообщения опроса не меняется на welcome.
+    показывает опрос (question_screen), текст сообщения опроса не меняется на welcome.
     """
     app, repo, clock, api, sess, qid, poll_mid = await _setup_collecting(tmp_path)
     poll_text = api.messages(USER, "sendMessage")[0].payload["text"]
+    # _setup_collecting доставляет main_screen напрямую (механизм доставки);
+    # планировщик при реальном цикле отправляет question_screen (см. P-тесты)
     assert "Секретарь коммуны" in poll_text
 
     # пользователь жмёт /start в личке (его сообщение)
@@ -131,9 +133,11 @@ async def test_h2_start_keeps_poll_message(tmp_path):
     ]
     for c in poll_edits:
         assert "зарегистрирован" not in c.payload["text"], "опрос не должен превращаться в welcome"
-    # ui_state теперь указывает на экран опроса
+    # ui_state теперь указывает на экран вопроса
     st = repo.get_ui_state(USER)
-    assert st["screen"] == {"s": "main"}, "после /start с активными вопросами — экран опроса"
+    assert st["screen"] == {"s": "q", "qid": qid, "ver": repo.get_question(qid).version}, (
+        "после /start с активными вопросами — экран вопроса"
+    )
     assert st["message_id"] is not None
     # вопрос никуда не делся
     assert repo.get_question(qid).assignee_id == USER
@@ -141,11 +145,11 @@ async def test_h2_start_keeps_poll_message(tmp_path):
 
 
 async def test_h2_start_with_questions_shows_poll_not_welcome(tmp_path):
-    """/start при активных вопросах открывает опрос (main), а не welcome."""
+    """/start при активных вопросах открывает опрос (question_screen), а не welcome."""
     app, repo, clock, api, sess, qid, poll_mid = await _setup_collecting(tmp_path)
     await app.handle_update(private_start(message_id=150, update_id=1501))
     st = repo.get_ui_state(USER)
-    assert st["screen"] == {"s": "main"}
+    assert st["screen"] == {"s": "q", "qid": qid, "ver": repo.get_question(qid).version}
     # в последнем показанном сообщении нет «зарегистрирован»
     last_send = api.messages(USER, "sendMessage")[-1]
     last_edit = (
@@ -153,7 +157,7 @@ async def test_h2_start_with_questions_shows_poll_not_welcome(tmp_path):
     )
     shown = (last_edit or last_send).payload["text"]
     assert "зарегистрирован" not in shown
-    assert "Секретарь коммуны" in shown or "Мои вопросы" in shown
+    assert "Вопрос 1/1" in shown or "Мои вопросы" in shown
 
 
 async def test_h2_poll_delivery_edit_failure_falls_back(tmp_path):
@@ -232,10 +236,10 @@ async def test_h2_backlog_starts_processed_no_poll_wipe(tmp_path):
     assert row["status"] == "sent"
     poll_mid = row["message_id"]
     assert poll_mid is not None
-    # отложенный welcome НЕ затирает опрос: повторный /start показывает main
+    # отложенный welcome НЕ затирает опрос: повторный /start показывает вопрос
     await app.handle_update(private_start(message_id=152, update_id=1521))
     st = repo.get_ui_state(USER)
-    assert st["screen"] == {"s": "main"}, "опрос с вопросами не заменяется welcome"
+    assert st["screen"] == {"s": "q", "qid": 1, "ver": 1}, "опрос с вопросами не заменяется welcome"
     # текст poll_mid-сообщения — не welcome
     for c in api.messages(USER, "editMessageText"):
         if c.payload["message_id"] == poll_mid:

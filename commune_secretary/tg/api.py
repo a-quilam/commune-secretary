@@ -22,6 +22,12 @@ class TelegramError(Exception):
         self.description = description
 
 
+def is_expired_callback_error(exc: Exception) -> bool:
+    """Истёкший callback_query: ответ уже не доставить (не сбой обработки)."""
+    s = str(getattr(exc, "description", "") or exc).lower()
+    return "query is too old" in s or "response timeout expired" in s or "query id is invalid" in s
+
+
 class BotApi:
     """HTTP-клиент Bot API. Все вызовы идут через call(); JSON-режим по умолчанию."""
 

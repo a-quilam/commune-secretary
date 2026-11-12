@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 from zoneinfo import ZoneInfo
@@ -45,6 +46,8 @@ from ..roster import (
 from ..storage import Repo
 from . import screens as scr
 from .screens import WEEKDAYS_RU
+
+log = logging.getLogger("secretary.ui.controller")
 
 _STATUS_BY_CODE = {k: v for k, v in STATUS_CODES.items() if isinstance(v, Status)}
 
@@ -127,7 +130,10 @@ class UIController:
         self.admin_id = admin_id
         self.admin_gate = admin_gate
         self.settings: object | None = None  # roster.add_member_by_username читает через getattr
-        self._dm_screens: list[tuple[int, Screen]] = []  # экраны для отправки в личку (K12/U17)
+        self._dm_screens: list[tuple[int, Screen]] = []
+        # Общий с App набор отвеченных callback_query.id (дедуп answerCallbackQuery):
+        # App.__post_init__ подменяет его своим экземпляром.
+        self.answered_cqs: set[str] = set()
 
     # ==== очередь вопросов пользователя ====
     def user_queue(self, user_id: int) -> list[Question]:
@@ -410,8 +416,7 @@ class UIController:
             res.screen = cur_screen
             res.alert = "⏳ Эти кнопки устарели"
             await self._apply_screen(user_id, chat_id, cur_screen, cur_state, main_message_id=None)
-            if callback_query_id:
-                await self.ui.answer_callback_query(callback_query_id, res.alert)
+            await self._answer_cq(callback_query_id, res.alert)
             return res
 
         try:
@@ -436,7 +441,7 @@ class UIController:
             else:  # rf: перерисовать текущий экран (совместимость)
                 screen, state = self._rf(user_id)
         elif "admin" in parsed:
-            screen, state, alert = self._admin_callback(user_id, parsed)
+            screen, state, alert = await self._admin_callback(user_id, parsed)
         elif "request" in parsed:
             result = await self._request_callback(user_id, chat_id, parsed)
             res.dm = result.dm
@@ -456,8 +461,7 @@ class UIController:
         res.dm = dm
         res.dm_screens = self._dm_screens  # K12: новые экраны другим пользователям
 
-        if callback_query_id:
-            await self.ui.answer_callback_query(callback_query_id, res.alert)
+        await self._answer_cq(callback_query_id, res.alert)
         return res
 
     def _rf(self, user_id: int) -> tuple[Screen, dict]:
@@ -484,8 +488,23 @@ class UIController:
             return self._name(user_id)
         return self._main(user_id)
 
+    # ==== ответ на callback_query (дедуп по id; истёкший — не сбой) ====
+    async def _answer_cq(self, cq_id: str | None, text: str | None) -> None:
+        if not cq_id or cq_id in self.answered_cqs:
+            return
+        self.answered_cqs.add(cq_id)
+        try:
+            await self.ui.answer_callback_query(cq_id, text)
+        except Exception as exc:
+            from ..tg.api import is_expired_callback_error
+
+            if is_expired_callback_error(exc):
+                log.info("callback %s истёк, ответ не доставлен: %s", cq_id, exc)
+            else:
+                log.warning("answer_callback_query не удался: %s", exc)
+
     # ==== админ-действия (§23–27) ====
-    def _admin_callback(self, user_id: int, parsed: dict) -> tuple[Screen, dict, str | None]:
+    async def _admin_callback(self, user_id: int, parsed: dict) -> tuple[Screen, dict, str | None]:
         act = parsed["admin"]
         arg = parsed.get("arg")
 
@@ -507,10 +526,10 @@ class UIController:
                 return self._admin_page(user_id, 0)
             return scr.member_card_screen(m), {"s": "card", "uid": m.tg_user_id}, None
         if act == "x":  # архивировать немедленно
-            return self._admin_archive(user_id, int(arg or 0))
+            return await self._admin_archive(user_id, int(arg or 0))
         if act == "r":  # восстановить
             target = int(arg or 0)
-            saved = self._run_roster(restore_member, target)
+            saved = await self._run_roster(restore_member, target)
             alert = "♻️ Восстановлен" if saved else "Не получилось восстановить"
             scr2, state, _ = self._archive_page(user_id, 0)
             return scr2, state, alert
@@ -524,22 +543,9 @@ class UIController:
             return self._admin_page(user_id, 0)
         return self._admin_page(user_id, 0)
 
-    def _run_roster(self, fn, user_id: int) -> bool:
-        """roster-функции async: в callback-потоке выполняем через anyio-независимый хелпер."""
-        import asyncio
-
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is not None and loop.is_running():
-            # мы уже в event loop: создаём задачу и ждём её синхронно нельзя;
-            # roster-функции не блокируются — вызываем через run_coroutine_safe
-            import concurrent.futures
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                return ex.submit(asyncio.run, fn(self.repo, self.clock, user_id)).result()
-        return asyncio.run(fn(self.repo, self.clock, user_id))
+    async def _run_roster(self, fn, user_id: int) -> bool:
+        """roster-функции — обычные async: честный await без блокировки event loop."""
+        return await fn(self.repo, self.clock, user_id)
 
     def _admin_page(self, user_id: int, page: int) -> tuple[Screen, dict, str | None]:
         members = list_for_admin(self.repo)
@@ -558,7 +564,7 @@ class UIController:
         screen = scr.archive_screen(members, page)
         return screen, {"s": "archive", "page": page}, None
 
-    def _admin_archive(self, user_id: int, target: int) -> tuple[Screen, dict, str | None]:
+    async def _admin_archive(self, user_id: int, target: int) -> tuple[Screen, dict, str | None]:
         if target == self.admin_id:
             return (
                 self._admin_page(user_id, 0)[0],
@@ -568,7 +574,7 @@ class UIController:
         member = self.repo.get_member(target)
         if member is None or member.tg_user_id < 0:
             return self._admin_page(user_id, 0) + ("Синтетическую запись архивировать нельзя",)
-        saved = self._run_roster(archive_member, target)
+        saved = await self._run_roster(archive_member, target)
         alert = "🗑️ В архиве" if saved else "Не получилось архивировать"
         scr2, state, _ = self._admin_page(user_id, 0)
         return scr2, state, alert

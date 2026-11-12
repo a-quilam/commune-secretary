@@ -59,6 +59,9 @@ class App:
     bot_id: int | None = None
     offset: int = 0
     _extra: dict = field(default_factory=dict)
+    _chains: dict[int, asyncio.Task] = field(default_factory=dict)
+    _answered_cqs: set[str] = field(default_factory=set)
+    _pending: set = field(default_factory=set)
 
     def __post_init__(self) -> None:
         from .scheduler import SessionFlow
@@ -74,6 +77,8 @@ class App:
             admin_gate=self.settings.require_admin_approval,
         )
         self.controller.settings = self.settings
+        # единый набор отвеченных callback_query.id: контроллер и App не дублируют answer
+        self.controller.answered_cqs = self._answered_cqs
         self.flow = SessionFlow(self.repo, self.clock, self.llm, self.api, self.settings)
 
     # ==== жизненный цикл ====
@@ -120,7 +125,7 @@ class App:
         await self.recover()
         poller = Poller(
             self.api,
-            on_update=self.handle_update,
+            on_update=self.handle_update_nowait,
             offset_store=lambda: int(self.repo.meta_get("update_offset") or 0),
             offset_save=lambda v: self.repo.meta_set("update_offset", str(v)),
             stop=stop,
@@ -130,6 +135,10 @@ class App:
             await poller.run_forever()
         finally:
             sched_task.cancel()
+            try:
+                await self.drain()
+            except Exception:
+                log.exception("drain при остановке не удался")
 
     async def _scheduler_loop(self, stop: asyncio.Event) -> None:
         try:
@@ -180,6 +189,58 @@ class App:
                 # обработка не удалась: снимаем claim, чтобы update не потерялся
                 # (Telegram/poller повторит; идемпотентность эффектов — в репо)
                 self.repo.unclaim_update(update_id)
+
+    @staticmethod
+    def _update_user_key(update: dict) -> int:
+        """Ключ последовательности: id пользователя (callback/message), иначе id чата, иначе 0."""
+        cq = update.get("callback_query") or {}
+        frm = cq.get("from") or {}
+        if frm.get("id") is not None:
+            return int(frm["id"])
+        for kind in ("message", "edited_message"):
+            msg = update.get(kind) or {}
+            frm = msg.get("from") or {}
+            if frm.get("id") is not None:
+                return int(frm["id"])
+        for kind in ("message", "edited_message", "callback_query"):
+            payload = update.get(kind) or {}
+            chat = (payload.get("message") or payload).get("chat") or {}
+            if chat.get("id") is not None:
+                return int(chat["id"])
+        return 0
+
+    async def handle_update_nowait(self, update: dict) -> None:
+        """Не блокировать polling: обработка — задачей; задачи ОДНОГО пользователя
+        строго последовательны (его экраны/вопросы консистентны), разных — параллельны."""
+        key = self._update_user_key(update)
+        prev = self._chains.get(key)
+
+        async def _runner() -> None:
+            try:
+                if prev is not None:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await prev  # ошибки prev уже залогированы
+                await self.handle_update(update)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("сбой задачи update %s", update.get("update_id"))
+
+        task = asyncio.create_task(_runner())
+        self._chains[key] = task
+        self._pending.add(task)
+
+        def _cleanup(t: asyncio.Task) -> None:
+            self._pending.discard(t)
+            if self._chains.get(key) is t:
+                del self._chains[key]
+
+        task.add_done_callback(_cleanup)
+
+    async def drain(self) -> None:
+        """Дождаться завершения всех незавершённых задач обработки updates."""
+        if self._pending:
+            await asyncio.gather(*list(self._pending), return_exceptions=True)
 
     async def _dispatch(self, update: dict) -> None:
         from .tg.normalize import parse_update
@@ -346,6 +407,10 @@ class App:
         message_id = msg.get("message_id")
         data = cq.get("data") or ""
         cq_id = cq.get("id")
+        # дедуп answer действует в пределах обработки одного callback
+        # (контроллер и App отвечают через общий набор — ровно один answer);
+        # новый update с тем же id отвечает заново, повтор той же обработки — нет
+        self._answered_cqs.discard(cq_id or "")
         try:
             decode_cb(data)
         except ValueError:
@@ -492,10 +557,20 @@ class App:
             self.repo.set_ui_state(user_id, chat_id, msg["message_id"], state or {"s": "main"})
 
     async def _answer(self, cq_id: str | None, alert: str | None) -> None:
-        if not cq_id:
+        if not cq_id or cq_id in self._answered_cqs:
             return
-        with contextlib.suppress(TelegramError):
+        self._answered_cqs.add(cq_id)
+        try:
             await self.api.answer_callback_query(cq_id, alert)
+        except TelegramError as exc:
+            from .tg.api import is_expired_callback_error
+
+            if is_expired_callback_error(exc):
+                log.info("callback %s истёк, ответ не доставлен: %s", cq_id, exc)
+            else:
+                log.warning("answerCallbackQuery не удался: %s", exc)
+        except Exception:
+            log.exception("answerCallbackQuery: неожиданная ошибка")
 
     async def _check_membership(self, user_id: int) -> None:
         if self.settings.target_chat_id is None:

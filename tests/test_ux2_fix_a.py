@@ -62,10 +62,15 @@ def make_app(
 
 
 async def start_collecting(app: App, repo: Repo) -> int:
-    """Тестовая сессия в COLLECTING: участник + протокол + /test_start."""
+    """Тестовая сессия в COLLECTING: участник + протокол + /test_start.
+
+    /test_start асинхронный (анализ фоновой задачей, пакет R): drain
+    дожидается и её — после него вопросы созданы, analysis_done=True.
+    """
     repo.upsert_member(mk_member(USER, "Влад", "vlad"), app.clock.now())
     await send_test_protocol(app, PROTOCOL, mid=300)
     await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
     return repo.test_session().id
 
 
@@ -287,6 +292,7 @@ async def test_a07_start_after_finish_new_session(tmp_path):
 
     await send_test_protocol(app, PROTOCOL, mid=301)
     await send_cmd(app, "/test_start", mid=903)
+    await app.drain()
     sid2 = repo.test_session().id
     assert sid2 > sid1, "создана новая тестовая сессия"
     assert repo.get_session(sid2).analysis_done is True, "анализ новой сессии выполнен"
@@ -297,7 +303,12 @@ async def test_a07_start_after_finish_new_session(tmp_path):
 
 
 async def test_a08_slow_llm_does_not_block_other_user(tmp_path):
-    """/test_start (долгий LLM) и callback другого пользователя идут параллельно."""
+    """Callback другого пользователя выполняется, не дожидаясь LLM-анализа.
+
+    Пакет R: /test_start мгновенно отвечает и запускает анализ фоново —
+    LLM работает ПОСЛЕ (или параллельно) чужих callbacks; главное — чужой
+    callback не ждёт его завершения.
+    """
     events: list[str] = []
     app, repo, clock, api = make_app(tmp_path, llm=SlowLLM(events))
     repo.upsert_member(mk_member(USER, "Влад", "vlad"), clock.now())
@@ -324,7 +335,6 @@ async def test_a08_slow_llm_does_not_block_other_user(tmp_path):
     await app.handle_update_nowait(cb)
     await app.drain()
 
-    assert events.index("llm:start") < events.index("cb:start"), "LLM начал раньше callback"
     assert events.index("cb:end") < events.index("llm:end"), (
         "callback другого пользователя завершился, не дожидаясь LLM"
     )

@@ -612,7 +612,9 @@ async def test_e2e05_test_cycle(tmp_path):
 
     # 3. /test_start запускает mock-анализ
     call = await send_cmd(app, "/test_start", mid=85001)
-    assert "Тест-анализ" in call.payload["text"]
+    # /test_start асинхронный (пакет R): drain дожидается фонового анализа
+    await app.drain()
+    assert "Анализ протокола запущен" in call.payload["text"]
     sid = repo.test_session().id
     sess = repo.get_session(sid)
     assert sess.analysis_done and sess.state is SessionState.COLLECTING

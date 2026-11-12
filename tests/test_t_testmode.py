@@ -125,6 +125,7 @@ async def test_t5_full_cycle(tmp_path):
     assert repo.active_regular_session() is None, "тестовая сессия невидима обычному циклу"
 
     await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
     sess = repo.get_session(sid)
     assert sess.analysis_done is True
     assert sess.state is SessionState.COLLECTING
@@ -177,6 +178,7 @@ async def test_t6_no_duplicate_publication(tmp_path):
     repo.upsert_member(mk_member(USER, "Влад", "vlad"), clock.now())
     await send_test_protocol(app, PROTOCOL, mid=300)
     await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
     await send_cmd(app, "/test_finish", mid=902)
     # тестовая сессия закрыта: берём из журнала
     sid = int(
@@ -217,6 +219,7 @@ async def test_t7_start_after_finish_new_session(tmp_path):
     app, repo, clock, api = make_tapp(tmp_path)
     await send_test_protocol(app, PROTOCOL, mid=300)
     await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
     sid1 = repo.test_session().id
     await send_cmd(app, "/test_finish", mid=902)
     assert repo.test_session() is None, "завершённая сессия больше не активна"
@@ -238,6 +241,7 @@ async def test_t8_text_preserved_in_snapshot(tmp_path):
     app, repo, clock, api = make_tapp(tmp_path)
     await send_test_protocol(app, PROTOCOL, mid=300)
     await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
     sid = repo.test_session().id
     await send_cmd(app, "/test_finish", mid=902)
     snap = repo.get_snapshot(sid)
@@ -277,6 +281,7 @@ async def test_t10_llm_error_visible_in_reply(tmp_path):
     app.flow.llm = BoomLLM()
     await send_test_protocol(app, PROTOCOL, mid=300)
     await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
     sid = repo.test_session().id
     sess = repo.get_session(sid)
     assert sess.analysis_done is True, "анализ завершён через явный fallback"
@@ -297,10 +302,11 @@ async def test_t11_command_reply_goes_to_test_thread(tmp_path):
     await send_test_protocol(app, PROTOCOL, mid=300)
 
     call = await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
     assert call.payload.get("message_thread_id") == TEST_THREAD, (
         "ответ /test_start — в тестовый топик"
     )
-    assert "Тест-анализ" in call.payload["text"]
+    assert "Анализ протокола запущен" in call.payload["text"]
 
     call = await send_cmd(app, "/test_finish", mid=902)
     assert call.payload.get("message_thread_id") == TEST_THREAD, (
@@ -326,6 +332,7 @@ async def test_t12_error_reply_in_test_thread(tmp_path):
     await send_test_protocol(app, PROTOCOL, mid=300)
     # analysis_done не случится: run_analysis поймает LLMError? Проверяем факт:
     call = await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
     assert call.payload.get("message_thread_id") == TEST_THREAD
     # если это ответ ошибки — он всё равно в тестовом топике
     assert call.payload["text"]
@@ -369,7 +376,8 @@ async def test_t15_test_only_disables_regular_cycle(tmp_path):
     # но тестовый режим продолжает работать
     await send_test_protocol(app, PROTOCOL, mid=300)
     call = await send_cmd(app, "/test_start", mid=901)
-    assert "Тест-анализ" in call.payload["text"], "тестовый цикл жив"
+    await app.drain()
+    assert "Анализ протокола запущен" in call.payload["text"], "тестовый цикл жив"
     assert repo.test_session() is not None
 
 

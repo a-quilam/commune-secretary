@@ -640,6 +640,7 @@ async def test_d10_repeat_finish_no_duplicate_rich(tmp_path):
         await app.handle_update(u)
 
     await send_cmd("/test_start", 901)
+    await app.drain()
     await send_cmd("/test_finish", 902)
     n_first = len(rich_calls(api, TEST_CHAT))
     assert n_first >= 1, "rich-публикация выполнена"
@@ -863,6 +864,7 @@ async def test_d14_test_finish_multipart_to_test_topic(tmp_path):
             "/test_start", user_id=INITIATOR, chat_id=TEST_CHAT, thread_id=None, message_id=901
         )
     )
+    await app.drain()
     await app.handle_update(
         make_message(
             "/test_finish", user_id=INITIATOR, chat_id=TEST_CHAT, thread_id=None, message_id=902

@@ -65,10 +65,15 @@ def make_app(
 
 
 async def start_collecting(app: App, repo: Repo) -> int:
-    """Тестовая сессия в COLLECTING: участник + протокол + /test_start."""
+    """Тестовая сессия в COLLECTING: участник + протокол + /test_start.
+
+    /test_start асинхронный (анализ фоновой задачей, пакет R): drain
+    дожидается и её — после него вопросы созданы, опросы доставлены.
+    """
     repo.upsert_member(mk_member(USER, "Влад", "vlad"), app.clock.now())
     await send_test_protocol(app, PROTOCOL, mid=300)
     await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
     return repo.test_session().id
 
 

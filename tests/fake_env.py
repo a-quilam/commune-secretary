@@ -73,6 +73,7 @@ class FakeApi:
         self._next_msg_id: dict[int, int] = {}
         self._failures: dict[str, TelegramError] = {}
         self._known_message_texts: dict[tuple[int, int], str] = {}
+        self._known_message_markups: dict[tuple[int, int], dict] = {}
         self.now: datetime = datetime.now(tz=UTC)
 
     # ---- управление ----
@@ -185,6 +186,7 @@ class FakeApi:
         mid = self._alloc_id(chat_id)
         result = {"message_id": mid, "chat": {"id": chat_id}, "date": 0, "text": text}
         self._known_message_texts[(chat_id, mid)] = text
+        self._known_message_markups[(chat_id, mid)] = reply_markup or {}
         return self._record(
             "sendMessage",
             {
@@ -214,6 +216,7 @@ class FakeApi:
         if (chat_id, message_id) not in self._known_message_texts:
             raise TelegramError(400, "Bad Request: message to edit not found")
         self._known_message_texts[(chat_id, message_id)] = text
+        self._known_message_markups[(chat_id, message_id)] = reply_markup or {}
         result = {"message_id": message_id, "chat": {"id": chat_id}, "text": text}
         return self._record(
             "editMessageText",
@@ -303,6 +306,10 @@ class FakeApi:
     # удобное чтение последнего экрана
     def screen_text(self, chat_id: int, message_id: int) -> str:
         return self._known_message_texts.get((chat_id, message_id), "")
+
+    def screen_markup(self, chat_id: int, message_id: int) -> dict:
+        """Актуальная reply_markup сообщения (edit перезаписывает)."""
+        return self._known_message_markups.get((chat_id, message_id)) or {}
 
 
 # ==== конструкторы update-объектов (как их отдаёт настоящий getUpdates) ====

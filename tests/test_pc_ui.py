@@ -449,7 +449,10 @@ async def test_u23_admin_same_queue_no_special_nav(tmp_repo, clock, api):
     res2 = await ctrl.handle_callback(ADMIN, CHAT, mid, encode_q(qs[1].id, 1, "st", "d"))
     assert "Мои вопросы" in res2.screen.text
     res_main = await ctrl.handle_callback(ADMIN, CHAT, mid, "mn")
-    assert "⚙️ Администрирование" in labels_of(res_main.screen)
+    # UX-fix C: «⚙️ Администрирование» перенесено с главной в «Как это работает»
+    assert labels_of(res_main.screen) == ["📋 Мои вопросы", "ℹ️ Как это работает"]
+    res_hp = await ctrl.handle_callback(ADMIN, CHAT, mid, "hp")
+    assert "⚙️ Администрирование" in labels_of(res_hp.screen)
 
 
 async def test_u24_new_question_after_poll_answer_back_to_ui02(tmp_repo, clock, api):

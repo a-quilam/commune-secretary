@@ -251,7 +251,9 @@ def main_screen(
     is_admin: bool = False,
 ) -> Screen:
     """Главная (UI-08 §17). stats: total/done/open/deadline_str. Кнопки
-    «Обновить» нет; у админа есть «⚙️ Администрирование»."""
+    «Обновить» нет. «👤 Моё имя» и «⚙️ Администрирование» живут на экране
+    «Как это работает» (help_screen); is_admin оставлен для совместимости
+    вызовов и на клавиатуру не влияет."""
     total = int(stats.get("total", stats.get("tq", 0)))
     done = int(stats.get("done", 0))
     open_count = int(stats.get("open", total - done))
@@ -266,17 +268,14 @@ def main_screen(
     kb = [
         (Btn("📋 Мои вопросы", "qs"),),
         (Btn("ℹ️ Как это работает", "hp"),),
-        (Btn("👤 Моё имя", "nme"),),
     ]
-    if is_admin:
-        kb.append((Btn("⚙️ Администрирование", "am"),))
     return Screen("\n".join(lines), tuple(kb))
 
 
 # ==== UI-09: как это работает ====
 
 
-def help_screen(name: str, member_registered: bool) -> Screen:
+def help_screen(name: str, member_registered: bool, is_admin: bool = False) -> Screen:
     lines = [
         "ℹ️ Как это работает",
         "",
@@ -287,7 +286,11 @@ def help_screen(name: str, member_registered: bool) -> Screen:
         "• Можно добавить комментарий (💬 в списке) или исправить ошибку (⚠️).",
         "• К дедлайну бот публикует обновлённый протокол.",
     ]
-    return Screen("\n".join(lines), ((Btn("◀️ Назад", "mn"),),))
+    kb = [(Btn("👤 Моё имя", "nme"),)]
+    if is_admin:
+        kb.append((Btn("⚙️ Администрирование", "am"),))
+    kb.append((Btn("◀️ Назад", "mn"),))
+    return Screen("\n".join(lines), tuple(kb))
 
 
 # ==== UI-10: моё имя ====

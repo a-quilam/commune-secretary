@@ -193,7 +193,7 @@ class UIController:
         return screen, {"s": "qs", "page": page}
 
     def _help(self, user_id: int) -> tuple[Screen, dict]:
-        return scr.help_screen("", True), {"s": "hp"}
+        return scr.help_screen("", True, is_admin=self._is_admin(user_id)), {"s": "hp"}
 
     def _name(self, user_id: int) -> tuple[Screen, dict]:
         m = self.repo.get_member(user_id)

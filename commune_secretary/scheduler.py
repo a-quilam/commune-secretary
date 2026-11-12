@@ -661,7 +661,9 @@ class SessionFlow:
         enqueue_final(self.repo, session.id, doc, use_rich=self.settings.use_rich)
         delivered = False
         for row in self.repo.outbox_by_session(session.id):
-            if row["kind"] != "final_protocol" or row["status"] != "pending":
+            if row["kind"] not in ("final_protocol", "final_protocol_part"):
+                continue
+            if row["status"] != "pending":
                 continue
             if await deliver_one(
                 self.repo,
@@ -809,7 +811,9 @@ class SessionFlow:
         enqueue_final(self.repo, session.id, doc, use_rich=self.settings.use_rich)
         delivered = False
         for row in self.repo.outbox_by_session(session.id):
-            if row["kind"] != "final_protocol" or row["status"] != "pending":
+            if row["kind"] not in ("final_protocol", "final_protocol_part"):
+                continue
+            if row["status"] != "pending":
                 continue
             # доставляем в тестовый чат: координаты в payload переопределяют основные
             row = {**row, "payload": {**row["payload"], "chat_id": chat_id, "thread_id": thread_id}}

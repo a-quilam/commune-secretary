@@ -683,7 +683,10 @@ async def test_d11_partial_failure_retry_only_missing_part(tmp_path):
         assignee_name="Ян",
         status=Status.DONE,
     )
-    await close_at_deadline(app, clock)
+    # только закрытие, без следующего _flush_outbox (он в том же тике
+    # доставил бы упавшую часть: проверяем именно «сбой остаётся pending»)
+    clock.set(TUE_END)
+    await app.flow._close_and_publish(repo.get_session(sid), clock.now())
     part_rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol_part"]
     assert len(part_rows) >= 2, "длинный протокол: несколько outbox-частей"
     sent = [o for o in part_rows if o["status"] == "sent"]
@@ -811,3 +814,74 @@ async def test_d13_thread_id_on_every_part(tmp_path):
         assert c.payload.get("message_thread_id") == THREAD
     for c in api.messages(CHAT, "sendDocument"):
         assert c.payload.get("message_thread_id") == THREAD
+
+
+# ==== D14: scheduler доставляет final_protocol_part (дефект интеграции) ====
+
+
+async def test_d14_close_publishes_multipart_immediately(tmp_path):
+    """D14: обычное закрытие: части финального протокола отправлены СРАЗУ при
+    дедлайне (циклом _close_and_publish), published_at установлен."""
+    protocol = long_protocol(n=230)
+    app, repo, clock, api, sid, blocks = await seed_full(tmp_path, protocol)
+    add_question(
+        repo,
+        sid,
+        blocks,
+        "материал номер 3",
+        at=clock.now(),
+        assignee_id=5001,
+        assignee_name="Ян",
+        status=Status.DONE,
+    )
+    # только первый тик с дедлайном: без последующего _flush_outbox-тика
+    clock.set(TUE_END)
+    await app.handle_scheduled(clock.now())
+    parts = rich_calls(api, CHAT)
+    assert len(parts) >= 2, "части доставлены немедленно при закрытии"
+    sess = repo.get_session(sid)
+    assert sess.published_at is not None, "published_at установлен при доставке частей"
+    ob = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol_part"]
+    assert all(o["status"] == "sent" for o in ob)
+
+
+async def test_d14_test_finish_multipart_to_test_topic(tmp_path):
+    """D14: /test_finish с длинным протоколом: части уходят в ТЕСТОВЫЙ топик
+    сразу (не pending), в основной чат не утекают."""
+    app, repo, clock, api = make_rapp(tmp_path, msk(2026, 1, 13, 12, 0, 5))
+    repo.upsert_member(mk_member(5001, "Влад", "vlad"), clock.now())
+    upd = make_message(
+        long_protocol(n=230),
+        user_id=INITIATOR,
+        chat_id=TEST_CHAT,
+        thread_id=TEST_THREAD,
+        message_id=300,
+    )
+    await app.handle_update(upd)
+    await app.handle_update(
+        make_message(
+            "/test_start", user_id=INITIATOR, chat_id=TEST_CHAT, thread_id=None, message_id=901
+        )
+    )
+    await app.handle_update(
+        make_message(
+            "/test_finish", user_id=INITIATOR, chat_id=TEST_CHAT, thread_id=None, message_id=902
+        )
+    )
+    parts_test = rich_calls(api, TEST_CHAT)
+    assert len(parts_test) >= 2, "rich-части доставлены в тестовый топик при /test_finish"
+    assert not rich_calls(api, CHAT), "в основной чат ничего не ушло"
+    sid = repo.test_session()
+    assert sid is None, "тестовая сессия закрыта"
+    ob = [
+        o
+        for o in repo.outbox_by_session(
+            int(
+                [e for e in repo.last_log(30) if e["kind"] == "test_closed"][0]["detail"]
+                .split("session=")[1]
+                .split()[0]
+            )
+        )
+        if o["kind"] == "final_protocol_part"
+    ]
+    assert ob and all(o["status"] == "sent" for o in ob), "все части sent, без утечки повтора"

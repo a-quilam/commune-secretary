@@ -164,17 +164,36 @@ class SessionFlow:
         self.repo.log("personal_reminder_sent", f"session={session.id}")
 
     async def _retry_whois_delivery(self, session: Session) -> None:
-        """Дополучить whois-экраны, не отправленные при анализе (сбой лички)."""
+        """Дополучить whois-экраны, не отправленные при анализе (сбой лички).
+
+        Повтор тика не создаёт вторую активную клавиатуру (§22): занятым
+        собственным опросом экран не отправляется (§22.1), а получателю,
+        которому контроллер уже показал whois-экран (message_id записан в
+        recipient-строку), повтор не доставляется вовсе.
+        """
+        questions = self.repo.list_questions(session.id)
+        busy: set[int] = set()
+        for member in self.repo.list_active_members():
+            mine = [
+                q
+                for q in questions
+                if q.assignee_id == member.tg_user_id
+                and q.category == Category.TASK
+                and not q.not_task
+                and q.status == Status.NO_ANSWER
+            ]
+            if mine:
+                busy.add(member.tg_user_id)  # свой опрос важнее whois-очереди (§22.1)
         for req in self.repo.list_name_requests(session.id):
             if req.state.value != "open":
                 continue
             undelivered = [
                 r["user_id"]
                 for r in self.repo.list_recipients(req.id)
-                if r["state"] == "waiting" and not r["message_id"]
+                if r["state"] == "waiting" and not r["message_id"] and r["user_id"] not in busy
             ]
             if undelivered:
-                await self._deliver_whois(session, req.id, self.clock.now())
+                await self._deliver_whois(session, req.id, self.clock.now(), skip=busy)
 
     # ==== протокол ====
     def _protocol_candidate(self, session: Session) -> dict | None:
@@ -503,6 +522,8 @@ class SessionFlow:
         message_id отправленного экрана сохраняется в name_request_recipients
         (контроллер edit-ит именно его); при сбое доставки получатель остаётся
         waiting с message_id=NULL — повтор возможен на следующем тике COLLECTING.
+        Уже доставленным (message_id есть) экран не отправляется вторично:
+        две активные клавиатуры запрещены (§22).
         """
         from .ui import screens
 
@@ -514,15 +535,30 @@ class SessionFlow:
         members = self.repo.list_active_members()
         for r in recipients:
             uid = r["user_id"]
-            if r["state"] != "waiting" or uid in skip:
+            if r["state"] != "waiting" or uid in skip or r["message_id"]:
                 continue
             member = next((m for m in members if m.tg_user_id == uid), None)
             if member is None:
                 continue  # D05: не-ACTIVE (архив/синтетический) не получает
+            # Экран whois уже показан этому пользователю (контроллер после его
+            # опроса, §22.1, или /start §22.3): вторая клавиатура запрещена
+            # (§22) — фиксируем его message_id в строке получателя и идём дальше.
+            st = self.repo.get_ui_state(uid)
+            scr_st = st.get("screen") or {}
+            if (
+                scr_st.get("s") == "whois"
+                and int(scr_st.get("rid") or 0) == rid
+                and st.get("message_id")
+            ):
+                self.repo.set_recipient(rid, uid, message_id=st["message_id"])
+                continue
             screen = screens.whois_screen(req, members, 0)
             mid = await self._send_dm_screen(uid, screen)
             if mid is not None:
                 self.repo.set_recipient(rid, uid, message_id=mid)
+                # экран становится актуальным UI-сообщением получателя:
+                # без этого callback кнопок whois отклоняется как «устаревший» (K01/K02)
+                self.repo.set_ui_state(uid, uid, mid, {"s": "whois", "rid": rid, "page": 0})
 
     async def _send_dm_screen(self, user_id: int, screen) -> int | None:
         """Отправить экран в личку новым сообщением. Возвращает message_id или

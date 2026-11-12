@@ -100,6 +100,8 @@ def _task_status_line(q: dict) -> str:
         head = "🧱 Застопорилось"
     elif status == "needs_decision":
         head = "🗳️ Нужно решение собрания"
+    elif status == "discussion":
+        head = "🗣 Нужно обсудить"  # статус задачи (§31), категория не меняется
     else:
         head = "⚪ Нет ответа"
     if who:

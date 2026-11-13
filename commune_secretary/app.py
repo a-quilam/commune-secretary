@@ -522,24 +522,38 @@ class App:
             await self._answer(cq_id, result.alert)
 
     async def _deliver_dm_screens(self, dm_screens: list[tuple[int, object]]) -> None:
-        """Новые экраны в личку другим пользователям (K12/U17): отправка,
-        фиксация message_id в ui_state получателя (контроллер записал экран
-        с message_id=None), отметка доступности лички."""
+        """Новые экраны в личку другим пользователям (K12/U17): экран вопроса
+        показывается в ЕДИНСТВЕННОМ актуальном UI-сообщении получателя — edit
+        по ui_state; новое сообщение только если редактировать нечего, его ID
+        фиксируется в ui_state получателя (контроллер записал экран с
+        message_id=None). Отметка доступности лички."""
         for uid, screen in dm_screens or []:
-            from .ui.controller import keyboard_of
+            from .ui.controller import _is_not_modified, keyboard_of
 
+            st = self.repo.get_ui_state(uid)
+            mid = st.get("message_id")
+            if mid:
+                try:
+                    await self.api.edit_message_text(uid, mid, screen.text, keyboard_of(screen))
+                    self.repo.set_member_dm_ok(uid, True)
+                    continue
+                except TelegramError as exc:
+                    if _is_not_modified(exc):
+                        # экран уже показан: состояние контроллер уже записал
+                        continue
+                    log.info("edit личного экрана %s не удался (%s): новое сообщение", mid, exc)
             try:
                 msg = await self.api.send_message(uid, screen.text, keyboard_of(screen))
             except TelegramError as exc:
                 log.warning("личный экран %s не доставлен: %s", uid, exc)
                 continue
-            mid = msg["message_id"]
+            new_mid = msg["message_id"]
             self.repo.set_member_dm_ok(uid, True)
             st = self.repo.get_ui_state(uid)
-            # контроллер уже записал screen-состояние с message_id=None:
-            # вписываем фактический ID отправленного сообщения
+            # контроллер записал screen-состояние с message_id=None: вписываем
+            # фактический ID отправленного сообщения
             if not st.get("message_id"):
-                self.repo.set_ui_state(uid, uid, mid, st.get("screen") or {"s": "main"})
+                self.repo.set_ui_state(uid, uid, new_mid, st.get("screen") or {"s": "main"})
 
     async def _apply_restores(self, restore: list[tuple[int, object]]) -> None:
         """Восстановление обычных экранов прочим получателям закрытого whois-запроса (§29.4).

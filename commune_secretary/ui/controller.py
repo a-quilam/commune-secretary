@@ -284,8 +284,11 @@ class UIController:
         }
 
     def _after_question_resolved(self, user_id: int) -> tuple[Screen, dict]:
-        """Экран после обработки вопроса: whois, если есть ожидающие запросы
-        (§22.1), иначе следующий неотвеченный или UI-02."""
+        """Экран после обработки вопроса: отложенный опрос (§22), whois, если
+        есть ожидающие запросы (§22.1), иначе следующий неотвеченный или UI-02."""
+        got = self._pending_delivery_screen(user_id)
+        if got is not None:
+            return got
         reqs = self.repo.list_open_requests_for(user_id)
         if reqs:
             return self._whois_screen(reqs[0], 0)
@@ -294,6 +297,30 @@ class UIController:
             return self._list(user_id)
         if queue:
             first_open = next(q for q in queue if q.status == Status.NO_ANSWER)
+            return self._render_q(first_open, viewer=user_id)
+        return self._list(user_id)
+
+    def _pending_delivery_screen(self, user_id: int) -> tuple[Screen, dict] | None:
+        """Отложенная доставка опроса (§22): вопрос, пришедший во время
+        незавершённого ввода, показывается сразу после его завершения.
+
+        poll_delivery в статусе pending (планировщик отложил доставку на время
+        ввода) перекрывает «Мои вопросы»/старый вопрос — приоритет
+        «следующий неотвеченный» §22. Сам poll_delivery контроллер НЕ пишет
+        (K13): планировщик на ближайшем тике отредактирует это же сообщение
+        (edit по ui_state) и подтвердит доставку.
+        """
+        sess = self.repo.active_session()
+        if sess is None:
+            return None
+        delivery = self.repo.poll_delivery(sess.id, user_id)
+        if delivery is None or delivery["status"] != "pending":
+            return None
+        queue = self.user_queue(user_id)
+        if not queue:
+            return None
+        first_open = next((q for q in queue if q.status == Status.NO_ANSWER), None)
+        if first_open is not None:
             return self._render_q(first_open, viewer=user_id)
         return self._list(user_id)
 
@@ -738,7 +765,9 @@ class UIController:
                 self.repo.set_ui_state(
                     user_id, self.repo.get_ui_state(user_id)["chat_id"], None, {"s": "qs"}
                 )
-                scr2, state = self._list(user_id)
+                # B-пакет (§22): отложенный на время ввода вопрос показывается
+                # первым — до UI-02 «Мои вопросы»
+                scr2, state = self._pending_delivery_screen(user_id) or self._list(user_id)
                 return scr2, state, None, []
             self.repo.update_question(
                 qid, status=_STATUS_BY_CODE[st_code], answered_at=self.clock.now()
@@ -819,9 +848,14 @@ class UIController:
         )
 
         dm: list[tuple[int, str]] = []
-        # новому: экран вопроса, ЕСЛИ у него нет незавершённого ввода (§15, K12)
+        # новому: экран вопроса (K12/U17). Доставка — edit актуального
+        # сообщения адресата (единая клавиатура, B-пакет), делает её зона app
+        # (_deliver_dm_screens). Отдельное сообщение с мёртвыми кнопками
+        # больше не создаётся.
         new_state = self.repo.get_ui_state(new_uid).get("screen") or {}
         if new_state.get("s") in ("cm", "cmst", "wusr", "er", "fw"):
+            # незавершённый ввод не прерываем (§15, K12): текстовое уведомление,
+            # вопрос появится в очереди «Мои вопросы» и после ввода
             dm.append(
                 (
                     new_uid,
@@ -829,13 +863,16 @@ class UIController:
                 )
             )
         else:
-            # dm_screens: новый вопрос отправляется новому ответственному
+            # dm_screens: экран вопроса отправляется app'ом в ЕДИНСТВЕННОЕ
+            # актуальное сообщение адресата (edit по ui_state, а не новое
+            # сообщение с неактуальными кнопками). Прежний message_id
+            # СОХРАНЯЕМ: app редактирует по нему; None только если
+            # актуального сообщения ещё нет.
             got = self._question(new_uid, q.id)
             if got is not None:
                 self._dm_screens.append((new_uid, got[0]))
-                # экран вопроса записан получателю; chat_id — личный чат (uid),
-                # message_id заполнит отправитель dm_screens при доставке
-                self.repo.set_ui_state(new_uid, new_uid, None, got[1])
+                prev_mid = self.repo.get_ui_state(new_uid).get("message_id")
+                self.repo.set_ui_state(new_uid, new_uid, prev_mid, got[1])
 
         queue = self.user_queue(user_id)  # переданный вопрос уже не в очереди
         alert = "✅ Вопрос передан"

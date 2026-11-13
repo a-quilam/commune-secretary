@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from datetime import datetime, timedelta
 
@@ -15,6 +16,7 @@ from .domain import (
     Category,
     MembershipState,
     Question,
+    Screen,
     Session,
     SessionState,
     SourceMessage,
@@ -24,6 +26,13 @@ from .llm.base import LLMClient, LLMError, members_to_refs
 from .storage import Repo, snapshot_questions
 
 log = logging.getLogger("secretary.scheduler")
+
+# Состояния ui_state.screen.s, означающие незавершённый ВВОД пользователя
+# (текстовое поле открыто). Доставка опроса в эти состояния откладывается
+# (§22), чтобы не затереть ввод. Зеркало _INPUT_STATES контроллера
+# (ui/controller.py — файл UX-инженера; здесь свой кортеж, чтобы не
+# создавать импорт scheduler -> ui.controller).
+INPUT_STATES = ("cm", "cmst", "wusr", "name", "enme", "add_member")
 
 REMINDER_TEXT = "Пришлите протокол собрания в чат"
 NO_PROTOCOL_TEXT = (
@@ -368,38 +377,89 @@ class SessionFlow:
     async def _send_polls(self, session: Session) -> None:
         """D03: каждому участнику с назначенными задачами — его ПЕРВЫЙ
         неотвеченный вопрос (UI-01), без команды и без /start (§10, E2E-01).
-        Участников без задач не трогаем; ARCHIVED/PENDING исключены через
-        list_active_members (D05)."""
-        from .ui import screens
-
+        Доставка — через ui_state (edit актуального сообщения, без второй
+        клавиатуры); участников без задач не трогаем; ARCHIVED/PENDING
+        исключены через list_active_members (D05)."""
         for member in self.repo.list_active_members():
             mine = self._my_tasks(session.id, member.tg_user_id)
             if not mine:
                 continue  # опрос не отправляется: вопросов нет (§10)
-            first_open = next((q for q in mine if q.status == Status.NO_ANSWER), None)
-            if first_open is None:
-                # все отвечены: показываем UI-02 (актуальное состояние очереди)
-                screen = screens.questions_list_screen(
-                    [(q.id, screens.title_of(q), q.status.icon) for q in mine]
-                )
-                state = {"s": "qs", "page": 0}
-            else:
-                idx = mine.index(first_open) + 1
-                screen = screens.question_screen(first_open, idx, len(mine))
-                state = {"s": "q", "qid": first_open.id, "ver": first_open.version}
+            screen, state = self._poll_screen(mine)
             await self._deliver_screen(session, member.tg_user_id, screen, state)
+
+    @staticmethod
+    def _poll_screen(mine: list[Question]) -> tuple[Screen, dict]:
+        """Экран опроса по очереди задач пользователя: первый неотвеченный
+        вопрос (UI-01) или UI-02 «Мои вопросы», если отвечены все."""
+        from .ui import screens
+
+        first_open = next((q for q in mine if q.status == Status.NO_ANSWER), None)
+        if first_open is None:
+            screen = screens.questions_list_screen(
+                [(q.id, screens.title_of(q), q.status.icon) for q in mine]
+            )
+            return screen, {"s": "qs", "page": 0}
+        idx = mine.index(first_open) + 1
+        return screens.question_screen(first_open, idx, len(mine)), {
+            "s": "q",
+            "qid": first_open.id,
+            "ver": first_open.version,
+        }
 
     @staticmethod
     def _stats(mine: list[Question]) -> dict:
         answered = [q for q in mine if q.status != Status.NO_ANSWER]
         return {"total": len(mine), "done": len(answered), "open": len(mine) - len(answered)}
 
+    async def _retire_old_message(self, user_id: int, old_mid: int) -> None:
+        """Старое сообщение больше не актуально (фолбэк на новое): удалить
+        (Telegram даёт ≤48 ч), иначе снять клавиатуру. Ошибки глушим (K03):
+        ui_state уже указывает на новое сообщение, старые callback'и
+        отклоняются сами (is_actual_message)."""
+        try:
+            await self.api.delete_message(user_id, old_mid)
+            return
+        except Exception:
+            pass
+        with contextlib.suppress(Exception):
+            edit_kb = getattr(self.api, "edit_message_reply_markup", None)
+            if edit_kb is not None:
+                await edit_kb(user_id, old_mid, None)
+
     async def _deliver_screen(
         self, session: Session, user_id: int, screen, state: dict | None = None
     ) -> None:
-        keyboard = _kb(screen.keyboard)
+        """Доставить экран опроса через ui_state — единый источник правды об
+        актуальном сообщении пользователя (B-пакет: без отдельных sendMessage
+        с дублирующей клавиатурой).
+
+        - цель edit — ui_state.message_id (fallback: прежний message_id из
+          poll_delivery, если ui_state ещё пуст);
+        - «message is not modified» — экран уже показан, это успех;
+        - незавершённый ввод (cm/cmst/wusr, §22): доставка ОТКЛАДЫВАЕТСЯ —
+          poll_delivery остаётся pending без инкремента attempts (ретрай не
+          «сгорает»), вопрос показывается после завершения ввода;
+        - edit не удался -> НОВОЕ сообщение; его ID сохраняется в ui_state И
+          poll_delivery, старое удаляется (≤48 ч) или лишается клавиатуры.
+        """
+        st = self.repo.get_ui_state(user_id)
+        cur = (st.get("screen") or {}).get("s")
+        if cur in INPUT_STATES:
+            delivery = self.repo.poll_delivery(session.id, user_id)
+            self.repo.upsert_poll_delivery(
+                session.id, user_id, "pending", attempts=(delivery or {}).get("attempts") or 0
+            )
+            log.info(
+                "опрос %s/%s отложен: незавершённый ввод (%s) — очередь §22",
+                session.id,
+                user_id,
+                cur,
+            )
+            return
+        ui_mid = st.get("message_id")
         delivery = self.repo.poll_delivery(session.id, user_id)
-        prev_mid = delivery.get("message_id") if delivery else None
+        prev_mid = ui_mid or (delivery or {}).get("message_id")
+        keyboard = _kb(screen.keyboard)
         mid = None
         if prev_mid:
             try:
@@ -427,17 +487,17 @@ class SessionFlow:
                     "poll_delivery_failed", f"session={session.id} user={user_id} {status}: {exc}"
                 )
                 return
+            if prev_mid:
+                # новый ID зафиксирован (upsert выше): старое сообщение больше
+                # не актуально — удалить (≤48 ч), иначе снять клавиатуру
+                await self._retire_old_message(user_id, prev_mid)
         self.repo.upsert_poll_delivery(session.id, user_id, "sent", message_id=mid)
         self.repo.set_member_dm_ok(user_id, True)
-        # ui_state пишем ТОЛЬКО если он не указывает на другое живое сообщение:
-        # /start мог только что перерисовать его в welcome — не затираем выбор
-        st = self.repo.get_ui_state(user_id)
-        if not st.get("message_id") or st.get("message_id") == mid:
-            self.repo.set_ui_state(user_id, user_id, mid, state or {"s": "main"})
+        # доставленный экран и ЕСТЬ актуальное UI-сообщение: ui_state —
+        # единый источник правды, пишем безусловно (state при этом меняется)
+        self.repo.set_ui_state(user_id, user_id, mid, state or {"s": "main"})
 
     async def _retry_polls(self, session: Session) -> None:
-        from .ui import screens
-
         for row in self.repo.list_poll_delivery(session.id):
             if row["status"] in ("pending", "failed") and row["attempts"] < 3:
                 member = self.repo.get_member(row["user_id"])
@@ -446,16 +506,7 @@ class SessionFlow:
                 mine = self._my_tasks(session.id, member.tg_user_id)
                 if not mine:
                     continue
-                first_open = next((q for q in mine if q.status == Status.NO_ANSWER), None)
-                if first_open is None:
-                    screen = screens.questions_list_screen(
-                        [(q.id, screens.title_of(q), q.status.icon) for q in mine]
-                    )
-                    state = {"s": "qs", "page": 0}
-                else:
-                    idx = mine.index(first_open) + 1
-                    screen = screens.question_screen(first_open, idx, len(mine))
-                    state = {"s": "q", "qid": first_open.id, "ver": first_open.version}
+                screen, state = self._poll_screen(mine)
                 await self._deliver_screen(session, member.tg_user_id, screen, state)
 
     # ==== запросы неизвестных имён (D04, §28–29) ====
@@ -532,7 +583,8 @@ class SessionFlow:
         (контроллер edit-ит именно его); при сбое доставки получатель остаётся
         waiting с message_id=NULL — повтор возможен на следующем тике COLLECTING.
         Уже доставленным (message_id есть) экран не отправляется вторично:
-        две активные клавиатуры запрещены (§22).
+        две активные клавиатуры запрещены (§22). Получателю с незавершённым
+        вводом (cm/cmst/wusr, §22) экран откладывается до конца ввода.
         """
         from .ui import screens
 
@@ -561,25 +613,51 @@ class SessionFlow:
             ):
                 self.repo.set_recipient(rid, uid, message_id=st["message_id"])
                 continue
+            if scr_st.get("s") in INPUT_STATES:
+                continue  # §22: незавершённый ввод важнее — экран придёт позже
             screen = screens.whois_screen(req, members, 0)
-            mid = await self._send_dm_screen(uid, screen)
+            mid = await self._send_dm_screen(uid, screen, req_id=rid)
             if mid is not None:
                 self.repo.set_recipient(rid, uid, message_id=mid)
                 # экран становится актуальным UI-сообщением получателя:
                 # без этого callback кнопок whois отклоняется как «устаревший» (K01/K02)
                 self.repo.set_ui_state(uid, uid, mid, {"s": "whois", "rid": rid, "page": 0})
 
-    async def _send_dm_screen(self, user_id: int, screen) -> int | None:
-        """Отправить экран в личку новым сообщением. Возвращает message_id или
-        None при сбое (без записи ложной доставки)."""
+    async def _send_dm_screen(
+        self, user_id: int, screen, req_id: int | None = None
+    ) -> int | None:
+        """Отправить экран в личку: сначала edit актуального UI-сообщения
+        (без второй клавиатуры), при сбое — новое сообщение (его ID фиксируется
+        в ui_state ДО удаления старого).
+
+        Возвращает message_id или None при сбое (без записи ложной доставки).
+        """
         from .scheduler import _kb
 
+        st = self.repo.get_ui_state(user_id)
+        prev_mid = st.get("message_id")
+        if prev_mid:
+            try:
+                await self.api.edit_message_text(
+                    user_id, prev_mid, screen.text, _kb(screen.keyboard)
+                )
+                self.repo.set_member_dm_ok(user_id, True)
+                return prev_mid
+            except Exception as exc:
+                if _is_not_modified(exc):
+                    return prev_mid  # экран уже показан — успех
+                log.info("edit whois-экрана %s не удался (%s): новое сообщение", prev_mid, exc)
         try:
             msg = await self.api.send_message(user_id, screen.text, _kb(screen.keyboard))
             mid = msg["message_id"]
         except Exception as exc:  # TelegramError/сеть: повторим на следующем тике
             self.repo.log("whois_delivery_failed", f"user={user_id} error={exc}")
             return None
+        # новый ID фиксируем ДО удаления старого (атомарность K03)
+        if req_id is not None:
+            self.repo.set_ui_state(user_id, user_id, mid, {"s": "whois", "rid": req_id, "page": 0})
+        if prev_mid:
+            await self._retire_old_message(user_id, prev_mid)
         self.repo.set_member_dm_ok(user_id, True)
         return mid
 

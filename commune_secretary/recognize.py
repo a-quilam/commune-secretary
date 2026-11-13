@@ -20,6 +20,7 @@ import random
 from datetime import datetime
 
 from .domain import (
+    Category,
     Member,
     MembershipState,
     NameRequest,
@@ -106,14 +107,16 @@ def open_questions_for_name(repo, session_id: int, norm: str) -> list[Question]:
     """Открытые вопросы этого имени в сессии (§29.1).
 
     Неразрешённые пункты: assignee_id IS NULL и нормализованное
-    assignee_name/owner_guess совпадает с norm.
+    assignee_name/owner_guess совпадает с norm. Только ЗАДАЧИ: упоминание
+    человека в решении/обсуждении (owner_guess) — не назначение (§28), whois
+    не должен «пересаживать» вопрос-не-задачу на участника.
     """
     target = norm_name(norm)
     if not target:
         return []
     out = []
     for q in repo.list_questions(session_id):
-        if q.assignee_id is not None:
+        if q.assignee_id is not None or q.category is not Category.TASK or q.not_task:
             continue
         for cand in (q.assignee_name, q.owner_guess):
             if cand and norm_name(cand) == target:

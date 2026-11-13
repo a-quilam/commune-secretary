@@ -228,18 +228,18 @@ def test_match_name_levenshtein_and_alias():
 
 
 def test_resolve_owner_found_and_candidates():
+    """owner, выбранный LLM, сопоставляется с участником; owner_candidates
+    НЕ используются для автоназначения (семантическое решение только за LLM)."""
     members = _members()
     assert resolve_owner("Владик", ["Яся"], members) == (5002, "Влад")
-    assert resolve_owner(None, ["Яся", "Влад"], members) == (5003, "Яся")  # первый кандидат
-    assert resolve_owner(None, ["Влад", "Яся"], members) == (5002, "Влад")
-
-
-def test_resolve_owner_unknown_keeps_name():
-    members = _members()
-    assert resolve_owner("Гоша", [], members) == (None, "Гоша")  # сохраняем исходное имя
-    assert resolve_owner(None, ["Гоша", "Милана"], members) == (None, "Гоша")
+    # owner=null -> никого, даже если кандидаты есть: Python не выбирает сам
+    assert resolve_owner(None, ["Яся", "Влад"], members) == (None, None)
+    assert resolve_owner(None, ["Влад", "Яся"], members) == (None, None)
     assert resolve_owner(None, [], members) == (None, None)
-    assert resolve_owner(None, ["Дизель"], members) == (None, "Дизель")
+    # owner задан, но не найден: имя сохраняется, кандидаты не подставляются
+    assert resolve_owner("Гоша", ["Яся"], members) == (None, "Гоша")
+    assert resolve_owner("Гоша", [], members) == (None, "Гоша")
+    assert resolve_owner(None, ["Дизель"], members) == (None, None)
 
 
 # ==== схемы pydantic ====
@@ -481,3 +481,6 @@ def test_resolve_owner_no_random_assignee():
     oleg = mk_member(2, "Олег", "oleg")
     uid, dn = resolve_owner("Ивег", [], [ivan, oleg])
     assert (uid, dn) == (None, "Ивег"), "имя сохранено дословно, id не назначен"
+    # кандидаты при неоднозначном owner тоже не спасают: назначение только по LLM
+    uid, dn = resolve_owner("Ивег", ["Олег"], [ivan, oleg])
+    assert (uid, dn) == (None, "Ивег"), "Python не подменяет выбор LLM кандидатами"

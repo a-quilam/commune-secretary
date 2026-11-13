@@ -107,21 +107,21 @@ def match_name(name: str, members: Sequence[Any]) -> MemberRef | None:
 def resolve_owner(
     owner: str | None, owner_candidates: list[str], members: Sequence[Any]
 ) -> tuple[int | None, str | None]:
-    """Разрешить исполнителя -> (tg_user_id, display_name).
+    """Сопоставить имя, ВЫБРАННОЕ LLM, с участником -> (tg_user_id, display_name).
 
-    Если owner есть и найден среди участников — его id; если owner есть, но
-    среди участников его нет — (None, owner): исходное имя сохраняем. Без
-    owner перебираем owner_candidates (первый совпавший). Ничего не нашли —
-    (None, первое имя-кандидат) либо (None, None).
+    Python не выбирает ответственного сам:
+    - owner задан и найден среди участников — его id;
+    - owner задан, но среди участников его нет — (None, owner): исходное имя
+      сохраняем дословно (включается механизм уточнения «Кто это?»);
+    - owner is None — (None, None): никакого перебора owner_candidates и
+      никакого fallback'а на «первого кандидата». owner_candidates — имена,
+      которые модель рассмотрела и отклонила; автоназначение по ним —
+      семантическое решение на Python, запрещённое контрактом.
     """
+    del owner_candidates  # не используется: назначение только по выбору LLM
     if owner:
         m = match_name(owner, members)
         if m is not None:
             return getattr(m, "tg_user_id", None), m.display_name
         return None, owner
-    for cand in owner_candidates or []:
-        m = match_name(cand, members)
-        if m is not None:
-            return getattr(m, "tg_user_id", None), m.display_name
-    fallback = owner_candidates[0] if owner_candidates else None
-    return None, fallback
+    return None, None

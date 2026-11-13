@@ -348,21 +348,30 @@ class SessionFlow:
     def _resolve_assignee(
         self, owner: str | None, candidates: list[str], members
     ) -> tuple[int | None, str | None]:
+        """ЕДИНСТВЕННАЯ роль Python в назначении ответственного: сопоставить
+        имя, ВЫБРАННОЕ LLM, с Telegram ID действующего коммунара.
+
+        - owner is None -> (None, None): Python не назначает ответственного сам
+          (никаких «кандидатов» и эвристик — семантика только за LLM);
+        - owner не найден среди участников -> (None, owner): имя сохраняем
+          дословно, включается механизм уточнения «Кто это?» (§28–29);
+        - candidates здесь игнорируются: по контракту это имена, которые
+          модель РАССМАТРИВАЛА и ОТКЛОНИЛА, а не список для автоназначения.
+        """
         if not owner:
             return None, None
+        del candidates  # семантическое решение только за LLM (см. docstring)
         from .matcher import match_name
 
         # D02/D05: закрытый список — совпадение ищем ТОЛЬКО среди ACTIVE
         # (list_active_members исключает PENDING/ARCHIVED и синтетические id).
         members = self.repo.list_active_members() or members
         refs = members_to_refs(members)
-        pool = [owner, *candidates]
-        for name in pool:
-            ref = match_name(name, refs)
-            if ref is not None:
-                for m in members:
-                    if m.display_name == ref.display_name:
-                        return m.tg_user_id, m.display_name
+        ref = match_name(owner, refs)
+        if ref is not None:
+            for m in members:
+                if m.display_name == ref.display_name:
+                    return m.tg_user_id, m.display_name
         return None, owner  # исполнитель не зарегистрирован — храним имя как есть
 
     # ==== рассылка опросов ====

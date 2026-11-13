@@ -35,9 +35,19 @@ class AnalysisItem(BaseModel):
     category: Category
     owner: str | None = Field(
         default=None,
-        description="ответственный (исполнитель), а не выступающий: имя из списка участников либо имя из текста, если исполнитель не зарегистрирован",
+        description=(
+            "ответственный: коммунар, которому секретарь адресует вопрос о состоянии дела; "
+            "имя из списка участников либо имя из текста, если он не зарегистрирован; "
+            "null — ответственного по тексту определить нельзя"
+        ),
     )
-    owner_candidates: list[str] = Field(default_factory=list)
+    owner_candidates: list[str] = Field(
+        default_factory=list,
+        description=(
+            "имена, которые модель рассматривала как возможных ответственных, "
+            "но отклонила; НЕ кандидаты на автоматическое назначение"
+        ),
+    )
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     notes: str | None = Field(
         default=None, description="примечания модели, отделённые от исходного текста"

@@ -103,18 +103,18 @@ def processed_count(repo: Repo, update_id: int) -> int:
 
 
 class SlowLLM(MockLLM):
-    """MockLLM с «долгим» classify_blocks: 2000 уступок управления (без реального сна)."""
+    """MockLLM с «долгим» analyze_protocol: 2000 уступок управления (без реального сна)."""
 
     def __init__(self, events: list):
         super().__init__()
         self.events = events
 
-    async def classify_blocks(self, blocks, refs):
+    async def analyze_protocol(self, text, refs):
         self.events.append("llm:start")
         for _ in range(2000):
             await asyncio.sleep(0)
         self.events.append("llm:end")
-        return await super().classify_blocks(blocks, refs)
+        return await super().analyze_protocol(text, refs)
 
 
 # ==== A01: ровно один ack на callback ====

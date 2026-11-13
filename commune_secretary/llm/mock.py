@@ -4,15 +4,20 @@
 Используется в тестах и в разработке. В рабочем режиме применение mock
 управляется только явно (SECRETARY_LLM_MODE=mock либо auto без ключа) и
 сопровождается громким предупреждением в логе — молчаливой подмены нет.
+
+Контракт задачи A: как настоящая модель, MockLLM получает ПОЛНЫЙ текст
+протокола и сам находит границы вопросов (по тем же маркерам, по которым
+раньше работал parser.extract_blocks) — схема ответа та же, что у реального
+клиента: AnalysisItem.quote — дословная цитата фрагмента.
 """
 
 from __future__ import annotations
 
 import re
 
+from ..parser import extract_blocks
 from .base import (
     AnalysisItem,
-    Block,
     ClassificationResult,
     LLMClient,
     MemberRef,
@@ -121,43 +126,44 @@ class MockLLM(LLMClient):
     mode = "mock"
     model_name = "mock-rules-v1"
 
-    async def classify_blocks(
-        self, blocks: list[Block], members: list[MemberRef]
-    ) -> ClassificationResult:
-        items = []
-        for b in blocks:
-            text = b.text
-            head = text.strip()
+    async def analyze_protocol(self, text: str, members: list[MemberRef]) -> ClassificationResult:
+        # «Семантика» мока: те же детерминированные маркеры границ, что были у
+        # parser.extract_blocks, — но применяет их САМ мок, внутри модели.
+        # Python-стороне уходит только результат со ссылками-цитатами.
+        items: list[AnalysisItem] = []
+        for b in extract_blocks(text):
+            head = b.text.strip()
             # блоки-заголовки/шапка протокола не являются вопросами
             if len(head) < 12 or _HEADER_RE.match(head):
                 continue
-            cat = classify_text(head)
-            owner, candidates = find_owner(head, members)
-            conf = {
-                ("task", True): 0.8,
-                ("task", False): 0.6,
-                ("decision", False): 0.65,
-                ("discussion", False): 0.6,
-            }.get((cat, bool(owner)), 0.6)
-            notes = None
-            if cat == "task":
-                if _DONE_RE.search(head) and "не" not in head[:20].lower():
-                    notes = "похоже, задача уже выполнена"
-                if _TRANS_RE.search(head):
-                    notes = "вопрос перенесён на будущее"
-                if len(candidates) > 1:
-                    notes = "несколько упомянутых участников, исполнитель неоднозначен"
-            items.append(
-                AnalysisItem(
-                    block=b.index,
-                    category=cat,  # type: ignore[arg-type]
-                    owner=owner,
-                    owner_candidates=candidates,
-                    confidence=conf,
-                    notes=notes,
-                )
-            )
+            items.append(self._item(head, members))
         return ClassificationResult(items=items, model=self.model_name)
+
+    def _item(self, text: str, members: list[MemberRef]) -> AnalysisItem:
+        cat = classify_text(text)
+        owner, candidates = find_owner(text, members)
+        conf = {
+            ("task", True): 0.8,
+            ("task", False): 0.6,
+            ("decision", False): 0.65,
+            ("discussion", False): 0.6,
+        }.get((cat, bool(owner)), 0.6)
+        notes = None
+        if cat == "task":
+            if _DONE_RE.search(text) and "не" not in text[:20].lower():
+                notes = "похоже, задача уже выполнена"
+            if _TRANS_RE.search(text):
+                notes = "вопрос перенесён на будущее"
+            if len(candidates) > 1:
+                notes = "несколько упомянутых участников, исполнитель неоднозначен"
+        return AnalysisItem(
+            quote=text,
+            category=cat,  # type: ignore[arg-type]
+            owner=owner,
+            owner_candidates=candidates,
+            confidence=conf,
+            notes=notes,
+        )
 
     async def pick_category(self, text: str, members: list[MemberRef]) -> PickCategoryResult:
         cat = classify_text(text)

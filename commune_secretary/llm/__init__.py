@@ -2,7 +2,6 @@
 
 from .base import (
     AnalysisItem,
-    Block,
     ClassificationResult,
     LLMClient,
     LLMError,
@@ -13,7 +12,6 @@ from .mock import MockLLM
 
 __all__ = [
     "AnalysisItem",
-    "Block",
     "ClassificationResult",
     "LLMClient",
     "LLMError",

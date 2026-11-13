@@ -238,11 +238,9 @@ class SessionFlow:
         if not text.strip():
             return {"created": 0, "skipped": "empty"}
 
-        from .llm.base import Block
         from .llm.mock import MockLLM
-        from .parser import extract_blocks
+        from .parser import locate_quote
 
-        blocks = extract_blocks(text)
         # D02/D05: закрытый список — refs для LLM и матчинг строятся только
         # по ACTIVE-участникам (PENDING/ARCHIVED и синтетические id исключены).
         members = self.repo.list_active_members()
@@ -250,9 +248,9 @@ class SessionFlow:
         llm_mode = self.llm.mode
         llm = self.llm
         try:
-            result = await llm.classify_blocks(
-                [Block(index=b.index, text=b.text, heading=b.heading) for b in blocks], refs
-            )
+            # Задача A: модели уходит ПОЛНЫЙ текст одним вызовом; никаких
+            # extract_blocks/секционных деревьев/пред-анализа на Python.
+            result = await llm.analyze_protocol(text, refs)
         except LLMError as exc:
             log.error(
                 "LLM недоступна (%s); применяю детерминированный MockLLM — ПОДМЕНА ЯВНАЯ, не тихая",
@@ -260,19 +258,30 @@ class SessionFlow:
             )
             llm = MockLLM()
             llm_mode = "mock_fallback"
-            result = await llm.classify_blocks(
-                [Block(index=b.index, text=b.text, heading=b.heading) for b in blocks], refs
-            )
+            result = await llm.analyze_protocol(text, refs)
 
-        items = {i.block: i for i in result.items}
+        # Валидация ответа: цитата обязана быть дословным фрагментом оригинала;
+        # якорь block:<i> восстанавливается locating'ом цитаты (не моделью).
+        items = []
+        seen_quotes: set[str] = set()
+        for it in result.items:
+            anchor = locate_quote(text, it.quote)
+            if anchor is None:
+                log.warning(
+                    "цитата модели не найдена в протоколе дословно — игнорирую: %r",
+                    it.quote[:80],
+                )
+                continue
+            if it.quote in seen_quotes:
+                log.warning("дублирующая цитата модели — игнорирую: %r", it.quote[:80])
+                continue
+            seen_quotes.add(it.quote)
+            items.append((anchor, it.quote, it))
         # идемпотентная вставка: (session_id, local_no) уникален, дубль не создаётся
         existing_local = {q.local_no for q in self.repo.list_questions(session.id)}
         created = 0
         local_no = 0
-        for b in blocks:
-            item = items.get(b.index)
-            if item is None:
-                continue  # шапка/прочее — в документ попадут без маркера
+        for anchor, quote, item in items:
             local_no += 1
             if local_no in existing_local:
                 continue  # уже вставлены до сбоя — не дублируем
@@ -292,8 +301,8 @@ class SessionFlow:
             self.repo.insert_question(
                 session.id,
                 local_no,
-                source_anchor=f"block:{b.index}",
-                source_text=b.text,
+                source_anchor=f"block:{anchor}",
+                source_text=quote,
                 category=category,
                 assignee_id=assignee_id,
                 assignee_name=assignee_name,
@@ -314,7 +323,7 @@ class SessionFlow:
         )
         self.repo.log(
             "analysis_done",
-            f"session={session.id} blocks={len(blocks)} questions={created} llm={llm_mode} model={result.model}",
+            f"session={session.id} items={len(items)} questions={created} llm={llm_mode} model={result.model}",
         )
         fresh = self.repo.get_session(session.id) or session
         # D15: анализ выполняется ровно один раз на сессию (analysis_done) —

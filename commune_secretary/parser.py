@@ -95,6 +95,69 @@ def extract_blocks(text: str) -> list[Block]:
     return blocks
 
 
+def locate_quote(text: str, quote: str) -> int | None:
+    """Найти ДОСЛОВНУЮ цитату в оригинале и вернуть якорь "block:<i>".
+
+    Контракт задачи A: Python не режет текст до LLM, но обязан проверить ответ
+    модели — цитата должна присутствовать в оригинале дословно; якорь нужен
+    рендереру для группировки и fragment_ids (§32). Якорь указывает ровно на
+    тот блок, с которого начинается цитата.
+
+    Цитата может занимать диапазон блоков: многоабзацный пункт с пустыми
+    строками и буллет-продолжениями extract_blocks режет на несколько блоков
+    (пустая строка/буллет открывают новый). Алгоритм (two-pointer): непустые
+    строки цитаты обязаны найтись в ПОСЛЕДОВАТЕЛЬНЫХ блоках, в исходном
+    порядке, каждая — дословная подстрока строки своего блока (или строка
+    блока — подстрока строки цитаты: перенос); каждый блок диапазона должен
+    внести ХОТЯ БЫ ОДНУ строку цитаты (иначе между кусками цитаты чужой
+    текст — цитата «сшита» из разных мест и отвергается). Строки чужих
+    соседей (автор пункта, хвост предыдущего) допустимы до/после строк
+    цитаты внутри блока. Якорь — первый блок диапазона. Не найдено — None
+    (item будет отклонён с warning'ом).
+    """
+    if not quote or not text:
+        return None
+    blocks = extract_blocks(text)
+    q_lines = [ln.strip() for ln in quote.splitlines() if ln.strip()]
+    if not q_lines:
+        return None
+
+    def block_lines(bi: int) -> list[str]:
+        return [ln.strip() for ln in blocks[bi].text.splitlines() if ln.strip()]
+
+    def line_hit(ln: str, bi: int) -> bool:
+        return any(ln in bl or bl in ln for bl in block_lines(bi))
+
+    def block_has_quote_line(bi: int, from_qi: int) -> bool:
+        return any(line_hit(ql, bi) for ql in q_lines[from_qi:])
+
+    for start in range(len(blocks)):
+        if not block_lines(start) or not line_hit(q_lines[0], start):
+            continue
+        bi, qi = start, 0
+        ok = True
+        while qi < len(q_lines):
+            if line_hit(q_lines[qi], bi):
+                qi += 1
+                continue
+            bi += 1
+            if bi >= len(blocks) or not block_has_quote_line(bi, qi):
+                ok = False
+                break
+        if not ok:
+            continue
+        # каждый блок диапазона обязан внести хотя бы одну строку цитаты
+        end = bi
+        clean = True
+        for k in range(start, end + 1):
+            if not block_has_quote_line(k, 0):
+                clean = False
+                break
+        if clean:
+            return start
+    return None
+
+
 def _norm_lines(s: str) -> list[str]:
     return [ln.strip() for ln in s.splitlines() if ln.strip()]
 

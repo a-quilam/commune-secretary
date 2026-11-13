@@ -13,7 +13,6 @@ from pydantic import ValidationError
 from commune_secretary.domain import Member
 from commune_secretary.llm.base import (
     AnalysisItem,
-    Block,
     ClassificationResult,
     LLMError,
     MemberRef,
@@ -23,7 +22,7 @@ from commune_secretary.llm.base import (
 from commune_secretary.llm.mock import MockLLM
 from commune_secretary.llm.openai_compat import OpenAICompatLLM
 from commune_secretary.matcher import match_name, resolve_owner
-from commune_secretary.parser import extract_blocks, looks_like_protocol, reconstruct
+from commune_secretary.parser import extract_blocks, locate_quote, looks_like_protocol, reconstruct
 from tests.fixtures.golden_questions import GOLDEN
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -130,40 +129,44 @@ def test_looks_like_protocol_chat_low():
 # ==== MockLLM ====
 
 
-async def test_mock_classify_blocks_schema_and_header_skip():
-    blocks = extract_blocks(SAMPLE1)
-    res = await MockLLM().classify_blocks(blocks, _refs())
+async def test_mock_analyze_protocol_schema_and_header_skip():
+    """MockLLM по контракту A получает ПОЛНЫЙ текст и сам находит вопросы."""
+    res = await MockLLM().analyze_protocol(SAMPLE1, _refs())
     assert res.model == "mock-rules-v1"
-    assert res.items, "должны быть проанализированы содержательные блоки"
+    assert res.items, "должны быть найдены содержательные вопросы"
     # блоки-шапка пропущены (дата/присутствовали/время/секретарь)
-    shapka_idx = {
-        b.index
-        for b in blocks
-        if re.match(r"^(?:ПРОТОКОЛ|Присутствовали|Начало|Секретарь)", b.text)
-    }
-    assert shapka_idx
-    assert not (shapka_idx & {i.block for i in res.items})
+    shapka_lines = [
+        re.sub(r"^\s*\d{1,3}[.)]\s+", "", ln.strip())
+        for ln in SAMPLE1.splitlines()
+        if re.match(r"^\s*(?:ПРОТОКОЛ|Присутствовали|Начало|Секретарь)", ln)
+    ]
+    assert shapka_lines
     for it in res.items:
         assert isinstance(it, AnalysisItem)
+        assert it.quote, "цитата не пуста"
+        assert it.quote in SAMPLE1, "цитата ДОСЛОВНО из оригинала"
+        assert not any(ln in it.quote for ln in shapka_lines), "шапка не стала вопросом"
         assert it.category.value in {"task", "decision", "discussion"}
         assert 0.0 <= (it.confidence or 0.0) <= 1.0
         assert it.owner_candidates or it.owner is None or isinstance(it.owner, str)
-    # известные категории на известных блоках
-    by_text = {b.index: b.text for b in blocks}
-    item_cran = next(i for i in res.items if "Кран на кухне" in by_text[i.block])
+        assert locate_quote(SAMPLE1, it.quote) is not None, "якорь восстанавливается"
+    # известная категория на известном вопросе
+    item_cran = next(i for i in res.items if "Кран на кухне" in i.quote)
     assert item_cran.category.value == "task"
     assert item_cran.owner == "Марк"
 
 
-async def test_mock_skips_short_and_header_blocks():
-    blocks = [
-        Block(index=0, text="Протокол"),
-        Block(index=1, text="Присутствовали: Ян, Влад"),
-        Block(index=2, text="коротко"),
-        Block(index=3, text="Нужно решить, кто за покупку нового пылесоса из кассы"),
+async def test_mock_skips_short_and_header_lines():
+    text = (
+        "Протокол\n"
+        "Присутствовали: Ян, Влад\n\n"
+        "коротко\n\n"
+        "Нужно решить, кто за покупку нового пылесоса из кассы\n"
+    )
+    res = await MockLLM().analyze_protocol(text, _refs())
+    assert [i.quote for i in res.items] == [
+        "Нужно решить, кто за покупку нового пылесоса из кассы"
     ]
-    res = await MockLLM().classify_blocks(blocks, _refs())
-    assert [i.block for i in res.items] == [3]
     assert res.items[0].category.value == "decision"
 
 
@@ -173,9 +176,15 @@ async def test_mock_skips_short_and_header_blocks():
 async def test_golden_mock_llm_90pct():
     """Ключевой тест: MockLLM ≥90% категорий на 30 золотых вопросах."""
     llm = MockLLM()
-    blocks = [Block(index=i, text=g["text"]) for i, g in enumerate(GOLDEN)]
-    res = await llm.classify_blocks(blocks, _refs())
-    got = {it.block: it.category.value for it in res.items}
+    text = "\n\n".join(g["text"] for g in GOLDEN)
+    res = await llm.analyze_protocol(text, _refs())
+    got: dict[int, str] = {}
+    for it in res.items:
+        # цитаты мока — целые абзацы: сопоставляем по принадлежности
+        for i, g in enumerate(GOLDEN):
+            if it.quote == g["text"].strip() or it.quote in g["text"]:
+                got[i] = it.category.value
+                break
     wrong = [
         f"#{i}: ожидалось {g['expected']!r}, получено {got.get(i)!r} — «{g['text'][:70]}…»"
         for i, g in enumerate(GOLDEN)
@@ -187,7 +196,7 @@ async def test_golden_mock_llm_90pct():
         f"расхождения:\n" + "\n".join(wrong)
     )
     skipped = [i for i in range(len(GOLDEN)) if i not in got]
-    assert not skipped, f"mock пропустил блоки (шапка/короткие): {skipped}"
+    assert not skipped, f"mock пропустил вопросы: {skipped}"
 
 
 # ==== matcher ====
@@ -238,13 +247,13 @@ def test_resolve_owner_unknown_keeps_name():
 
 def test_classification_result_validation():
     ok = ClassificationResult(
-        items=[AnalysisItem(block=0, category="task", owner="Влад", confidence=0.9)]
+        items=[AnalysisItem(quote="Надо купить хлеб", category="task", owner="Влад", confidence=0.9)]
     )
     assert ok.items[0].category.value == "task"
     with pytest.raises(ValidationError):
-        AnalysisItem(block=0, category="chore")  # невалидная категория
+        AnalysisItem(quote="x", category="chore")  # невалидная категория
     with pytest.raises(ValidationError):
-        AnalysisItem(block=0, category="task", confidence=1.7)  # вне [0, 1]
+        AnalysisItem(quote="x", category="task", confidence=1.7)  # вне [0, 1]
     with pytest.raises(ValidationError):
         PickCategoryResult(category="unknown_thing")
 
@@ -269,15 +278,15 @@ async def test_openai_compat_ok_response():
             {
                 "items": [
                     {
-                        "block": 0,
+                        "quote": "Надо купить хлеб",
                         "category": "task",
                         "owner": "Влад",
                         "owner_candidates": ["Влад"],
                         "confidence": 0.9,
                         "notes": "купить",
                     },
-                    {"block": 5, "category": "decision", "confidence": 0.7},
-                    {"block": 99, "category": "discussion"},  # вне диапазона
+                    {"quote": "Голосуем?", "category": "decision", "confidence": 0.7},
+                    {"quote": "Такого в тексте нет", "category": "discussion"},  # не дословно
                 ],
                 "warnings": ["сырой ответ"],
             }
@@ -286,34 +295,63 @@ async def test_openai_compat_ok_response():
 
     llm, http = _client_with(handler)
     try:
-        blocks = [Block(index=0, text="Надо купить хлеб"), Block(index=5, text="Голосуем?")]
-        res = await llm.classify_blocks(blocks, _refs())
+        text = "Протокол собрания\n\nНадо купить хлеб\n\nГолосуем?\n"
+        res = await llm.analyze_protocol(text, _refs())
         assert res.model == "test-model"  # model проставлен клиентом
-        assert [i.block for i in res.items] == [0, 5]  # блок 99 отброшен
+        assert [i.quote for i in res.items] == ["Надо купить хлеб", "Голосуем?"]
         assert res.items[0].category.value == "task"
         assert res.items[0].owner == "Влад"
         assert res.items[1].category.value == "decision"
-        assert any("99" in w for w in res.warnings)
+        assert any("Такого в тексте нет" in w for w in res.warnings), "недословная цитата отброшена"
+        assert any("дословно" in w for w in res.warnings)
         assert "сырой ответ" in res.warnings
-        # запрос правильной формы
+        # запрос правильной формы: ОДИН вызов, ПОЛНЫЙ текст в user-сообщении
         assert seen["url"].endswith("/v1/chat/completions")
         assert seen["auth"] == "Bearer secret-key"
         assert seen["body"]["response_format"] == {"type": "json_object"}
         assert seen["body"]["model"] == "test-model"
+        user_msg = seen["body"]["messages"][1]["content"]
+        assert "Надо купить хлеб" in user_msg and "Голосуем?" in user_msg
+        assert "Влад" in user_msg
+    finally:
+        await http.aclose()
+
+
+async def test_openai_compat_full_text_sent_in_one_call():
+    """Контракт A: модель получает полный протокол ОДНИМ сообщением без
+    python-нарезки (никаких маркеров [0], [1] между блоками)."""
+
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content.decode())
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"items": [], "warnings": []}'}}]}
+        )
+
+    llm, http = _client_with(handler)
+    try:
+        text = "Шапка\n\n1. Вопрос один\n\n2. Вопрос два\n"
+        res = await llm.analyze_protocol(text, _refs())
+        assert res.items == []
+        user_msg = seen["body"]["messages"][1]["content"]
+        n_calls = len(seen["body"]["messages"]) - 1  # system + user = 2, вызов один
+        assert n_calls == 1
+        assert "Вопрос один" in user_msg and "Вопрос два" in user_msg
+        assert "[0]" not in user_msg and "[1]" not in user_msg, "нет python-маркеров блоков"
     finally:
         await http.aclose()
 
 
 async def test_openai_compat_fences_are_stripped():
     def handler(request: httpx.Request) -> httpx.Response:
-        content = '```json\n{"items": [{"block": 0, "category": "discussion"}]}\n```'
+        content = '```json\n{"items": [{"quote": "Кто последний — закройте форточку!", "category": "discussion"}]}\n```'
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
     llm, http = _client_with(handler)
     try:
-        res = await llm.classify_blocks(
-            [Block(index=0, text="Кто последний — закройте форточку!")], _refs()
-        )
+        text = "Кто последний — закройте форточку!\n"
+        res = await llm.analyze_protocol(text, _refs())
         assert [i.category.value for i in res.items] == ["discussion"]
     finally:
         await http.aclose()
@@ -328,20 +366,20 @@ async def test_openai_compat_garbage_content_is_llm_error():
         llm, http = _client_with(handler)
         try:
             with pytest.raises(LLMError):
-                await llm.classify_blocks([Block(index=0, text="Надо купить хлеб")], _refs())
+                await llm.analyze_protocol("Надо купить хлеб\n", _refs())
         finally:
             await http.aclose()
 
 
 async def test_openai_compat_invalid_category_is_llm_error():
     def handler(request: httpx.Request) -> httpx.Response:
-        content = json.dumps({"items": [{"block": 0, "category": "chore"}]})
+        content = json.dumps({"items": [{"quote": "Надо купить хлеб", "category": "chore"}]})
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
     llm, http = _client_with(handler)
     try:
         with pytest.raises(LLMError):
-            await llm.classify_blocks([Block(index=0, text="Надо купить хлеб")], _refs())
+            await llm.analyze_protocol("Надо купить хлеб\n", _refs())
     finally:
         await http.aclose()
 
@@ -353,7 +391,7 @@ async def test_openai_compat_http_500_is_llm_error():
     llm, http = _client_with(handler)
     try:
         with pytest.raises(LLMError):
-            await llm.classify_blocks([Block(index=0, text="Надо купить хлеб")], _refs())
+            await llm.analyze_protocol("Надо купить хлеб\n", _refs())
         with pytest.raises(LLMError):
             await llm.pick_category("Голосуем за пылесос?", _refs())
     finally:

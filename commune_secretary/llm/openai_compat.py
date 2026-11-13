@@ -4,6 +4,11 @@
 httpx.MockTransport и никогда не выходят в сеть. Любая ошибка — httpx, формат
 ответа, JSON, валидация схемы — превращается в LLMError: сбой модели никогда
 не ломает приложение и не приводит к потере исходного текста.
+
+Задача A: ОДИН вызов получает ПОЛНЫЙ текст протокола; модель сама определяет
+границы вопросов и возвращает дословные цитаты фрагментов. Клиент проверяет
+только схему и дословность цитат (quote in text) — никакого семантического
+пред-анализа на Python.
 """
 
 from __future__ import annotations
@@ -16,7 +21,6 @@ import httpx
 
 from ..domain import Category
 from .base import (
-    Block,
     ClassificationResult,
     LLMClient,
     LLMError,
@@ -24,8 +28,8 @@ from .base import (
     PickCategoryResult,
 )
 from .prompts import (
-    CLASSIFY_SYSTEM_PROMPT,
-    CLASSIFY_USER_TMPL,
+    ANALYZE_SYSTEM_PROMPT,
+    ANALYZE_USER_TMPL,
     PICK_CATEGORY_SYSTEM_PROMPT,
     PICK_CATEGORY_USER_TMPL,
     STRICT_JSON_NOTE,
@@ -42,7 +46,16 @@ def _strip_fences(raw: str) -> str:
 
 
 def _members_line(members: list[MemberRef]) -> str:
-    return ", ".join(m.display_name for m in members) or "нет зарегистрированных"
+    """Имя + варианты каждого участника: модель матчит имена по этому списку."""
+    if not members:
+        return "нет зарегистрированных"
+    rows = []
+    for m in members:
+        variants = [n for n in dict.fromkeys([m.display_name, *m.all_names]) if n]
+        rows.append(
+            m.display_name if len(variants) == 1 else f"{m.display_name} ({', '.join(variants)})"
+        )
+    return "; ".join(rows)
 
 
 class OpenAICompatLLM(LLMClient):
@@ -117,19 +130,20 @@ class OpenAICompatLLM(LLMClient):
             raise LLMError(f"LLM: невалидный JSON/схема: {e!r}") from e
 
     # ---- контракт LLMClient ----
-    async def classify_blocks(
-        self, blocks: list[Block], members: list[MemberRef]
-    ) -> ClassificationResult:
-        blocks_txt = "\n\n".join(f"[{b.index}] {b.text}" for b in blocks) or "(пусто)"
-        user = CLASSIFY_USER_TMPL.format(blocks=blocks_txt, members=_members_line(members))
-        raw = await self._chat(CLASSIFY_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE, user)
+    async def analyze_protocol(self, text: str, members: list[MemberRef]) -> ClassificationResult:
+        """ОДИН вызов с ПОЛНЫМ текстом; цитаты проверяются на дословность."""
+        if not text or not text.strip():
+            raise LLMError("LLM: пустой текст протокола")
+        user = ANALYZE_USER_TMPL.format(protocol=text, members=_members_line(members))
+        raw = await self._chat(ANALYZE_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE, user)
         result: ClassificationResult = await self._parse(raw, ClassificationResult)
 
-        valid = {b.index for b in blocks}
         kept, warnings = [], list(result.warnings)
         for it in result.items:
-            if it.block not in valid:
-                warnings.append(f"блок {it.block} вне диапазона — игнорирую")
+            if not it.quote or it.quote not in text:
+                warnings.append(
+                    f"цитата не найдена дословно в протоколе — игнорирую: {it.quote[:60]!r}"
+                )
             else:
                 kept.append(it)
         return result.model_copy(

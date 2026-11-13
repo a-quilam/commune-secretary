@@ -273,7 +273,7 @@ async def test_t10_llm_error_visible_in_reply(tmp_path):
         def mode(self):
             return "real"
 
-        async def classify_blocks(self, blocks, refs):
+        async def analyze_protocol(self, text, refs):
             from commune_secretary.llm.base import LLMError
 
             raise LLMError("routerai: 503 service unavailable")
@@ -323,7 +323,7 @@ async def test_t12_error_reply_in_test_thread(tmp_path):
         def mode(self):
             return "real"
 
-        async def classify_blocks(self, blocks, refs):
+        async def analyze_protocol(self, text, refs):
             from commune_secretary.llm.base import LLMError
 
             raise LLMError("routerai: 500 boom")

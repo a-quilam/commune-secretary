@@ -1,4 +1,10 @@
-"""LLM-слой: схемы данных и интерфейс. Модуль изолирован от UI, Telegram и планировщика."""
+"""LLM-слой: схемы данных и интерфейс. Модуль изолирован от UI, Telegram и планировщика.
+
+Контракт анализа (задача A): модель получает ПОЛНЫЙ исходный текст протокола
+ОДНИМ вызовом и сама определяет границы вопросов. Python не режет текст на
+блоки до модели и не делает пред-анализ: только валидация ответа (схема,
+обязательные поля, дословность цитат), матчинг имён и якоря для рендера.
+"""
 
 from __future__ import annotations
 
@@ -9,14 +15,6 @@ from pydantic import BaseModel, Field
 from ..domain import Category, Member
 
 
-class Block(BaseModel):
-    """Блок исходного протокола, полученный детерминированным разбором (parser.py)."""
-
-    index: int = Field(ge=0, description="позиция блока в исходном документе")
-    text: str = Field(description="ДОСЛОВНЫЙ текст блока — LLM не вправе перефразировать")
-    heading: str | None = Field(default=None, description="заголовок блока, если найден")
-
-
 class MemberRef(BaseModel):
     """Сведения об участнике, доступные модели (минимум персональных данных)."""
 
@@ -25,12 +23,19 @@ class MemberRef(BaseModel):
 
 
 class AnalysisItem(BaseModel):
-    """Результат анализа одного блока."""
+    """Один вопрос, найденный моделью в ПОЛНОМ тексте протокола.
 
-    block: int = Field(ge=0)
+    quote — ДОСЛОВНАЯ цитата фрагмента исходного текста: модель не вправе
+    перефразировать, склеивать куски из разных мест или выдумывать текст.
+    Планировщик проверяет, что цитата присутствует в оригинале дословно,
+    восстанавливает якорь block:<i> и создаёт вопрос с source_text = quote.
+    """
+
+    quote: str = Field(description="дословный фрагмент исходного протокола")
     category: Category
     owner: str | None = Field(
-        default=None, description="предполагаемый исполнитель: имя из списка участников"
+        default=None,
+        description="ответственный (исполнитель), а не выступающий: имя из списка участников либо имя из текста, если исполнитель не зарегистрирован",
     )
     owner_candidates: list[str] = Field(default_factory=list)
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -61,16 +66,21 @@ class LLMError(Exception):
 
 
 class LLMClient(ABC):
-    """Интерфейс модели. Реализации: MockLLM (детерминированный) и OpenAICompatLLM."""
+    """Интерфейс модели. Реализации: MockLLM (детерминированный) и OpenAICompatLLM.
+
+    analyze_protocol — ЕДИНСТВЕННЫЙ путь анализа: один вызов, на входе полный
+    текст протокола + список участников с вариантами имён. Никаких блоков,
+    деревьев секций и многошагового семантического разбора на Python.
+    """
 
     mode: str = "abstract"  # 'mock' | 'real'
     model_name: str = ""
 
     @abstractmethod
-    async def classify_blocks(
-        self, blocks: list[Block], members: list[MemberRef]
+    async def analyze_protocol(
+        self, text: str, members: list[MemberRef]
     ) -> ClassificationResult:
-        """Классифицировать каждый блок протокола."""
+        """Проанализировать ПОЛНЫЙ текст протокола одним вызовом."""
 
     @abstractmethod
     async def pick_category(self, text: str, members: list[MemberRef]) -> PickCategoryResult:

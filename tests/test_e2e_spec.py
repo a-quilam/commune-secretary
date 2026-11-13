@@ -185,12 +185,11 @@ class UnknownNameLLM(MockLLM):
     (mock сам имена не выдумывает — find_owner ищет только среди зарегистрированных,
     см. tests/test_pd_cycle.py)."""
 
-    async def classify_blocks(self, blocks, members):
-        result = await super().classify_blocks(blocks, members)
+    async def analyze_protocol(self, text, members):
+        result = await super().analyze_protocol(text, members)
         items = []
         for i in result.items:
-            src = next((b.text for b in blocks if b.index == i.block), "")
-            if "лёха" in src.lower() and i.owner is None:
+            if "лёха" in i.quote.lower() and i.owner is None:
                 i = i.model_copy(update={"owner": "Лёха"})
             items.append(i)
         return result.model_copy(update={"items": items})
@@ -377,12 +376,11 @@ class ThreeTasksLLM(MockLLM):
 
     TEXTS = ("анонс", "газету", "инвентарь")
 
-    async def classify_blocks(self, blocks, members):
-        result = await super().classify_blocks(blocks, members)
+    async def analyze_protocol(self, text, members):
+        result = await super().analyze_protocol(text, members)
         items = []
         for i in result.items:
-            src = next((b.text for b in blocks if b.index == i.block), "")
-            if any(t in src for t in self.TEXTS) and i.owner is None:
+            if any(t in i.quote for t in self.TEXTS) and i.owner is None:
                 i = i.model_copy(update={"owner": "Лёха"})
             items.append(i)
         return result.model_copy(update={"items": items})

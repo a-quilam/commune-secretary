@@ -34,7 +34,7 @@ THREAD = 55
 
 
 class GatedLLM(MockLLM):
-    """LLM, «долгая» classify_blocks: старт фиксируется, конец — по release.
+    """LLM, «долгий» analyze_protocol: старт фиксируется, конец — по release.
 
     Реальная конкурентность: await asyncio.wait_for(..., 0.05) в тестах ловит
     блокировку без sleep-магических чисел (событие, а не sleep(0)-шум).
@@ -46,11 +46,11 @@ class GatedLLM(MockLLM):
         self.release = asyncio.Event()
         self.calls = 0
 
-    async def classify_blocks(self, blocks, refs):
+    async def analyze_protocol(self, text, refs):
         self.calls += 1
         self.started.set()
         await self.release.wait()
-        return await super().classify_blocks(blocks, refs)
+        return await super().analyze_protocol(text, refs)
 
 
 class SlowCountLLM(MockLLM):
@@ -61,11 +61,11 @@ class SlowCountLLM(MockLLM):
         self.delay = delay
         self.calls = 0
 
-    async def classify_blocks(self, blocks, refs):
+    async def analyze_protocol(self, text, refs):
         self.calls += 1
         for _ in range(int(self.delay * 5000)):
             await asyncio.sleep(0)
-        return await super().classify_blocks(blocks, refs)
+        return await super().analyze_protocol(text, refs)
 
 
 class FailingLLM(MockLLM):
@@ -75,7 +75,7 @@ class FailingLLM(MockLLM):
         super().__init__()
         self.calls = 0
 
-    async def classify_blocks(self, blocks, refs):
+    async def analyze_protocol(self, text, refs):
         self.calls += 1
         from commune_secretary.llm.base import LLMError
 
@@ -645,7 +645,7 @@ async def test_r13_net_error_diagnostics_named(tmp_path):
     llm = OpenAICompatLLM("https://api.example/v1", "key", "glm-5.3-flash", http=llm_client)
     try:
         with pytest.raises(LLMError) as le:
-            await llm.classify_blocks([], [])
+            await llm.analyze_protocol("текст протокола\n", [])
     finally:
         await llm_client.aclose()
     assert "LLM chat/completions" in str(le.value), f"операция названа: {le.value}"

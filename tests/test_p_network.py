@@ -113,9 +113,7 @@ def test_p5_llm_injected_client_wins(proxy_env):
         timeout=3,
         http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
-    from commune_secretary.llm.base import Block
-
-    res = asyncio.run(llm.classify_blocks([Block(index=0, text="x")], []))
+    res = asyncio.run(llm.analyze_protocol("x\n", []))
     assert len(res.items) == 0
     assert calls and "chat/completions" in calls[0]
 

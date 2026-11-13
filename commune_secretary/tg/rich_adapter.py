@@ -140,7 +140,9 @@ def split_protocol_blocks(
     Элемент списка (item) никогда не рвётся; list-блок, не влезающий в часть
     целиком, делится МЕЖДУ частями по элементам (каждая часть получает свой
     list-блок с целыми item'ами) — иначе один длинный список нельзя было бы
-    отправить вовсе. Пустых частей нет.
+    отправить вовсе. Пустых частей нет. Заголовок (heading) не остаётся
+    последним блоком части: «висячий» заголовок переезжает в начало следующей
+    части (иначе часть заканчивалась бы заголовком раздела без содержимого).
     """
 
     def weight(b: dict) -> tuple[int, int]:
@@ -161,6 +163,28 @@ def split_protocol_blocks(
             cur = []
             cur_chars = 0
             cur_blocks = 0
+
+    def append_block(b: dict, chars: int, count: int) -> None:
+        nonlocal cur, cur_chars, cur_blocks
+        if cur and (cur_chars + chars > limit_chars or cur_blocks + count > limit_blocks):
+            # не оставлять висячий заголовок в конце части: перенести его в
+            # следующую (заголовки малы, запас лимита 30000/32768 велик)
+            moved: list[dict] = []
+            while cur and cur[-1].get("type") == "heading":
+                h = cur.pop()
+                h_chars, h_count = weight(h)
+                moved.append(h)
+                cur_chars -= h_chars
+                cur_blocks -= h_count
+            flush()
+            for h in reversed(moved):
+                h_chars, h_count = weight(h)
+                cur.append(h)
+                cur_chars += h_chars
+                cur_blocks += h_count
+        cur.append(b)
+        cur_chars += chars
+        cur_blocks += count
 
     for b in blocks:
         if b.get("type") == "list":
@@ -184,21 +208,11 @@ def split_protocol_blocks(
             for group in groups:
                 sub = {**b, "items": group}
                 s_chars, s_count = weight(sub)
-                if cur and (
-                    cur_chars + s_chars > limit_chars or cur_blocks + s_count > limit_blocks
-                ):
-                    flush()
-                cur.append(sub)
-                cur_chars += s_chars
-                cur_blocks += s_count
+                append_block(sub, s_chars, s_count)
             continue
 
         chars, count = weight(b)
-        if cur and (cur_chars + chars > limit_chars or cur_blocks + count > limit_blocks):
-            flush()
-        cur.append(b)
-        cur_chars += chars
-        cur_blocks += count
+        append_block(b, chars, count)
     flush()
     return parts
 
@@ -246,7 +260,9 @@ _PROTOCOL_SECTION_TITLES = (
 )
 # Нумерованный пункт: «1.», «12)».
 _NUM_ITEM_RE = re.compile(r"^(\d{1,3})[.)]\s")
-# Статусная строка задачи, следующая за пунктом.
+# Статусная строка задачи: эмодзи + текст до первой точки («✅ Сделано.»),
+# ответственный/остаток — plain (bold только на шапке статуса).
+_TASK_STATUS_HEAD_RE = re.compile(r"^(?:✅|🛠|💤|🧱|🗳️|🗣|⚪) [^.]+(?:\.[^.]+)*\.")
 _TASK_STATUS_RE = re.compile(r"^(?:✅|🛠|💤|🧱|🗳️|🗣|⚪) .*\.\s.*")
 # Комментарий под задачей.
 _COMMENT_RE = re.compile(r"^Комментарий:\s?")
@@ -273,12 +289,14 @@ def _bold_head_line(line: str, head_re: re.Pattern[str]) -> list[dict]:
 
 
 def _status_rich(line: str) -> list[dict]:
-    """RichText-узлы статусной строки задачи («✅ Сделано. Ответственный: Ян»)."""
-    return _bold_head_line(line, _TASK_STATUS_RE)
+    """RichText-узлы статусной строки задачи («✅ Сделано. Ответственный: Ян»):
+    bold — «✅ Сделано.», plain — « Ответственный: Ян»."""
+    return _bold_head_line(line, _TASK_STATUS_HEAD_RE)
 
 
 def _comment_rich(line: str) -> list[dict]:
-    """RichText-узлы строки комментария («Комментарий: текст»)."""
+    """RichText-узлы строки комментария («Комментарий: текст»):
+    bold — «Комментарий:», plain — « текст»."""
     return _bold_head_line(line, re.compile(r"^Комментарий:"))
 
 
@@ -315,19 +333,21 @@ def build_protocol_blocks(text: str) -> list[dict]:
             prev_numbered = False
             continue
 
-        if stripped in _PROTOCOL_SECTION_TITLES:
+        if stripped in _PROTOCOL_SECTION_TITLES and not prev_numbered:
+            # заголовок раздела; строка вида «Задачи:» СРАЗУ после пункта —
+            # продолжение многострочного пункта (не заголовок)
             flush_list()
             out.append({"type": "heading", "text": line, "size": 4})
             prev_numbered = False
             continue
 
-        if line == _DIVIDER:
+        if line == _DIVIDER and not prev_numbered:
             flush_list()
             out.append({"type": "divider"})
             prev_numbered = False
             continue
 
-        if stripped.startswith(_FOOTER_PREFIX):
+        if stripped.startswith(_FOOTER_PREFIX) and not prev_numbered:
             flush_list()
             out.append({"type": "footer", "text": line})
             prev_numbered = False
@@ -347,14 +367,17 @@ def build_protocol_blocks(text: str) -> list[dict]:
             prev_numbered = True
             continue
 
-        if prev_numbered and (_TASK_STATUS_RE.match(stripped) or _COMMENT_RE.match(stripped)):
-            # статусная строка задачи/комментарий: в ТОМ ЖЕ элементе списка
-            item = pending_list["items"][-1]  # type: ignore[index]
-            assert item is not None and pending_list is not None
+        if pending_list is not None and pending_list["items"]:
+            # многострочный пункт: продолжение без числового маркера (а также
+            # статусная строка/комментарий) — В ТОМ ЖЕ элементе списка, дословно
             if _TASK_STATUS_RE.match(stripped):
-                item["blocks"].extend(_status_rich(line))
-            else:
-                item["blocks"].extend(_comment_rich(line))
+                pending_list["items"][-1]["blocks"].extend(_status_rich(line))
+                continue
+            if _COMMENT_RE.match(stripped):
+                pending_list["items"][-1]["blocks"].extend(_comment_rich(line))
+                continue
+            # обычная строка: продолжение пункта (перенос), не новый блок
+            pending_list["items"][-1]["blocks"].append({"type": "paragraph", "text": line})
             continue
 
         flush_list()

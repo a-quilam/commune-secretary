@@ -67,6 +67,13 @@ def _name_of(q: dict) -> str | None:
     return q.get("assignee_name") or q.get("owner_guess")
 
 
+def _norm_line(ln: str) -> str:
+    """Нормализация строки для preserve_check: обрезка пробелов + отбрасывание
+    ведущего числового маркера пункта (перенумерация разрешена §31)."""
+    s = ln.strip()
+    return _NUM_MARK_RE.sub(r"\5", s)
+
+
 def _renumber(text: str, new_no: int) -> str:
     """Заменить ведущий числовой маркер пункта новым номером (§31 «Разрешена
     перенумерация»). Остальной текст, включая маркеры-буллеты и продолжения
@@ -271,7 +278,10 @@ def preserve_check(snapshot: dict) -> tuple[bool, list[str]]:
     Служебные вставки бота (заголовки разделов, статусные строки, подпись)
     исключаются сравнением МУЛЬТИМНОЖЕСТВ непустых строк: документ обязан
     содержать все строки источника в тех же количествах, лишние — только
-    известные вставки. Проверяются и тексты дополнений.
+    известные вставки. Ведущий числовой маркер пункта («6.» в источнике,
+    «1.» в документе) при сравнении отбрасывается — перенумерация разрешена
+    (§31), остальной текст строки обязан совпадать дословно. Проверяются и
+    тексты дополнений.
     Возвращает (ok, список проблем).
     """
     from collections import Counter
@@ -297,12 +307,14 @@ def preserve_check(snapshot: dict) -> tuple[bool, list[str]]:
         problems.append(f"в документе лишние фрагменты: {sorted(set(unknown))}")
 
     # ---- 2. Мультимножество непустых строк источника ⊆ документа ----
+    # Ведущий числовой маркер пункта отбрасывается (перенумерация §31):
+    # «6. Надо разобрать...» в источнике == «1. Надо разобрать...» в документе.
     sources = [snapshot.get("protocol_text") or ""]
     sources += [(sup.get("text") or "") for sup in (snapshot.get("supplements") or [])]
     src_lines: list[str] = []
     for text in sources:
-        src_lines.extend(ln.strip() for ln in text.splitlines() if ln.strip())
-    doc_lines: list[str] = [ln.strip() for ln in doc.text.splitlines() if ln.strip()]
+        src_lines.extend(_norm_line(ln) for ln in text.splitlines() if ln.strip())
+    doc_lines: list[str] = [_norm_line(ln) for ln in doc.text.splitlines() if ln.strip()]
 
     doc_counter = Counter(doc_lines)
     src_counter = Counter(src_lines)

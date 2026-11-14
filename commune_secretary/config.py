@@ -77,6 +77,10 @@ class Settings:
     # TEST_ONLY: обычный недельный цикл полностью отключён (ручная проверка,
     # пока единственная группа Telegram используется и как целевая, и как тестовая).
     test_only: bool = False
+    # Явное разрешение слать личные опросы/whois ВСЕМ участникам тестовой сессии
+    # при TEST_ONLY (по умолчанию — только инициатору теста, чтобы не беспокоить
+    # реальных коммунаров тестовым протоколом).
+    test_dm_all_members: bool = False
     # Админ (пакет D, §23–27): tg id администратора и требование подтверждения
     # регистрации новичков (admin_gate). Пустые значения — админ-функции отключены.
     admin_user_id: int | None = None
@@ -120,6 +124,7 @@ class Settings:
             use_rich=use_rich,
             live_confirmed=(e.get("SECRETARY_LIVE") or "").strip().lower() == "yes",
             test_only=(e.get("SECRETARY_TEST_ONLY") or "").strip().lower() == "yes",
+            test_dm_all_members=(e.get("SECRETARY_TEST_DM_ALL") or "").strip().lower() == "yes",
             log_level=e.get("SECRETARY_LOG_LEVEL") or "INFO",
             test_chat_id=_to_int(e, "SECRETARY_TEST_CHAT_ID"),
             test_thread_id=_to_int(e, "SECRETARY_TEST_THREAD_ID"),

@@ -346,8 +346,9 @@ class SessionFlow:
         candidate = self._protocol_candidate(session)
         if candidate is None:
             return {"created": 0, "skipped": "no_protocol"}
-        payload = candidate["payload"]
-        text = payload.get("text") or payload.get("doc_text") or ""
+        from .ingest import candidate_text
+
+        text = candidate_text(candidate)
         if not text.strip():
             return {"created": 0, "skipped": "empty"}
 
@@ -421,6 +422,13 @@ class SessionFlow:
             at=now,
         )
         self._reset_analysis_retry(session.id)  # успех: бюджет повторов больше не нужен
+        # аудит: из каких сообщений собран проанализированный текст (многочастный
+        # протокол) — видно в журнале вместе с вопросами и их исполнителями
+        self.repo.log(
+            "analysis_protocol",
+            f"session={session.id} protocol_message_id={candidate['message_id']} "
+            f"parts={list(candidate.get('part_ids') or ())} chars={len(text)}",
+        )
         self.repo.log(
             "analysis_done",
             f"session={session.id} items={len(items)} questions={created} llm={llm_mode} model={result.model}",
@@ -563,13 +571,46 @@ class SessionFlow:
         неотвеченный вопрос (UI-01), без команды и без /start (§10, E2E-01).
         Доставка — через ui_state (edit актуального сообщения, без второй
         клавиатуры); участников без задач не трогаем; ARCHIVED/PENDING
-        исключены через list_active_members (D05)."""
+        исключены через list_active_members (D05).
+
+        Задачи НЕ переадресуются на инициатора теста: чужая задача остаётся
+        за своим исполнителем, просто личный опрос ему не отправляется
+        (см. _test_dm_allowed)."""
         for member in self.repo.list_active_members():
             mine = self._my_tasks(session.id, member.tg_user_id)
             if not mine:
                 continue  # опрос не отправляется: вопросов нет (§10)
+            if not self._test_dm_allowed(session, member.tg_user_id):
+                continue
             screen, state = self._poll_screen(mine)
             await self._deliver_screen(session, member.tg_user_id, screen, state)
+
+    def _test_dm_allowed(self, session: Session, user_id: int) -> bool:
+        """Можно ли слать ЛИЧНОЕ сообщение (опрос/whois) этому пользователю.
+
+        Ручной тестовый режим с SECRETARY_TEST_ONLY использует ту же группу
+        Telegram, что и обычный цикл: реальные коммунары зарегистрированы в боте.
+        Личные опросы и уточнения «Кто это?» в тестовой сессии уходят ТОЛЬКО
+        инициатору теста — остальных не беспокоим (иначе реальные люди получают
+        опросы по тестовому протоколу). Задачи при этом никому не переадресуются.
+        Явное разрешение (SECRETARY_TEST_DM_ALL=yes) рассылает опросы всем
+        участникам — только когда тест проводится на отдельном наборе людей.
+        Обычный цикл и обычные (не test_only) тестовые сессии не затронуты.
+        """
+        settings = self.settings
+        if settings is None or not getattr(session, "is_test", False):
+            return True
+        if not getattr(settings, "test_only", False):
+            return True
+        if getattr(settings, "test_dm_all_members", False):
+            return True  # явное разрешение на тестовую рассылку всем
+        initiator = settings.test_initiator_id
+        if initiator is None or user_id == initiator:
+            return True
+        self.repo.log(
+            "test_dm_skipped", f"session={session.id} user={user_id} reason=not_initiator"
+        )
+        return False
 
     @staticmethod
     def _poll_screen(mine: list[Question]) -> tuple[Screen, dict]:
@@ -782,6 +823,8 @@ class SessionFlow:
             uid = r["user_id"]
             if r["state"] != "waiting" or uid in skip or r["message_id"]:
                 continue
+            if not self._test_dm_allowed(session, uid):
+                continue  # тестовая сессия TEST_ONLY: не беспокоим реальных людей
             member = next((m for m in members if m.tg_user_id == uid), None)
             if member is None:
                 continue  # D05: не-ACTIVE (архив/синтетический) не получает
@@ -887,7 +930,7 @@ class SessionFlow:
 
     # ==== дедлайн: снимок, публикация, закрытие ====
     async def _close_and_publish(self, session: Session, now: datetime) -> None:
-        from .ingest import select_supplements
+        from .ingest import candidate_text, select_supplements
         from .publisher import deliver_one, enqueue_final, enqueue_notice
         from .recognize import expire_requests
         from .renderer import build_final_document
@@ -905,9 +948,7 @@ class SessionFlow:
         snap = snapshot_questions(questions, session)
         snap["supplements"] = supplements
         if candidate:
-            snap["protocol_text"] = (
-                candidate["payload"].get("text") or candidate["payload"].get("doc_text") or ""
-            )
+            snap["protocol_text"] = candidate_text(candidate)
             snap["protocol_chat_id"] = candidate["chat_id"]
             snap["protocol_message_id"] = candidate["message_id"]
         created = self.repo.save_snapshot(session.id, snap, now)  # один раз (уникальность)
@@ -1129,7 +1170,7 @@ class SessionFlow:
         if not session.analysis_done:
             return "Сначала /test_start — анализ протокола и рассылка опросов."
 
-        from .ingest import select_supplements
+        from .ingest import candidate_text, select_supplements
         from .publisher import deliver_one, enqueue_final
         from .recognize import expire_requests
         from .renderer import build_final_document
@@ -1144,9 +1185,7 @@ class SessionFlow:
         snap = snapshot_questions(questions, session)
         snap["supplements"] = supplements
         if candidate:
-            snap["protocol_text"] = (
-                candidate["payload"].get("text") or candidate["payload"].get("doc_text") or ""
-            )
+            snap["protocol_text"] = candidate_text(candidate)
             snap["protocol_chat_id"] = candidate["chat_id"]
             snap["protocol_message_id"] = candidate["message_id"]
         created = self.repo.save_snapshot(session.id, snap, now)

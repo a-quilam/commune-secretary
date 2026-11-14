@@ -297,12 +297,16 @@ def help_screen(name: str, member_registered: bool, is_admin: bool = False) -> S
 
 
 def name_screen(current: str, variants: list[str] | None = None) -> Screen:
-    """UI-10 (§19): основное имя + варианты; кнопка изменения имени."""
+    """UI-10 (§19): основное имя + варианты; кнопка изменения имени.
+
+    «Назад» ведёт на главную (UI-08): UI-10 открывается из «Как это работает»
+    (и из главной), поэтому возврат — главная, а не повторный показ этого же
+    экрана (был self-loop «nme» -> «nme»).
+    """
     lines = [f"Основное имя: {current or '—'}"]
     if variants:
         lines.append("Варианты: " + ", ".join(variants))
-    kb = ((Btn("✏️ Изменить имя", "enme"),), (Btn("◀️ Назад", "nme"),))
-    # Назад возвращает на nme, а не на main: экран редактирования поверх UI-10
+    kb = ((Btn("✏️ Изменить имя", "enme"),), (Btn("◀️ Назад", "mn"),))
     return Screen("\n".join(lines), kb, edit_mode=None)
 
 

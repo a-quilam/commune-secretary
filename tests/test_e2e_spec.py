@@ -593,6 +593,10 @@ async def test_e2e05_test_cycle(tmp_path):
         test_thread_id=TEST_THREAD,
         test_initiator_id=INITIATOR,
         test_only=True,
+        # Явное разрешение тестовой рассылки: сценарий проверяет авторизованный
+        # тестовый цикл с реальными опросами участников (по умолчанию при
+        # TEST_ONLY опросы уходят только инициатору — безопасный дефолт).
+        test_dm_all_members=True,
     )
     user = 5100
     register(app, user, "Влад", "vlad")

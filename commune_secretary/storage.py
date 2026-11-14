@@ -841,27 +841,7 @@ class Repo:
         return self._session_from_row(row) if row else None
 
     def update_session(self, session_id: int, **fields) -> None:
-        allowed = {
-            "state",
-            "reminder_sent",
-            "analysis_done",
-            "snapshot_taken",
-            "published_at",
-            "closed_at",
-            "protocol_message_id",
-            "protocol_chat_id",
-            "llm_mode",
-        }
-        cols, vals = [], []
-        for k, v in fields.items():
-            if k not in allowed:
-                raise ValueError(f"недопустимое поле sessions.{k}")
-            if isinstance(v, SessionState):
-                v = v.value
-            if isinstance(v, datetime):
-                v = iso(v)
-            cols.append(f"{k}=?")
-            vals.append(v)
+        cols, vals = self._session_columns(fields)
         vals.append(session_id)
         with self.tx() as c:
             c.execute(f"UPDATE sessions SET {', '.join(cols)} WHERE id=?", (*vals,))
@@ -1004,6 +984,98 @@ class Repo:
                     (session_id, local_no),
                 ).fetchone()
                 return int(row["id"])
+
+    @staticmethod
+    def _insert_question_rows(c, session_id: int, rows: list[dict], at: datetime | None) -> int:
+        """Вставка набора вопросов в переданной транзакции (общая для методов)."""
+        created = 0
+        created_at = iso(at) if at is not None else utcnow_iso()
+        for r in rows:
+            category = r["category"]
+            status = r.get("status") or Status.NO_ANSWER
+            params = (
+                session_id,
+                int(r["local_no"]),
+                r["source_anchor"],
+                r["source_text"],
+                category.value if isinstance(category, Category) else str(category),
+                r.get("assignee_id"),
+                r.get("assignee_name"),
+                r.get("owner_guess"),
+                r.get("owner_confidence"),
+                r.get("llm_notes"),
+                status.value if isinstance(status, Status) else str(status),
+                created_at,
+            )
+            try:
+                c.execute(
+                    """INSERT INTO questions(session_id, local_no, source_anchor, source_text,
+                           category, assignee_id, assignee_name, owner_guess, owner_confidence,
+                           llm_notes, status, created_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    params,
+                )
+                created += 1
+            except sqlite3.IntegrityError:
+                # идемпотентный повтор анализа: строка уже вставлена ранее
+                row = c.execute(
+                    "SELECT id FROM questions WHERE session_id=? AND local_no=?",
+                    (session_id, int(r["local_no"])),
+                ).fetchone()
+                if row is None:
+                    raise  # НЕ дубль (NOT NULL/иное) — откат всей транзакции
+        return created
+
+    def commit_analysis(
+        self,
+        session_id: int,
+        rows: list[dict],
+        session_fields: dict,
+        at: datetime | None = None,
+    ) -> int:
+        """АТОМАРНО зафиксировать результат анализа: заменить вопросы сессии и
+        перевести её в COLLECTING в ОДНОЙ транзакции.
+
+        Вызывается только для сессии, ещё не помеченной analysis_done (то есть
+        опросов по прежним вопросам не рассылалось и нарушения состояния
+        пользователей нет): старый, незавершённый набор вопросов удаляется
+        целиком и заменяется новым — смешения двух разборов и устаревших
+        local_no не бывает. Сбой между вставкой вопросов и сменой состояния
+        невозможен: оба шага — одна транзакция, «вопросы без analysis_done» не
+        остаётся. Возвращает число вставленных вопросов.
+        """
+        created = 0
+        with self.tx() as c:
+            c.execute("DELETE FROM questions WHERE session_id=?", (session_id,))
+            created = self._insert_question_rows(c, session_id, rows, at)
+            cols, vals = self._session_columns(session_fields)
+            c.execute(f"UPDATE sessions SET {', '.join(cols)} WHERE id=?", (*vals, session_id))
+        return created
+
+    @staticmethod
+    def _session_columns(fields: dict) -> tuple[list[str], list]:
+        allowed = {
+            "state",
+            "reminder_sent",
+            "analysis_done",
+            "snapshot_taken",
+            "published_at",
+            "closed_at",
+            "protocol_message_id",
+            "protocol_chat_id",
+            "llm_mode",
+        }
+        cols, vals = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                raise ValueError(f"недопустимое поле sessions.{k}")
+            if isinstance(v, SessionState):
+                v = v.value
+            if isinstance(v, datetime):
+                v = iso(v)
+            cols.append(f"{k}=?")
+            vals.append(v)
+        return cols, vals
 
     def get_question(self, qid: int) -> Question | None:
         row = self.conn.execute("SELECT * FROM questions WHERE id=?", (qid,)).fetchone()

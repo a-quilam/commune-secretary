@@ -23,7 +23,7 @@ from .domain import (
     Status,
 )
 from .llm.base import LLMClient, LLMError, members_to_refs
-from .storage import Repo, snapshot_questions
+from .storage import Repo, iso, parse_iso, snapshot_questions
 
 log = logging.getLogger("secretary.scheduler")
 
@@ -38,6 +38,25 @@ REMINDER_TEXT = "Пришлите протокол собрания в чат"
 NO_PROTOCOL_TEXT = (
     "Протокол собрания не поступил — вопросов нет, ничего не рассылаю. "
     "Присылайте протокол после следующего собрания, сессия начнётся заново."
+)
+# Автоматические повторы отказавшего анализа: строго ограничены и разнесены
+# во времени (никогда не «на каждый тик»). После исчерпания попыток — явная
+# диагностика в целевой топик; дальнейший повтор только по явному событию
+# (новый/исправленный протокол) или вручную (/test_start). Одна неудача НЕ
+# отключает недельный опрос молча: попытки продолжаются в окне до дедлайна.
+ANALYSIS_MAX_AUTO_RETRIES = 2
+ANALYSIS_RETRY_DELAY = timedelta(hours=1)
+ANALYSIS_FAILED_TEXT = (
+    "⚠️ Протокол получен, но анализ не завершён: вопросы не созданы, личные "
+    "опросы не рассылались. Исходный протокол сохранён без изменений. Повтор "
+    "возможен после нового/исправленного протокола или вручную; при постоянном "
+    "сбое проверьте доступность модели и ключ."
+)
+ANALYSIS_INCOMPLETE_TEXT = (
+    "⚠️ Протокол получен, но анализ не был доведён до конца: набор вопросов "
+    "мог остаться неполным, поэтому личных опросов не рассылалось и итоговый "
+    "протокол не публикуется. Исходный протокол сохранён без изменений. "
+    "Пришлите протокол заново или повторите анализ вручную."
 )
 # Личное напоминание в день дедлайна (§34): вт 18:00 = дедлайн - 3ч30м.
 PERSONAL_REMINDER_BEFORE = timedelta(hours=3, minutes=30)
@@ -108,11 +127,13 @@ class SessionFlow:
                 now >= bounds.analysis_at and candidate is not None
             )
             if need_analysis and not session.analysis_done:
-                # При отказе LLM (llm_mode=analysis_failed) тик НЕ повторяет
-                # анализ автоматически: без бесконечных автоматических
-                # повторов дорогих запросов. Повтор — по явному событию
-                # (поступил новый протокол/правка кандидата) или перезапуску.
                 if (session.llm_mode or "") == "analysis_failed":
+                    # Отказ LLM: тик НЕ повторяет анализ «на каждый тик».
+                    # Автоматических повторов не больше ANALYSIS_MAX_AUTO_RETRIES,
+                    # с паузой ANALYSIS_RETRY_DELAY; после исчерпания — явная
+                    # диагностика в целевой топик (outbox), повтор только по
+                    # явному событию (новый протокол) или вручную.
+                    await self._retry_failed_analysis(session, now)
                     return
                 await self.run_analysis(session, now)
                 return
@@ -127,6 +148,69 @@ class SessionFlow:
             await self._retry_polls(session)
             await self._retry_whois_delivery(session)
             await self._send_personal_reminder(session, now, bounds)
+
+    # ==== отказ анализа: ограниченные повторы и диагностика ====
+    def _analysis_retry_state(self, session_id: int) -> tuple[int, datetime | None]:
+        """(число автоповторов, время последней попытки) — в meta (переживёт рестарт)."""
+        count_raw = self.repo.meta_get(f"analysis_retries:{session_id}") or "0"
+        try:
+            count = int(count_raw)
+        except ValueError:
+            count = 0
+        return count, parse_iso(self.repo.meta_get(f"analysis_retry_at:{session_id}"))
+
+    def _reset_analysis_retry(self, session_id: int) -> None:
+        """Сброс бюджета автоповторов: новый/исправленный протокол — новый шанс."""
+        with self.repo.tx() as c:
+            c.execute(
+                "DELETE FROM meta WHERE key IN (?,?) OR key LIKE ?",
+                (
+                    f"analysis_retries:{session_id}",
+                    f"analysis_retry_at:{session_id}",
+                    f"analysis_failed_notified:{session_id}:%",
+                ),
+            )
+
+    async def _retry_failed_analysis(self, session: Session, now: datetime) -> None:
+        """Автоповтор отказавшего анализа — строго ограничен и разнесён во времени.
+
+        Одна неудача LLM не отключает недельный опрос: в окне до дедлайна
+        планировщик делает не более ANALYSIS_MAX_AUTO_RETRIES повторов, каждый
+        не чаще ANALYSIS_RETRY_DELAY после предыдущего. «На каждый тик» не
+        повторяем. Исчерпав бюджет — явная диагностика в целевой топик (outbox);
+        дальше повтор только по явному событию (новый протокол) или вручную.
+        """
+        count, last_at = self._analysis_retry_state(session.id)
+        if count >= ANALYSIS_MAX_AUTO_RETRIES:
+            await self._notify_analysis_failed(session)
+            return
+        if last_at is not None and now < last_at + ANALYSIS_RETRY_DELAY:
+            return
+        self.repo.meta_set(f"analysis_retries:{session.id}", str(count + 1))
+        self.repo.meta_set(f"analysis_retry_at:{session.id}", iso(now) or "")
+        self.repo.log(
+            "analysis_retry", f"session={session.id} attempt={count + 1} error=auto"
+        )
+        try:
+            await self.run_analysis(session, now)
+        except LLMError:
+            return  # отказ уже зажурналирован run_analysis; следующая попытка — по таймеру
+
+    async def _notify_analysis_failed(
+        self, session: Session, text: str = ANALYSIS_FAILED_TEXT, kind: str = "analysis_failed"
+    ) -> None:
+        """Явная диагностика отказа/незавершённости анализа (существующая
+        инфраструктура уведомлений: outbox -> целевой топик). Постановка
+        идемпотентна: флаг в meta + дедуп по тексту в enqueue_notice; доставка
+        повторяется, пока не подтверждена."""
+        from .publisher import enqueue_notice
+
+        key = f"analysis_failed_notified:{session.id}:{kind}"
+        if (self.repo.meta_get(key) or "") != "1":
+            enqueue_notice(self.repo, session.id, text, kind="notice")
+            self.repo.meta_set(key, "1")
+            self.repo.log("analysis_failed_notified", f"session={session.id} kind={kind}")
+        await self._deliver_notice(session)
 
     # ==== личное напоминание (D06, §34) ====
     def _personal_reminder_flag(self, session_id: int) -> bool:
@@ -232,8 +316,10 @@ class SessionFlow:
             return
         if now >= bounds.analysis_at and self._protocol_candidate(fresh):
             # Повтор по ЯВНОМУ событию (новый протокол/правка): сбрасываем
-            # analysis_failed — новое сообщение означает «пробуем снова».
+            # analysis_failed и бюджет автоповторов — новое сообщение означает
+            # «пробуем снова».
             self.repo.update_session(fresh.id, llm_mode=None)
+            self._reset_analysis_retry(fresh.id)
             await self.run_analysis(fresh, now)
 
     # ==== анализ протокола ====
@@ -245,14 +331,14 @@ class SessionFlow:
         завершается — существующие вопросы не дублируются, недостающие
         добавляются, состояние переводится в COLLECTING и опросы рассылаются.
 
-        Отказ анализа (LLMError: сеть, усечённый JSON, недословные цитаты,
-        неполнота ответа) НЕ фиксирует успех: сессия остаётся AWAITING_PROTOCOL
-        c llm_mode=analysis_failed, протокол сохранён, опросы не рассылаются.
-        Состояние журналируется; следующий тик/команда может повторить анализ
-        ВРУЧНУЮ (без бесконечных автоматических повторов: тик не вызывает
-        анализ повторно, пока флаг стоит). Схема ответа, границы вопросов и
-        их семантика — полностью на стороне модели; никакого программного
-        разбиения текста здесь нет и не появляется.
+        Отказ анализа (LLMError: сеть, усечённый JSON, структурно неполный
+        ответ, недословные/дублирующиеся цитаты) НЕ фиксирует успех: сессия
+        остаётся AWAITING_PROTOCOL c llm_mode=analysis_failed, протокол
+        сохранён, НИ ОДИН вопрос не создан и ни один опрос не отправлен
+        (валидация выполняется ДО вставки, вставка — одной транзакцией).
+        Автоматические повторы ограничены (см. _retry_failed_analysis).
+        Схема ответа, границы вопросов и их семантика — полностью на стороне
+        модели; никакого программного разбиения текста здесь нет.
         """
         session = self.repo.get_session(session.id) or session
         if session.analysis_done:
@@ -265,8 +351,6 @@ class SessionFlow:
         if not text.strip():
             return {"created": 0, "skipped": "empty"}
 
-        from .parser import locate_quote
-
         # D02/D05: закрытый список — refs для LLM и матчинг строятся только
         # по ACTIVE-участникам (PENDING/ARCHIVED и синтетические id исключены).
         members = self.repo.list_active_members()
@@ -276,54 +360,27 @@ class SessionFlow:
             # Задача A: модели уходит ПОЛНЫЙ текст одним вызовом; никаких
             # extract_blocks/секционных деревьев/пред-анализа на Python.
             result = await self.llm.analyze_protocol(text, refs)
+            # Структурная проверка ответа ДО любых записей: битый/дублирующий
+            # item -> отказ анализа целиком (атомарно), без частичной выдачи.
+            items = self._validate_analysis_items(text, result)
         except LLMError as exc:
-            # Честный отказ: протокол сохранён, успех не зафиксирован, опросы
-            # не уходят, автоматических бесконечных повторов нет (тип отказа
-            # виден в event_log и llm_mode сессии).
-            self.repo.update_session(session.id, llm_mode="analysis_failed")
-            self.repo.log(
-                "analysis_failed",
-                f"session={session.id} model={self.llm.model_name} error={exc}",
-            )
-            log.error(
-                "анализ сессии %s не удался (%s): успех не зафиксирован, опросы не рассылаются",
-                session.id,
-                exc,
-            )
+            self._mark_analysis_failed(session, exc, now)
             raise
 
-        # Валидация ответа: цитата обязана быть дословным фрагментом оригинала;
-        # якорь block:<i> восстанавливается locating'ом цитаты (не моделью).
-        # Real-LLM уже проверил дословность (strict); здесь страховка для
-        # любых клиентов (в т.ч. тестовых), нарушающих контракт.
-        items = []
-        seen_quotes: set[str] = set()
-        for it in result.items:
-            anchor = locate_quote(text, it.quote)
-            if anchor is None:
-                if llm_mode == "real":
-                    raise LLMError(
-                        f"LLM: цитата не найдена в протоколе дословно: {it.quote[:60]!r}"
-                        " — ответ не принят, опросы не рассылаются"
-                    )
-                log.warning(
-                    "цитата модели не найдена в протоколе дословно — игнорирую: %r",
-                    it.quote[:80],
-                )
-                continue
-            if it.quote in seen_quotes:
-                log.warning("дублирующая цитата модели — игнорирую: %r", it.quote[:80])
-                continue
-            seen_quotes.add(it.quote)
-            items.append((anchor, it.quote, it))
-        # идемпотентная вставка: (session_id, local_no) уникален, дубль не создаётся
-        existing_local = {q.local_no for q in self.repo.list_questions(session.id)}
-        created = 0
-        local_no = 0
-        for anchor, quote, item in items:
-            local_no += 1
-            if local_no in existing_local:
-                continue  # уже вставлены до сбоя — не дублируем
+        if not items:
+            # Структурно ответ валиден, но модель не нашла ни одного вопроса.
+            # Семантическую полноту проверить детерминированно нельзя: пустой
+            # результат — не ошибка схемы, но событие стоит зафиксировать.
+            self.repo.log("analysis_empty_items", f"session={session.id} llm={llm_mode}")
+
+        # Идемпотентность и атомарность: если анализ не был завершён (краш между
+        # шагами), вопросы могли остаться частичными. Повторный вызов заменяет
+        # НЕЗАВЕРШЁННЫЙ набор целиком и переводит сессию в COLLECTING в ОДНОЙ
+        # транзакции (commit_analysis): смешения двух разборов, устаревших
+        # local_no и «вопросов без analysis_done» не бывает. Опросы отправляются
+        # ПОСЛЕ коммита, поэтому частичной выдачи вопросов пользователям нет.
+        rows: list[dict] = []
+        for local_no, (anchor, quote, item) in enumerate(items, start=1):
             category = item.category
             if category == Category.TASK:
                 status = Status.NO_ANSWER
@@ -337,29 +394,33 @@ class SessionFlow:
                     Status.NEEDS_DECISION if category == Category.DECISION else Status.DISCUSSION
                 )
                 assignee_id, assignee_name = None, None
-            self.repo.insert_question(
-                session.id,
-                local_no,
-                source_anchor=f"block:{anchor}",
-                source_text=quote,
-                category=category,
-                assignee_id=assignee_id,
-                assignee_name=assignee_name,
-                owner_guess=item.owner,
-                owner_confidence=item.confidence,
-                llm_notes=item.notes,
-                at=now,
-                status=status,
+            rows.append(
+                {
+                    "local_no": local_no,
+                    "source_anchor": f"block:{anchor}",
+                    "source_text": quote,
+                    "category": category,
+                    "assignee_id": assignee_id,
+                    "assignee_name": assignee_name,
+                    "owner_guess": item.owner,
+                    "owner_confidence": item.confidence,
+                    "llm_notes": item.notes,
+                    "status": status,
+                }
             )
-            created += 1
-        self.repo.update_session(
+        created = self.repo.commit_analysis(
             session.id,
-            analysis_done=True,
-            state=SessionState.COLLECTING,
-            llm_mode=llm_mode,
-            protocol_message_id=candidate["message_id"],
-            protocol_chat_id=candidate["chat_id"],
+            rows,
+            {
+                "analysis_done": True,
+                "state": SessionState.COLLECTING,
+                "llm_mode": llm_mode,
+                "protocol_message_id": candidate["message_id"],
+                "protocol_chat_id": candidate["chat_id"],
+            },
+            at=now,
         )
+        self._reset_analysis_retry(session.id)  # успех: бюджет повторов больше не нужен
         self.repo.log(
             "analysis_done",
             f"session={session.id} items={len(items)} questions={created} llm={llm_mode} model={result.model}",
@@ -367,10 +428,92 @@ class SessionFlow:
         fresh = self.repo.get_session(session.id) or session
         # D15: анализ выполняется ровно один раз на сессию (analysis_done) —
         # повторные тики/перезапуски сюда не возвращаются. При отказе LLM
-        # success не фиксируется (llm_mode=analysis_failed, тик не повторяет
-        # анализ автоматически) — повтор только по явной команде/событию.
+        # success не фиксируется (llm_mode=analysis_failed) — повтор ограничен
+        # (см. _retry_failed_analysis) или выполняется по явному событию.
         await self._after_analysis(fresh, now)
         return {"created": created, "model": result.model, "llm_mode": llm_mode}
+
+    def _validate_analysis_items(self, text: str, result) -> list[tuple[int, str, object]]:
+        """СТРУКТУРНАЯ полнота ответа LLM — детерминированная проверка.
+
+        Проверяем то, что можно проверить без семантики: каждый item несёт
+        непустую цитату; цитата присутствует в исходном тексте ДОСЛОВНО;
+        цитаты не дублируются (два item — один вопрос); схема/pydantic-поля
+        уже проверены клиентом. Любое нарушение — отказ анализа ЦЕЛИКОМ
+        (LLMError), а не тихое удаление отдельных item'ов: частичная выдача
+        вопросов недопустима.
+
+        Семантическую полноту (нашла ли модель ВСЕ без исключения вопросы
+        протокола) детерминированно гарантировать нельзя — по ТЗ семантику
+        определяет только модель, программных эвристик/нарезки здесь нет.
+        Поэтому полнота ответа проверяется структурно; пустой/неполный по
+        смыслу набор — ответственность модели и предмет ручного ревью.
+        """
+        from .parser import locate_quote
+
+        items: list[tuple[int, str, object]] = []
+        seen_quotes: dict[str, int] = {}
+        problems: list[str] = []
+        for idx, it in enumerate(result.items, start=1):
+            if not (it.quote or "").strip():
+                problems.append(f"item #{idx}: пустая цитата")
+                continue
+            if it.quote not in text:
+                # строгая проверка дословности: цитата обязана быть подстрокой
+                # оригинала. locate_quote умеет якорить и «сшитые» фрагменты —
+                # здесь это НЕ допускается: source_text обязан встречаться в
+                # тексте буквально.
+                problems.append(
+                    f"item #{idx}: цитата не найдена в протоколе дословно: {it.quote[:60]!r}"
+                )
+                continue
+            anchor = locate_quote(text, it.quote)
+            if anchor is None:
+                problems.append(
+                    f"item #{idx}: не удалось определить позицию цитаты: {it.quote[:60]!r}"
+                )
+                continue
+            if it.quote in seen_quotes:
+                problems.append(
+                    f"item #{idx}: дублирующая цитата (уже item #{seen_quotes[it.quote]}):"
+                    f" {it.quote[:60]!r}"
+                )
+                continue
+            seen_quotes[it.quote] = idx
+            items.append((anchor, it.quote, it))
+        if problems:
+            raise LLMError(
+                "LLM: структурно неполный ответ — "
+                + "; ".join(problems)
+                + " — ответ не принят, опросы не рассылаются"
+            )
+        return items
+
+    def _mark_analysis_failed(self, session: Session, exc: LLMError, now: datetime) -> None:
+        """Честный отказ: протокол сохранён, успех не зафиксирован, опросов нет.
+
+        llm_mode и время попытки записываются ОДНОЙ транзакцией: сбой между ними
+        не оставит «флаг без времени» — иначе после рестарта планировщик сделал
+        бы немедленный автоповтор, минуя паузу ANALYSIS_RETRY_DELAY.
+        """
+        with self.repo.tx() as c:
+            c.execute(
+                "UPDATE sessions SET llm_mode='analysis_failed' WHERE id=?", (session.id,)
+            )
+            c.execute(
+                "INSERT INTO meta(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (f"analysis_retry_at:{session.id}", iso(now) or ""),
+            )
+        self.repo.log(
+            "analysis_failed",
+            f"session={session.id} model={self.llm.model_name} error={exc}",
+        )
+        log.error(
+            "анализ сессии %s не удался (%s): успех не зафиксирован, опросы не рассылаются",
+            session.id,
+            exc,
+        )
 
     async def _after_analysis(self, session: Session, now: datetime) -> None:
         """Единый пост-анализ: опросы + запросы неизвестных имён (D03/D04)."""
@@ -775,6 +918,32 @@ class SessionFlow:
             if saved is not None:
                 snap = saved
         self.repo.update_session(session.id, snapshot_taken=True)
+
+        # Протокол есть, но анализа не было: сессия так и осталась в
+        # AWAITING_PROTOCOL (LLM отказал либо анализ не запускался). Такой
+        # протокол НЕЛЬЗЯ подавать как успешно проанализированный итог:
+        # публикуем явную диагностику (существующая инфраструктура уведомлений);
+        # исходный протокол и снимок сохранены, сессия закрывается без финального
+        # документа (статусы публиковать не по чему — вопросов нет, опросы не
+        # рассылались). Сессия в COLLECTING сюда не попадает: её анализ успешен.
+        if (
+            candidate is not None
+            and session.state == SessionState.AWAITING_PROTOCOL
+            and not session.analysis_done
+        ):
+            await self._notify_analysis_failed(
+                session,
+                text=ANALYSIS_INCOMPLETE_TEXT if questions else ANALYSIS_FAILED_TEXT,
+                kind="analysis_incomplete" if questions else "analysis_failed",
+            )
+            self.repo.update_session(
+                session.id, state=SessionState.CLOSED_NO_PROTOCOL, closed_at=now
+            )
+            self.repo.log(
+                "closed_analysis_failed",
+                f"session={session.id} llm={session.llm_mode} questions={len(questions)}",
+            )
+            return
 
         if candidate is None and not questions:
             enqueue_notice(self.repo, session.id, NO_PROTOCOL_TEXT, kind="notice")

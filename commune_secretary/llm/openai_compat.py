@@ -148,9 +148,12 @@ class OpenAICompatLLM(LLMClient):
     async def analyze_protocol(self, text: str, members: list[MemberRef]) -> ClassificationResult:
         """ОДИН вызов с ПОЛНЫМ текстом; цитаты проверяются на дословность.
 
-        Строгий режим (по умолчанию): недословная цитата или усечённый JSON
-        — ошибка анализа (LLMError), а не тихое удаление вопросов. Планировщик
-        при этом НЕ фиксирует успех: протокол сохранён, опросы не уходят.
+        Строгий режим (по умолчанию): недословная/пустая/дублирующая цитата или
+        усечённый JSON — ошибка анализа ЦЕЛИКОМ (LLMError, собраны все проблемы),
+        а не тихое удаление отдельных вопросов. Планировщик при этом НЕ фиксирует
+        успех: протокол сохранён, ни один вопрос не создан, опросы не уходят.
+        Нестрогий режим (только для тестов клиента): проблемы становятся
+        явными warnings, а не молчаливым удалением.
         """
         if not text or not text.strip():
             raise LLMError("LLM: пустой текст протокола")
@@ -158,15 +161,31 @@ class OpenAICompatLLM(LLMClient):
         raw = await self._chat(ANALYZE_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE, user)
         result: ClassificationResult = await self._parse(raw, ClassificationResult)
 
-        kept, warnings = [], list(result.warnings)
-        for it in result.items:
-            if not it.quote or it.quote not in text:
-                msg = f"цитата не найдена дословно в протоколе: {it.quote[:60]!r}"
-                if self.strict_analysis:
-                    raise LLMError(f"LLM: {msg} — ответ не принят, опросы не рассылаются")
-                warnings.append(f"{msg} — игнорирую")
-            else:
+        kept, warnings, seen_quotes, problems = [], list(result.warnings), {}, []
+        for idx, it in enumerate(result.items, start=1):
+            problem: str | None = None
+            if not (it.quote or "").strip():
+                problem = f"item #{idx}: пустая цитата"
+            elif it.quote not in text:
+                problem = f"item #{idx}: цитата не найдена дословно в протоколе: {it.quote[:60]!r}"
+            elif it.quote in seen_quotes:
+                problem = (
+                    f"item #{idx}: дублирующая цитата (уже item #{seen_quotes[it.quote]}):"
+                    f" {it.quote[:60]!r}"
+                )
+            if problem is None:
+                seen_quotes[it.quote] = idx
                 kept.append(it)
+            else:
+                problems.append(problem)
+                warnings.append(f"{problem} — игнорирую")
+        if problems and self.strict_analysis:
+            # ни один item не «прощается» молча: ответ не принимается частично
+            raise LLMError(
+                "LLM: структурно неполный ответ — "
+                + "; ".join(problems)
+                + " — ответ не принят, опросы не рассылаются"
+            )
         return result.model_copy(
             update={"items": kept, "warnings": warnings, "model": self.model_name}
         )

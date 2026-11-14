@@ -442,20 +442,17 @@ async def test_r08_llm_failure_reported(tmp_path):
         )
     )
     await app.drain()
-    # FailingLLM кидает LLMError — фолбэк на детерминированный mock ЯВНЫЙ (mock_fallback),
-    # инициатор получает честный ответ (не «успех реальной модели»)
+    # FailingLLM кидает LLMError — успех НЕ зафиксирован, опросы не уходят,
+    # инициатор получает честное сообщение об ошибке (не «успех модели»)
     replies = [
         c for c in api.calls if c.method == "sendMessage" and c.payload.get("chat_id") == TEST_CHAT
     ]
     assert replies, "ответ инициатору в тестовый топик есть"
     text = replies[-1].payload["text"]
-    assert "mock" in text.lower() or "недоступн" in text.lower() or "запасн" in text.lower(), (
-        f"явное сообщение о fallback, получено: {text!r}"
-    )
+    assert "Анализ не выполнен" in text, f"честное сообщение об ошибке, получено: {text!r}"
     sess = repo.get_session(repo.test_session().id)
-    assert sess.analysis_done and sess.llm_mode == "mock_fallback", (
-        "режим анализа зафиксирован как mock_fallback"
-    )
+    assert sess.analysis_done is False, "успех анализа не зафиксирован"
+    assert sess.llm_mode == "analysis_failed", "отказ журналирован в llm_mode"
 
 
 # ==== R09: рестарт посреди анализа не дублирует вопросы/рассылки ====

@@ -63,6 +63,15 @@ class OpenAICompatLLM(LLMClient):
 
     mode = "real"
 
+    # Модели, не принимающие параметр temperature (RouterAI: Claude Haiku 5.5 —
+    # 400 sampling temperature may only be set to 1). Для остальных моделей
+    # temperature передаётся как прежде (GLM: 0.0 — воспроизводимость).
+    NO_TEMPERATURE_PREFIXES = ("anthropic/",)
+
+    # Контроль ответа анализа: не отбрасывать items-молча, а требовать честный
+    # полный ответ (см. analyze_protocol). Отключается только в тестах клиента.
+    strict_analysis = True
+
     def __init__(
         self,
         api_base: str,
@@ -76,6 +85,12 @@ class OpenAICompatLLM(LLMClient):
         self.model_name = model
         self.timeout = timeout
         self._http = http  # инъекция для тестов (MockTransport); иначе создаём сами
+
+    def _sampling_params(self) -> dict[str, Any]:
+        """Параметры сэмплирования, допустимые для данной модели."""
+        if self.model_name.startswith(self.NO_TEMPERATURE_PREFIXES):
+            return {}
+        return {"temperature": 0.0}
 
     async def _client(self) -> httpx.AsyncClient:
         """Собственный клиент с trust_env: HTTPS_PROXY из окружения применяется
@@ -94,9 +109,9 @@ class OpenAICompatLLM(LLMClient):
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "temperature": 0.0,
             "response_format": {"type": "json_object"},
         }
+        body.update(self._sampling_params())
         headers = {"Authorization": f"Bearer {self.api_key}"}
         try:
             if self._http is not None:
@@ -131,7 +146,12 @@ class OpenAICompatLLM(LLMClient):
 
     # ---- контракт LLMClient ----
     async def analyze_protocol(self, text: str, members: list[MemberRef]) -> ClassificationResult:
-        """ОДИН вызов с ПОЛНЫМ текстом; цитаты проверяются на дословность."""
+        """ОДИН вызов с ПОЛНЫМ текстом; цитаты проверяются на дословность.
+
+        Строгий режим (по умолчанию): недословная цитата или усечённый JSON
+        — ошибка анализа (LLMError), а не тихое удаление вопросов. Планировщик
+        при этом НЕ фиксирует успех: протокол сохранён, опросы не уходят.
+        """
         if not text or not text.strip():
             raise LLMError("LLM: пустой текст протокола")
         user = ANALYZE_USER_TMPL.format(protocol=text, members=_members_line(members))
@@ -141,9 +161,10 @@ class OpenAICompatLLM(LLMClient):
         kept, warnings = [], list(result.warnings)
         for it in result.items:
             if not it.quote or it.quote not in text:
-                warnings.append(
-                    f"цитата не найдена дословно в протоколе — игнорирую: {it.quote[:60]!r}"
-                )
+                msg = f"цитата не найдена дословно в протоколе: {it.quote[:60]!r}"
+                if self.strict_analysis:
+                    raise LLMError(f"LLM: {msg} — ответ не принят, опросы не рассылаются")
+                warnings.append(f"{msg} — игнорирую")
             else:
                 kept.append(it)
         return result.model_copy(

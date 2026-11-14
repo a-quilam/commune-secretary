@@ -265,7 +265,7 @@ async def test_t9_finish_without_start(tmp_path):
 
 
 async def test_t10_llm_error_visible_in_reply(tmp_path):
-    """Сбой LLM виден в ответе команды (mock_fallback журналируется)."""
+    """Сбой LLM виден в ответе команды; успех не зафиксирован, опросов нет."""
     app, repo, clock, api = make_tapp(tmp_path)
 
     class BoomLLM(MockLLM):
@@ -284,10 +284,17 @@ async def test_t10_llm_error_visible_in_reply(tmp_path):
     await app.drain()
     sid = repo.test_session().id
     sess = repo.get_session(sid)
-    assert sess.analysis_done is True, "анализ завершён через явный fallback"
-    assert sess.llm_mode == "mock_fallback", "подмена журналирована"
+    assert sess.analysis_done is False, "успех анализа не зафиксирован"
+    assert sess.llm_mode == "analysis_failed", "отказ журналирован"
+    replies = [
+        c
+        for c in api.calls
+        if c.method == "sendMessage" and "Анализ не выполнен" in (c.payload.get("text") or "")
+    ]
+    assert replies, "инициатор получил сообщение об отказе анализа"
+    assert "503" in replies[-1].payload["text"]
     kinds = [e["kind"] for e in repo.last_log(10)]
-    assert "analysis_done" in kinds
+    assert "analysis_failed" in kinds
 
 
 # ==== задача 3: ответы команд уходят в тестовый топик, а не в General ====

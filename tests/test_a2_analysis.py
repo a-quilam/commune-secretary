@@ -185,10 +185,13 @@ async def test_a3_real_client_sends_full_text_single_call():
     assert "Ян" in user_msg and "Влад" in user_msg
 
 
-# ==== A4: недословная цитата отбрасывается ====
+# ==== A4: недословная цитата — отказ анализа, не тихое удаление ====
 
 
 async def test_a4_nonverbatim_quote_rejected_by_client():
+    """Strict-режим real-клиента: недословная цитата -> LLMError (опросы не
+    уходят); в нестрогом (тестовом) — warning и отбрасывание."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         content = json.dumps(
             {
@@ -202,6 +205,10 @@ async def test_a4_nonverbatim_quote_rejected_by_client():
 
     llm, http = _client_with(handler)
     try:
+        with pytest.raises(LLMError, match="не найдена дословно"):
+            await llm.analyze_protocol("Нужно купить хлеб\n", _refs())
+        # нестрогий режим (legacy-поведение) доступен только для тестов клиента
+        llm.strict_analysis = False
         res = await llm.analyze_protocol("Нужно купить хлеб\n", _refs())
         assert [i.quote for i in res.items] == ["Нужно купить хлеб"]
         assert res.warnings, "отбрасывание зафиксировано warning'ом"
@@ -306,10 +313,13 @@ async def test_a7b_scheduler_calls_llm_once_with_full_text(tmp_path):
     assert repo.list_questions(sid), "вопросы созданы"
 
 
-# ==== A8: сбой real-LLM -> громкий mock_fallback ====
+# ==== A8: сбой real-LLM -> анализ не фиксирован, опросов нет ====
 
 
-async def test_a8_llm_failure_loud_mock_fallback(tmp_path):
+async def test_a8_llm_failure_no_silent_fallback(tmp_path):
+    """Отказ LLM — честный провал: success не зафиксирован, опросы не ушли,
+    отказ журналирован (никаких молчаливых подмен ответа)."""
+
     class RealFailLLM(MockLLM):
         @property
         def mode(self):
@@ -318,13 +328,22 @@ async def test_a8_llm_failure_loud_mock_fallback(tmp_path):
         async def analyze_protocol(self, text, members):
             raise LLMError("routerai: 503 service unavailable")
 
-    app, repo, clock, api, sid = await seed_collecting(tmp_path, llm=RealFailLLM())
-    del app, api
+    app, repo, clock, api = make_app(tmp_path, llm=RealFailLLM())
+    register_members(repo, clock)
+    await app.handle_scheduled(clock.now())
+    clock.advance(hours=1)
+    upd = make_message(SAMPLE, user_id=5002, chat_id=CHAT, thread_id=THREAD, message_id=200)
+    await app.handle_update(upd)
+    clock.set(TUE_ANALYSIS)
+    await app.handle_scheduled(clock.now())  # tick глотает отказ, но журналирует
+    sid = repo.active_session().id
     session = repo.get_session(sid)
-    assert session.analysis_done is True, "анализ завершён явным fallback'ом"
-    assert session.llm_mode == "mock_fallback", "подмена журналирована, не тихая"
+    assert session.analysis_done is False, "успех анализа не зафиксирован"
+    assert session.state is SessionState.AWAITING_PROTOCOL
+    assert session.llm_mode == "analysis_failed", "отказ журналирован в llm_mode"
+    assert repo.list_questions(sid) == [], "вопросы не созданы"
     kinds = [e["kind"] for e in repo.last_log(20)]
-    assert "analysis_done" in kinds
+    assert "analysis_failed" in kinds and "analysis_done" not in kinds
 
 
 # ==== A9: незарегистрированное имя -> whois-механизм ====

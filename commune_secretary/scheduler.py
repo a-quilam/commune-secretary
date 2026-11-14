@@ -108,6 +108,12 @@ class SessionFlow:
                 now >= bounds.analysis_at and candidate is not None
             )
             if need_analysis and not session.analysis_done:
+                # При отказе LLM (llm_mode=analysis_failed) тик НЕ повторяет
+                # анализ автоматически: без бесконечных автоматических
+                # повторов дорогих запросов. Повтор — по явному событию
+                # (поступил новый протокол/правка кандидата) или перезапуску.
+                if (session.llm_mode or "") == "analysis_failed":
+                    return
                 await self.run_analysis(session, now)
                 return
             if (
@@ -225,6 +231,9 @@ class SessionFlow:
         if fresh is None or fresh.analysis_done or fresh.state != SessionState.AWAITING_PROTOCOL:
             return
         if now >= bounds.analysis_at and self._protocol_candidate(fresh):
+            # Повтор по ЯВНОМУ событию (новый протокол/правка): сбрасываем
+            # analysis_failed — новое сообщение означает «пробуем снова».
+            self.repo.update_session(fresh.id, llm_mode=None)
             await self.run_analysis(fresh, now)
 
     # ==== анализ протокола ====
@@ -235,6 +244,15 @@ class SessionFlow:
         не сменилось (краш между шагами), при следующем вызове анализ
         завершается — существующие вопросы не дублируются, недостающие
         добавляются, состояние переводится в COLLECTING и опросы рассылаются.
+
+        Отказ анализа (LLMError: сеть, усечённый JSON, недословные цитаты,
+        неполнота ответа) НЕ фиксирует успех: сессия остаётся AWAITING_PROTOCOL
+        c llm_mode=analysis_failed, протокол сохранён, опросы не рассылаются.
+        Состояние журналируется; следующий тик/команда может повторить анализ
+        ВРУЧНУЮ (без бесконечных автоматических повторов: тик не вызывает
+        анализ повторно, пока флаг стоит). Схема ответа, границы вопросов и
+        их семантика — полностью на стороне модели; никакого программного
+        разбиения текста здесь нет и не появляется.
         """
         session = self.repo.get_session(session.id) or session
         if session.analysis_done:
@@ -247,7 +265,6 @@ class SessionFlow:
         if not text.strip():
             return {"created": 0, "skipped": "empty"}
 
-        from .llm.mock import MockLLM
         from .parser import locate_quote
 
         # D02/D05: закрытый список — refs для LLM и матчинг строятся только
@@ -255,27 +272,40 @@ class SessionFlow:
         members = self.repo.list_active_members()
         refs = members_to_refs(members)
         llm_mode = self.llm.mode
-        llm = self.llm
         try:
             # Задача A: модели уходит ПОЛНЫЙ текст одним вызовом; никаких
             # extract_blocks/секционных деревьев/пред-анализа на Python.
-            result = await llm.analyze_protocol(text, refs)
+            result = await self.llm.analyze_protocol(text, refs)
         except LLMError as exc:
+            # Честный отказ: протокол сохранён, успех не зафиксирован, опросы
+            # не уходят, автоматических бесконечных повторов нет (тип отказа
+            # виден в event_log и llm_mode сессии).
+            self.repo.update_session(session.id, llm_mode="analysis_failed")
+            self.repo.log(
+                "analysis_failed",
+                f"session={session.id} model={self.llm.model_name} error={exc}",
+            )
             log.error(
-                "LLM недоступна (%s); применяю детерминированный MockLLM — ПОДМЕНА ЯВНАЯ, не тихая",
+                "анализ сессии %s не удался (%s): успех не зафиксирован, опросы не рассылаются",
+                session.id,
                 exc,
             )
-            llm = MockLLM()
-            llm_mode = "mock_fallback"
-            result = await llm.analyze_protocol(text, refs)
+            raise
 
         # Валидация ответа: цитата обязана быть дословным фрагментом оригинала;
         # якорь block:<i> восстанавливается locating'ом цитаты (не моделью).
+        # Real-LLM уже проверил дословность (strict); здесь страховка для
+        # любых клиентов (в т.ч. тестовых), нарушающих контракт.
         items = []
         seen_quotes: set[str] = set()
         for it in result.items:
             anchor = locate_quote(text, it.quote)
             if anchor is None:
+                if llm_mode == "real":
+                    raise LLMError(
+                        f"LLM: цитата не найдена в протоколе дословно: {it.quote[:60]!r}"
+                        " — ответ не принят, опросы не рассылаются"
+                    )
                 log.warning(
                     "цитата модели не найдена в протоколе дословно — игнорирую: %r",
                     it.quote[:80],
@@ -336,7 +366,9 @@ class SessionFlow:
         )
         fresh = self.repo.get_session(session.id) or session
         # D15: анализ выполняется ровно один раз на сессию (analysis_done) —
-        # повторные тики/перезапуски сюда не возвращаются.
+        # повторные тики/перезапуски сюда не возвращаются. При отказе LLM
+        # success не фиксируется (llm_mode=analysis_failed, тик не повторяет
+        # анализ автоматически) — повтор только по явной команде/событию.
         await self._after_analysis(fresh, now)
         return {"created": created, "model": result.model, "llm_mode": llm_mode}
 
@@ -833,9 +865,11 @@ class SessionFlow:
     async def test_start(self, initiator_id: int, now: datetime) -> str:
         """/test_start: анализ последнего тестового протокола + рассылка опросов.
 
-        LLM — тот же, что настроен (реальный RouterAI при real/auto+ключ);
-        при отказе реального LLM включается явный mock_fallback, как в обычном
-        режиме. Повтор команды ничего не меняет (анализ уже выполнен).
+        LLM — тот же, что настроен (реальный RouterAI при real/auto+ключ).
+        При отказе анализа успех НЕ фиксируется: протокол сохранён, опросы
+        не рассылаются, инициатор получает сообщение об ошибке. Повтор
+        /test_start — явный повторный запуск (автоматических бесконечных
+        повторов нет). Повтор команды при успешном анализе ничего не меняет.
         Возвращает текст для ответа инициатору.
 
         Долгий анализ выполняется фоновой задачей (не блокирует очередь
@@ -896,15 +930,15 @@ class SessionFlow:
                 result = await self.run_analysis(session, now)
                 created = result.get("created", 0)
                 model = result.get("model", "?")
-                mode = result.get("llm_mode", "")
-                suffix = f" (режим {mode})" if mode == "mock_fallback" else ""
                 text = (
-                    f"✅ Тест-анализ выполнен: вопросов {created}, модель {model}{suffix}. "
+                    f"✅ Тест-анализ выполнен: вопросов {created}, модель {model}. "
                     "Ответьте на вопросы в личке. Завершение: /test_finish"
                 )
             except Exception as exc:
                 log.exception("тест-анализ сессии %s не удался", session_id)
-                text = f"❌ Ошибка анализа: {exc}"
+                text = (
+                    f"❌ Анализ не выполнен: {exc}. Протокол сохранён; повторите /test_start."
+                )
             await self.api.send_message(
                 self.settings.test_chat_id, text, message_thread_id=self.settings.test_thread_id
             )

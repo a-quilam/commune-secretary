@@ -296,6 +296,11 @@ async def test_openai_compat_ok_response():
     llm, http = _client_with(handler)
     try:
         text = "Протокол собрания\n\nНадо купить хлеб\n\nГолосуем?\n"
+        # strict: недословная цитата — отказ, а не тихое удаление
+        with pytest.raises(LLMError, match="не найдена дословно"):
+            await llm.analyze_protocol(text, _refs())
+        # нестрогий режим: legacy-поведение с warning'ом
+        llm.strict_analysis = False
         res = await llm.analyze_protocol(text, _refs())
         assert res.model == "test-model"  # model проставлен клиентом
         assert [i.quote for i in res.items] == ["Надо купить хлеб", "Голосуем?"]

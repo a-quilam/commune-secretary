@@ -365,24 +365,29 @@ async def test_f4_late_protocol_llm_failure_duplicates_restart(tmp_path) -> None
     )
 
     clock.set(msk(2026, 1, 13, 12, 0, 5))
-    await app.handle_scheduled(clock.now())
+    await app.handle_scheduled(clock.now())  # tick глотает отказ, журналирует
     sid_row = repo.find_session_by_cycle(compute_start(clock))
     questions = repo.list_questions(sid_row.id)
-    assert len(questions) == 5, "дубликаты вопросов после повтора update"
-    assert sid_row.llm_mode == "mock_fallback", "LLM отказал — использован mock с явной меткой"
-    assert repo.get_session(sid_row.id).analysis_done
+    assert questions == [], "опросы не созданы: LLM отказал, успеха нет"
+    assert sid_row.llm_mode == "analysis_failed", "отказ LLM журналирован"
+    assert not repo.get_session(sid_row.id).analysis_done
 
-    # перезапуск приложения посреди сбора ответов
+    # повтор /опроса не уходит: тик НЕ повторяет анализ автоматически
+    clock.set(msk(2026, 1, 13, 12, 30, 0))
+    await app.handle_scheduled(clock.now())  # не бросает: тик пропускает анализ
+    assert repo.get_session(sid_row.id).analysis_done is False
+    assert repo.list_questions(sid_row.id) == []
+
+    # явный повтор: новый протокол (правка кандидата) сбрасывает отказ
+    clock.set(msk(2026, 1, 13, 12, 40, 0))
+    await send_protocol(app, PROTOCOL, mid=110)
+    sid_row = repo.find_session_by_cycle(compute_start(clock))
+    assert sid_row.llm_mode == "analysis_failed" or sid_row.analysis_done
+
+    # перезапуск приложения посреди сбоя: сессия жива, вопросов нет
     app2, repo2, clock2, api2 = make_app(tmp_path, clock.now())
     assert repo2.active_session() is not None
-    assert len(repo2.list_questions(sid_row.id)) == 5, "вопросы пережили перезапуск"
-    await answer_all(app2, repo2, 5002, 75000)
-    clock2.set(msk(2026, 1, 13, 21, 30, 0))
-    await app2.handle_scheduled(clock2.now())
-    s = repo2.get_session(sid_row.id)
-    assert s.state.value == "closed"
-    text = final_doc(repo2, sid_row.id)["text"]
-    assert "Домофон" in text
+    assert repo2.list_questions(sid_row.id) == [], "опросы не создавались без анализа"
 
 
 def compute_start(clock: FakeClock):

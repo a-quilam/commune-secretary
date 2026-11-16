@@ -23,6 +23,8 @@ def enqueue_final(
     doc: FinalDoc,
     protocol_message: dict | None = None,
     use_rich: str = "auto",
+    chat_id: int | None = None,
+    thread_id: int | None = None,
 ) -> int | None:
     """Поставить итоговый документ в очередь. Идемпотентно: одна запись на сессию.
 
@@ -30,7 +32,10 @@ def enqueue_final(
     создание новой. 'failed' НЕ блокирует: повторная постановка даёт шанс
     доставить протокол после починки (дедуп не теряет документ).
     Координаты доставки (chat_id/thread_id) — в payload: тестовая сессия
-    публикуется в тестовый чат, обычная — в основной.
+    публикуется в тестовый чат, обычная — в основной. Если координаты НЕ
+    переданы, deliver_one подставит переданные ему (обычный цикл). Тестовая
+    сессия обязана передавать их явно: иначе при сбое доставки запись осталась
+    бы pending без адреса и повтор ушёл бы в ОСНОВНОЙ чат (flush_outbox).
 
     use_rich in (on, auto) и длинный документ (is_long > 4096): ставится
     НЕСКОЛЬКИМИ записями kind="final_protocol_part" (part_no/total) —
@@ -48,11 +53,17 @@ def enqueue_final(
     ]
     if existing:
         return int(existing[0]["id"])
+    address: dict = {}
+    if chat_id is not None:
+        address["chat_id"] = chat_id
+    if thread_id is not None:
+        address["thread_id"] = thread_id
     base_payload = {
         "text": doc.text,
         "filename": doc.filename,
         "is_long": doc.is_long,
         "kind": "final_protocol",
+        **address,
     }
     if not doc.is_long or use_rich == "off":
         return repo.enqueue_outbox(session_id, "final_protocol", base_payload)
@@ -72,6 +83,7 @@ def enqueue_final(
             "kind": "final_protocol_part",
             "part_no": no,
             "total": total,
+            **address,
         }
         if no == total:
             payload["full_text"] = doc.text  # архивный TXT при последней части
@@ -80,14 +92,20 @@ def enqueue_final(
 
 
 def enqueue_notice(
-    repo, session_id: int, text: str, kind: str = "notice", chat_id: int | None = None
+    repo,
+    session_id: int,
+    text: str,
+    kind: str = "notice",
+    chat_id: int | None = None,
+    thread_id: int | None = None,
 ) -> int | None:
     """kind='reminder' — напоминание о протоколе; kind='notice' — уведомление.
 
     Дедуп по (session, kind, текст): разные уведомления одной сессии не
     затирают друг друга, но повторный вызов с тем же текстом не создаёт дубль.
-    Записи в статусе 'failed' повтору не мешают. chat_id в payload —
-    адрес доставки для нестандартных (тестовых) сессий.
+    Записи в статусе 'failed' повтору не мешают. chat_id/thread_id в payload —
+    адрес доставки для нестандартных (тестовых) сессий: координаты из payload
+    переопределяют переданные в deliver_one.
     """
     existing = [
         o
@@ -101,6 +119,8 @@ def enqueue_notice(
     payload = {"text": text, "kind": kind}
     if chat_id is not None:
         payload["chat_id"] = chat_id
+    if thread_id is not None:
+        payload["thread_id"] = thread_id
     return repo.enqueue_outbox(session_id, kind, payload)
 
 

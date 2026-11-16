@@ -188,7 +188,14 @@ class App:
     async def handle_scheduled(self, now) -> None:
         if self.settings.test_only:
             # ручная проверка: недельный планировщик полностью выключен,
-            # работает только тестовый режим (/test_start, /test_finish)
+            # работает только тестовый режим (/test_start, /test_finish).
+            # НО недоставленные уведомления (итог тест-анализа) повторяются:
+            # запись ждёт в outbox до подтверждённой доставки, повторный
+            # LLM-вызов при этом не делается (текст уже зафиксирован).
+            try:
+                await self.flow.flush_outbox()
+            except Exception:
+                log.exception("доставка outbox (test_only) не удалась (повторится)")
             return
         try:
             await self.flow.tick(now)

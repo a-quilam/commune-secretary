@@ -91,7 +91,7 @@ class SessionFlow:
         except Exception:
             log.exception("шаги текущей сессии не удались")
         try:
-            await self._flush_outbox()
+            await self.flush_outbox()
         except Exception:
             log.exception("доставка outbox не удалась (повторится)")
 
@@ -1073,7 +1073,8 @@ class SessionFlow:
             "closed", f"session={session.id} snapshot_created={created} delivered={delivered}"
         )
 
-    async def _flush_outbox(self) -> None:
+    async def flush_outbox(self) -> None:
+        """Доставить ожидающие элементы outbox (payload может задавать адрес)."""
         from .publisher import deliver_pending
 
         await deliver_pending(
@@ -1191,6 +1192,13 @@ class SessionFlow:
         задача не жива — App контролирует свои задачи).
         Транзакции SQLite не удерживаются во время сетевого ожидания: между
         шагами repo открывает/закрывает их сам.
+
+        Итог анализа (успех ИЛИ отказ) уходит инициатору ЧЕРЕЗ ОЧЕРЕДЬ
+        (outbox), а не прямым send_message: реальный дефект — сетевой отказ
+        отправки порождал «Task exception was never retrieved» и терял
+        результат. Запись живёт в БД до подтверждённой доставки и
+        повторяется на тиках (см. flush_outbox); повторного LLM-вызова при
+        этом НЕ происходит — результат зафиксирован текстом в очереди.
         """
         session = self.repo.get_session(session_id)
         if session is None or session.analysis_done:
@@ -1212,11 +1220,52 @@ class SessionFlow:
                 text = (
                     f"❌ Анализ не выполнен: {exc}. Протокол сохранён; повторите /test_start."
                 )
-            await self.api.send_message(
-                self.settings.test_chat_id, text, message_thread_id=self.settings.test_thread_id
-            )
+            try:
+                await self._notify_test_outcome(session_id, text)
+            except Exception:
+                # уведомление не удалось поставить в очередь (сбой БД): фоновая
+                # задача не должна завершаться необработанным исключением
+                log.exception(
+                    "не удалось поставить/доставить уведомление тест-анализа сессии %s",
+                    session_id,
+                )
         finally:
             self._set_analysis_running(session_id, False)
+
+    async def _notify_test_outcome(self, session_id: int, text: str) -> None:
+        """Сообщить инициатору итог тест-анализа через outbox (устойчиво к сети).
+
+        Постановка идемпотентна (enqueue_notice дедуплицирует по тексту),
+        доставка — немедленная попытка; при сбое запись остаётся pending и
+        повторяется. Исключение наружу НЕ выпускается: сбой доставки не должен
+        становиться необработанным исключением фоновой задачи.
+        """
+        from .publisher import deliver_one, enqueue_notice
+
+        chat_id = self.settings.test_chat_id
+        thread_id = self.settings.test_thread_id
+        enqueue_notice(
+            self.repo,
+            session_id,
+            text,
+            kind="notice",
+            chat_id=chat_id,
+            thread_id=thread_id,
+        )
+        rows = [
+            r
+            for r in self.repo.outbox_by_session(session_id)
+            if r["kind"] == "notice" and r["status"] == "pending"
+        ]
+        for row in rows:
+            try:
+                await deliver_one(
+                    self.repo, self.api, row, chat_id or 0, thread_id, self.settings.use_rich
+                )
+            except Exception:
+                # deliver_one оставляет запись pending; здесь — только защита
+                # от утечки исключения из фоновой задачи
+                log.exception("уведомление тест-анализа (outbox #%s) не доставлено", row["id"])
 
     async def test_finish(self, initiator_id: int, now: datetime) -> str:
         """/test_finish: снимок статусов + публикация в тестовый топик + закрытие.
@@ -1261,15 +1310,22 @@ class SessionFlow:
         doc = build_final_document(snap)
         chat_id = self.settings.test_chat_id
         thread_id = self.settings.test_thread_id
-        enqueue_final(self.repo, session.id, doc, use_rich=self.settings.use_rich)
+        # Координаты теста пишутся В payload сразу: при сбое отправки запись
+        # останется pending С адресом, и повтор (flush_outbox) не уйдёт в основной чат.
+        enqueue_final(
+            self.repo,
+            session.id,
+            doc,
+            use_rich=self.settings.use_rich,
+            chat_id=chat_id,
+            thread_id=thread_id,
+        )
         delivered = False
         for row in self.repo.outbox_by_session(session.id):
             if row["kind"] not in ("final_protocol", "final_protocol_part"):
                 continue
             if row["status"] != "pending":
                 continue
-            # доставляем в тестовый чат: координаты в payload переопределяют основные
-            row = {**row, "payload": {**row["payload"], "chat_id": chat_id, "thread_id": thread_id}}
             if await deliver_one(
                 self.repo, self.api, row, chat_id, thread_id, self.settings.use_rich
             ):

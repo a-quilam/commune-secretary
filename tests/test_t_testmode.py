@@ -17,7 +17,7 @@ from commune_secretary.config import Settings
 from commune_secretary.domain import SessionState, Status
 from commune_secretary.llm.mock import MockLLM
 from commune_secretary.storage import Repo, connect
-from tests.fake_env import FakeApi, make_message
+from tests.fake_env import FakeApi, TelegramError, make_message
 from tests.test_f_scenarios import PROTOCOL
 
 TEST_CHAT = -1009999
@@ -394,6 +394,220 @@ async def test_t16_test_only_off_by_default(tmp_path):
     clock.set_msk(2, 22, 5)
     await app.handle_scheduled(clock.now())
     assert repo.active_regular_session() is not None, "обычный цикл жив без TEST_ONLY"
+
+
+async def test_t18_analysis_outcome_delivered_through_outbox(tmp_path):
+    """Итог тест-анализа доставляется через outbox и помечается sent.
+
+    Доставка результата — не прямой send_message: запись в БД переживает сбой
+    и повторяется (реальный дефект: сетевой отказ отправки терял результат).
+    """
+    app, repo, clock, api = make_tapp(tmp_path)
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
+
+    sid = repo.test_session().id
+    notices = [o for o in repo.outbox_by_session(sid) if o["kind"] == "notice"]
+    assert len(notices) == 1, "итог анализа поставлен в очередь ТОЧНО один раз"
+    assert notices[0]["status"] == "sent", "успешная доставка помечена sent"
+    assert notices[0]["payload"]["chat_id"] == TEST_CHAT, "адрес — тестовый чат"
+    assert notices[0]["payload"]["thread_id"] == TEST_THREAD, "адрес — тестовый топик"
+    assert "✅ Тест-анализ выполнен" in notices[0]["payload"]["text"]
+
+    sent = [
+        c
+        for c in api.calls
+        if c.method == "sendMessage"
+        and c.payload.get("chat_id") == TEST_CHAT
+        and "✅ Тест-анализ выполнен" in (c.payload.get("text") or "")
+    ]
+    assert len(sent) == 1, "итог доставлен ровно один раз"
+
+
+class _FailNoticeApi(FakeApi):
+    """sendMessage с маркером итога анализа падает (имитация сетевого отказа)."""
+
+    def __init__(self, marker: str):
+        super().__init__()
+        self.marker = marker
+        self.failed_once = False
+
+    async def send_message(self, chat_id, text, reply_markup=None, message_thread_id=None,
+                           parse_mode=None, **extra):
+        if not self.failed_once and self.marker in (text or ""):
+            self.failed_once = True
+            raise TelegramError(500, "network down")
+        return await super().send_message(
+            chat_id, text, reply_markup, message_thread_id, parse_mode, **extra
+        )
+
+
+class _CountingLLM(MockLLM):
+    """MockLLM со счётчиком вызовов анализа (контроль повторного платного запроса)."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    async def analyze_protocol(self, text, members):
+        self.calls += 1
+        return await super().analyze_protocol(text, members)
+
+
+def _make_tapp_with_api(tmp_path, api: FakeApi, **extra):
+    """App с подменённым api; test_only=True по умолчанию — изоляция от
+    регулярного недельного цикла (иначе тик создаёт сессию и шлёт напоминание
+    в основной чат, что мешает проверкам доставки тестовых уведомлений)."""
+    extra.setdefault("test_only", True)
+    app, repo, clock, _ = make_tapp(tmp_path, **extra)
+    app.api = api
+    app.flow.api = api
+    app.controller.api = api
+    return app, repo, clock, api
+
+
+async def test_t19_analysis_outcome_survives_network_failure_and_retries(tmp_path):
+    """Сетевой отказ доставки итога: запись остаётся pending в БД, LLM не
+    вызывается повторно, доставка восстанавливается на следующем тике."""
+    api = _FailNoticeApi("✅ Тест-анализ выполнен")
+    app, repo, clock, _ = _make_tapp_with_api(tmp_path, api)
+    llm = _CountingLLM()
+    app.flow.llm = llm
+
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
+
+    sid = repo.test_session().id
+    assert llm.calls == 1, "анализ выполнен один раз"
+    assert repo.get_session(sid).analysis_done is True, "результат анализа сохранён в БД"
+    assert repo.list_questions(sid), "вопросы сохранены несмотря на сбой отправки"
+
+    notices = [o for o in repo.outbox_by_session(sid) if o["kind"] == "notice"]
+    assert len(notices) == 1
+    assert notices[0]["status"] == "pending", "недоставленный итог ждёт в очереди"
+    assert notices[0]["attempts"] >= 1, "попытка отправки зафиксирована"
+
+    # следующий тик (test_only) дожимает очередь: доставка без нового LLM-вызова
+    await app.handle_scheduled(clock.now())
+    assert llm.calls == 1, "повторного платного анализа НЕТ"
+    refreshed = [o for o in repo.outbox_by_session(sid) if o["kind"] == "notice"][0]
+    assert refreshed["status"] == "sent", "доставка восстановлена после сбоя сети"
+    delivered = [
+        c
+        for c in api.calls
+        if c.method == "sendMessage"
+        and "✅ Тест-анализ выполнен" in (c.payload.get("text") or "")
+    ]
+    assert len(delivered) == 1, "ровно одна подтверждённая доставка итога"
+
+
+async def test_t20_detached_analysis_failure_does_not_escape_as_task_exception(tmp_path):
+    """Отказ доставки не выпускает исключение из фоновой задачи (не «Task
+    exception was never retrieved»): корутина завершается штатно."""
+    import asyncio
+
+    api = _FailNoticeApi("✅ Тест-анализ выполнен")
+    app, repo, clock, _ = _make_tapp_with_api(tmp_path, api)
+
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    sid = repo.test_session().id
+    task = asyncio.create_task(app.flow.run_test_analysis_detached(sid, clock.now()))
+    await task  # не должно бросить
+    assert task.exception() is None, "исключение наружу не утекло"
+    assert repo.get_session(sid).analysis_done is True
+    notices = [o for o in repo.outbox_by_session(sid) if o["kind"] == "notice"]
+    assert notices and notices[0]["status"] in ("pending", "sent")
+
+
+async def test_t21_detached_llm_error_outcome_queued_and_retried(tmp_path):
+    """Отказ LLM: честный текст ошибки в очереди, повтор доставки — без
+    нового LLM-вызова (текст зафиксирован)."""
+    api = _FailNoticeApi("❌ Анализ не выполнен")
+    app, repo, clock, _ = _make_tapp_with_api(tmp_path, api)
+
+    class BoomLLM(_CountingLLM):
+        async def analyze_protocol(self, text, members):
+            self.calls += 1
+            from commune_secretary.llm.base import LLMError
+
+            raise LLMError("routerai: 503 service unavailable")
+
+    boom = BoomLLM()
+    app.flow.llm = boom
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
+
+    sid = repo.test_session().id
+    assert boom.calls == 1, "ровно одна попытка анализа"
+    assert repo.get_session(sid).analysis_done is False, "успех не зафиксирован"
+    notices = [o for o in repo.outbox_by_session(sid) if o["kind"] == "notice"]
+    assert len(notices) == 1
+    assert "503" in notices[0]["payload"]["text"], "текст ошибки честный"
+    assert notices[0]["status"] == "pending", "недоставленный отказ ждёт в очереди"
+
+    await app.handle_scheduled(clock.now())
+    assert boom.calls == 1, "повторного LLM-запроса нет"
+    refreshed = [o for o in repo.outbox_by_session(sid) if o["kind"] == "notice"][0]
+    assert refreshed["status"] == "sent", "отказ анализа доставлен после восстановления"
+
+
+async def test_t22_failed_test_publication_retries_into_test_topic_not_main(tmp_path):
+    """Сбой публикации тестового протокола: запись pending СОХРАНЯЕТ адрес
+    тестового топика, и повтор (flush_outbox при test_only) не уходит в
+    основной чат — изоляция тестового режима держится при сбое.
+    """
+    api = _FailNoticeApi("📋 Актуализированный протокол")
+    app, repo, clock, _ = _make_tapp_with_api(tmp_path, api)
+    from tests.fake_env import mk_member
+
+    repo.upsert_member(mk_member(USER, "Влад", "vlad"), clock.now())
+    await send_test_protocol(app, PROTOCOL, mid=300)
+    await send_cmd(app, "/test_start", mid=901)
+    await app.drain()
+    await send_cmd(app, "/test_finish", mid=902)
+
+    sid = int(
+        [e for e in repo.last_log(20) if e["kind"] == "test_closed"][0]["detail"]
+        .split("session=")[1]
+        .split()[0]
+    )
+    pending = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part") and o["status"] == "pending"
+    ]
+    assert pending, "недоставленный тестовый протокол ждёт в очереди"
+    assert all(o["payload"].get("chat_id") == TEST_CHAT for o in pending), (
+        "адрес тестового чата сохранён в payload (иначе повтор уйдёт в основной)"
+    )
+    assert all(o["payload"].get("thread_id") == TEST_THREAD for o in pending)
+    assert not [c for c in api.calls if c.payload.get("chat_id") == CHAT], (
+        "в основной чат ничего не ушло"
+    )
+
+    # следующий тик: очередь дожимается в ТЕСТОВЫЙ топик
+    clock.advance(minutes=10)
+    await app.handle_scheduled(clock.now())
+    refreshed = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
+    assert all(o["status"] == "sent" for o in refreshed), "повтор доставил протокол"
+    assert not [c for c in api.calls if c.payload.get("chat_id") == CHAT], (
+        "повтор не утёк в основной чат"
+    )
+    doc_calls = [
+        c
+        for c in api.calls
+        if c.payload.get("chat_id") == TEST_CHAT
+        and "Актуализированный протокол"
+        in (c.payload.get("text") or c.payload.get("caption") or "")
+    ]
+    assert doc_calls, "документ доставлен в тестовый топик"
 
 
 async def test_t17_test_only_env_parsing(tmp_path):

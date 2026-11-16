@@ -130,8 +130,12 @@ class MockLLM(LLMClient):
         # «Семантика» мока: те же детерминированные маркеры границ, что были у
         # parser.extract_blocks, — но применяет их САМ мок, внутри модели.
         # Python-стороне уходит только результат со ссылками-цитатами.
+        # Корпус приходит с служебными границами/метаданными сообщений: мок их
+        # снимает, чтобы цитаты оставались дословными фрагментами исходника.
+        from ..ingest import strip_corpus_envelope
+
         items: list[AnalysisItem] = []
-        for b in extract_blocks(text):
+        for b in extract_blocks(strip_corpus_envelope(text)):
             head = b.text.strip()
             # блоки-заголовки/шапка протокола не являются вопросами
             if len(head) < 12 or _HEADER_RE.match(head):

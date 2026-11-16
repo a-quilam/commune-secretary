@@ -335,6 +335,28 @@ class SessionFlow:
         # корпусе (по message_id), поэтому повторный вызов безопасен
         return append_late_messages(corpus_from_snapshot(raw), stored)
 
+    def _poll_delivery_snapshot(self, session_id: int) -> list[dict]:
+        """Данные доставки опросов для сводки: кто получил опрос, кто нет.
+
+        Нужны, чтобы в «нет ответа» не обвинять человека в молчании, когда
+        вопрос ему не отправлялся (тестовый режим, отсутствие регистрации,
+        сбой доставки). display_name берётся из members, если известен.
+        """
+        out: list[dict] = []
+        for row in self.repo.list_poll_delivery(session_id):
+            uid = row.get("user_id")
+            member = self.repo.get_member(uid) if uid is not None else None
+            out.append(
+                {
+                    "user_id": uid,
+                    "status": row.get("status"),
+                    "attempts": row.get("attempts"),
+                    "message_id": row.get("message_id"),
+                    "display_name": member.display_name if member else None,
+                }
+            )
+        return out
+
     def _protocol_heading_in_window(self, session: Session, bounds: CycleBounds) -> bool:
         """Есть ли в окне вт 22:00 — ср 06:00 сообщение, начинающееся с шапки.
 
@@ -1000,9 +1022,11 @@ class SessionFlow:
         # полностью, без молчаливого отбрасывания сообщений.
         corpus = self._publication_corpus(session)
         questions = self.repo.list_questions(session.id)
-        snap = snapshot_questions(questions, session)
+        snap = snapshot_questions(questions, session, now)
         snap["protocol_text"] = corpus.source_text
         snap["corpus"] = corpus.to_snapshot()
+        snap["poll_delivery"] = self._poll_delivery_snapshot(session.id)
+        snap["test_only"] = bool(session.is_test and self.settings.test_only)
         if corpus.messages:
             snap["protocol_chat_id"] = corpus.messages[0].chat_id
             snap["protocol_message_id"] = corpus.messages[-1].message_id
@@ -1294,9 +1318,11 @@ class SessionFlow:
         # документ строится по захваченному недельному корпусу тестового топика.
         corpus = self._publication_corpus(session)
         questions = self.repo.list_questions(session.id)
-        snap = snapshot_questions(questions, session)
+        snap = snapshot_questions(questions, session, now)
         snap["protocol_text"] = corpus.source_text
         snap["corpus"] = corpus.to_snapshot()
+        snap["poll_delivery"] = self._poll_delivery_snapshot(session.id)
+        snap["test_only"] = bool(session.is_test and self.settings.test_only)
         if corpus.messages:
             snap["protocol_chat_id"] = corpus.messages[0].chat_id
             snap["protocol_message_id"] = corpus.messages[-1].message_id

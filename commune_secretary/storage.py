@@ -1354,13 +1354,20 @@ class Repo:
         return [dict(r) for r in rows]
 
 
-def snapshot_questions(questions: list[Question], session: Session) -> dict:
-    """Неизменяемый снимок вопросов сессии для публикации."""
+def snapshot_questions(questions: list[Question], session: Session, now: datetime | None = None) -> dict:
+    """Неизменяемый снимок вопросов сессии для публикации.
+
+    now — момент фиксации снимка (инжектируемые часы): попадает в taken_at, по
+    нему рендерер проставляет дату АКТУАЛИЗАЦИИ. Без now берётся utcnow (боевой
+    путь); тесты обязаны передавать замороженное время — иначе отчёт содержал
+    бы дату прогона.
+    """
     return {
         "session_id": session.id,
         "cycle_start": iso(session.cycle_start),
         "cycle_end": iso(session.cycle_end),
-        "taken_at": utcnow_iso(),
+        "is_test": bool(session.is_test),
+        "taken_at": iso(now) if now is not None else utcnow_iso(),
         "questions": [
             {
                 "id": q.id,

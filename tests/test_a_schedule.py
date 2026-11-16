@@ -243,12 +243,21 @@ async def test_a08_tue_1200_without_protocol_no_questions(tmp_path):
 
 
 async def test_a09_late_protocol_tue_1500_shortened_cycle(tmp_path):
-    """Поздний протокол в вт 15:00 (после 12:00) — сокращённый цикл: анализ сразу."""
+    """Поздний протокол вт 15:00 (после 12:00): анализ на ближайшем тике.
+
+    Немедленного анализа по сообщению нет (архитектура корпуса): сообщение
+    сохраняется, а анализ выполняется на следующем тике планировщика (всё ещё
+    после 12:00, окно до дедлайна), один вызов LLM на весь недельный корпус.
+    """
     app, repo, clock, api, sid = await start_session(tmp_path, with_protocol=False)
     clock.set(msk(2026, 1, 13, 15, 0))  # вт 15:00 (после 12:00)
     await push_group_message(app, PROTOCOL, message_id=160)
+    # сообщение сохранено в корпус, вопросов пока нет (анализ — по тику)
+    assert len(repo.list_protocol_messages(sid)) == 1, "сообщение сохранено"
+    assert repo.list_questions(sid) == [], "немедленного LLM-анализа нет"
+    await app.handle_scheduled(clock.now())  # тик после 12:00 анализирует корпус
     questions = repo.list_questions(sid)
-    assert len(questions) == 5, "анализ по on_protocol_saved должен создать вопросы сразу"
+    assert len(questions) == 5, "анализ корпуса должен создать вопросы"
     session = repo.get_session(sid)
     assert session.state is SessionState.COLLECTING
     assert session.analysis_done is True

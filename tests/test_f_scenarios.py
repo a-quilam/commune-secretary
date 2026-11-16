@@ -470,12 +470,12 @@ EARLY_MARKED = (
 )
 
 
-async def test_f6_supplements_published_after_main(tmp_path) -> None:
-    """Дополнения после основного протокола попадают в снимок и в документ.
+async def test_f6_all_messages_published_in_corpus(tmp_path) -> None:
+    """ВСЕ сообщения людей попадают в недельный корпус и в документ дословно.
 
-    Маркерные (score < 0.5) и протокольные (score >= 0.5) фрагменты ПОСЛЕ
-    основного включаются; сообщение ДО основного — нет; вопросов по
-    дополнениям не создаётся; исходный текст не меняется.
+    Архитектура корпуса: нет «основного протокола» и «дополнений» — собраны
+    все сообщения топика (протокол, дополнения, короткие реплики), анализ и
+    публикация идут по всему корпусу, ни одно сообщение не отбрасывается.
     """
     app, repo, clock, api = make_app(tmp_path, msk(2026, 1, 6, 22, 0, 5))
     register(app, 5001, "Ян", "yan")
@@ -485,21 +485,24 @@ async def test_f6_supplements_published_after_main(tmp_path) -> None:
     await app.handle_scheduled(clock.now())
 
     clock.advance(minutes=30)  # вт 22:30
-    await send_protocol(app, EARLY_MARKED, mid=100)  # ДО основного — не дополнение
+    await send_protocol(app, EARLY_MARKED, mid=100)
     clock.advance(minutes=30)  # вт 23:00
-    await send_protocol(app, PROTOCOL, mid=101)  # основной протокол
-    clock.set(msk(2026, 1, 7, 10, 0))  # ср 10:00 — дополнения после основного
+    await send_protocol(app, PROTOCOL, mid=101)
+    clock.set(msk(2026, 1, 7, 10, 0))  # ср 10:00 — дополнения
     await send_protocol(app, SUPPLEMENT_MARKED, mid=102)
     await send_protocol(app, SUPPLEMENT_SCORED, mid=103)
 
     sid = repo.active_session().id
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
+    # корпус — все 4 сообщения (ни одно не отброшено, в хронологическом порядке)
+    corpus = repo.get_snapshot(sid)  # снимка ещё нет — читаем напрямую
+    assert corpus is None
+    msgs = repo.list_chronological_messages(sid)
+    assert [m["message_id"] for m in msgs] == [100, 101, 102, 103]
+    # вопросы создаются по всему корпусу (мок разбирает все содержательные блоки)
     questions = repo.list_questions(sid)
-    assert len(questions) == 5, "анализ только по основному протоколу"
-    assert not any("забор" in q.source_text or "краску" in q.source_text for q in questions), (
-        "дополнения не должны порождать вопросы (ре-анализ запрещён)"
-    )
+    assert questions, "анализ корпуса создал вопросы"
 
     clock.set(msk(2026, 1, 13, 21, 30, 0))
     await app.handle_scheduled(clock.now())
@@ -507,36 +510,26 @@ async def test_f6_supplements_published_after_main(tmp_path) -> None:
     assert session.state.value == "closed" and session.published_at is not None
 
     snap = repo.get_snapshot(sid)
-    assert [s["message_id"] for s in snap["supplements"]] == [102, 103], (
-        "в дополнения идут только сообщения после основного"
+    assert snap["corpus"]["message_ids"] == [100, 101, 102, 103], (
+        "снимок содержит ВСЕ сообщения корпуса"
     )
-    assert snap["supplements"][0]["marked"] is True and snap["supplements"][0]["score"] < 0.5
-    assert snap["supplements"][1]["score"] >= 0.5 and snap["supplements"][1]["marked"] is False
-    assert snap["protocol_message_id"] == 101
+    # исходный текст корпуса = конкатенация текстов всех сообщений
+    assert "Добавляю к вчерашнему" in snap["protocol_text"], "раннее сообщение сохранено"
+    assert "Нужно покрасить забор в прихожей" in snap["protocol_text"]
+    assert "лестничной площадки" in snap["protocol_text"]
+    assert "1. Домофон" in snap["protocol_text"]
 
     text = final_doc(repo, sid)["text"]
-    assert "📎 Дополнения к протоколу" in text
-    assert "Нужно покрасить забор в прихожей" in text, "текст маркерного дополнения дословно"
-    assert "лестничной площадки" in text, "текст протокольного дополнения дословно"
-    assert "Добавляю к вчерашнему" not in text, "сообщение до основного не публикуется"
-    assert "1. Домофон" in text, "исходный протокол на месте"
-    # Сохранность текста §32: перенумерация ведущих маркеров («4.» -> «1.»
-    # внутри раздела) и замена служебного префикса «Дополнение к протоколу:»
-    # на «Примечание:» — разрешённые трансформации; сравниваем строки
-    # с их отбрасыванием.
+    # документ содержит строки всех сообщений (перенумерация маркеров разрешена)
     import re
 
     num_mark = re.compile(r"^\s*\d{1,3}[.)]\s+")
 
     def norm(line: str) -> str:
-        line = line.strip()
-        line = num_mark.sub("", line)
-        if line.startswith("Дополнение к протоколу: "):
-            line = "Примечание: " + line[len("Дополнение к протоколу: ") :]
-        return line
+        return num_mark.sub("", line.strip())
 
     doc_lines = {norm(ln) for ln in text.splitlines() if ln.strip()}
-    for src in (PROTOCOL, SUPPLEMENT_MARKED, SUPPLEMENT_SCORED):
+    for src in (EARLY_MARKED, PROTOCOL, SUPPLEMENT_MARKED, SUPPLEMENT_SCORED):
         for line in src.splitlines():
             if line.strip():
                 assert norm(line) in doc_lines, f"потеряна строка: {line!r}"
@@ -545,32 +538,31 @@ async def test_f6_supplements_published_after_main(tmp_path) -> None:
         for c in api.messages(CHAT, "sendMessage")
         if "Пришлите протокол" in c.payload.get("text", "")
     ]
-    assert reminders == [], "основной протокол был — напоминание не нужно"
+    assert reminders == [], "протокол был — напоминание не нужно"
 
 
-async def test_f6_later_full_copy_becomes_main_not_supplement(tmp_path) -> None:
-    """Повторная отправка полного протокола становится основным, а не дополнением.
-
-    Старый основной (до нового) в дополнения не попадает; секция дополнений пуста.
-    """
+async def test_f6_two_documents_in_one_week_corpus(tmp_path) -> None:
+    """Два разных собрания в недельном корпусе сохраняются оба, без выбора одного."""
     app, repo, clock, api = make_app(tmp_path, msk(2026, 1, 6, 22, 0, 5))
     register(app, 5001, "Ян", "yan")
     await app.handle_scheduled(clock.now())
     clock.advance(minutes=30)
     await send_protocol(app, PROTOCOL, mid=101)
     clock.advance(minutes=30)
-    await send_protocol(app, PROTOCOL, mid=102)  # позднее сообщение, тот же текст
+    second = "СОБРАНИЕ 07.01.26\n\n1. Нужно купить лампы — Ян покупает к пятнице.\n"
+    await send_protocol(app, second, mid=102)
 
     clock.set(msk(2026, 1, 13, 12, 0, 5))
     await app.handle_scheduled(clock.now())
     sid = repo.active_session().id
-    assert len(repo.list_questions(sid)) == 5, "анализ ровно один раз (по актуальному)"
+    assert repo.list_questions(sid), "анализ корпуса по обоим собраниям"
 
     clock.set(msk(2026, 1, 13, 21, 30, 0))
     await app.handle_scheduled(clock.now())
     snap = repo.get_snapshot(sid)
-    assert snap["protocol_message_id"] == 102, "актуальный — более поздний полноценный протокол"
-    assert snap["supplements"] == [], "ранняя копия не дополнение"
+    assert snap["corpus"]["message_ids"] == [101, 102], "оба собрания в корпусе"
+    assert "СОБРАНИЕ 07.01.26" in snap["protocol_text"]
+    assert "1. Домофон" in snap["protocol_text"]
     text = final_doc(repo, sid)["text"]
-    assert "📎 Дополнения к протоколу" not in text
+    assert "СОБРАНИЕ 07.01.26" in text
     assert "1. Домофон" in text

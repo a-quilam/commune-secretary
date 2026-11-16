@@ -95,9 +95,10 @@ async def test_g2_01_failure_fixates_nothing(tmp_path):
     assert repo.poll_delivery(sid, 5001) is None
     kinds = [e["kind"] for e in repo.last_log(30)]
     assert "analysis_failed" in kinds and "analysis_done" not in kinds
-    # исходный текст протокола сохранён без изменений
-    cand = app.flow._protocol_candidate(repo.get_session(sid))
-    assert cand is not None and cand["payload"]["text"] == SAMPLE
+    # исходный текст корпуса сохранён без изменений
+    corpus = app.flow._weekly_corpus(repo.get_session(sid))
+    assert SAMPLE in corpus.source_text
+    assert corpus.messages and corpus.messages[0].text == SAMPLE
 
 
 # ==== G2-02: повторы ограничены и разнесены во времени ====

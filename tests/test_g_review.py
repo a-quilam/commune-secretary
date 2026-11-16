@@ -163,20 +163,20 @@ async def test_g5_failed_update_is_unclaimed(tmp_path):
     """Сбой обработки -> claim снят -> повторная доставка возможна."""
     app, repo, clock, api = make_app(
         tmp_path, msk(2026, 1, 13, 12, 0, 5)
-    )  # после 12:00 — сокращённый цикл
+    )  # после 12:00 — анализ на ближайшем тике
     register(app, 5001, "Ян", "yan")
     await app.handle_scheduled(clock.now())
 
     calls = {"n": 0}
-    orig = app.flow.on_protocol_saved
+    orig = repo.upsert_protocol_message
 
-    async def flaky(session, msg):
+    def flaky(session_id, msg, score, at):
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("db locked")
-        return await orig(session, msg)
+        return orig(session_id, msg, score, at)
 
-    app.flow.on_protocol_saved = flaky
+    repo.upsert_protocol_message = flaky  # type: ignore[method-assign]
 
     upd = make_message(PROTOCOL, user_id=5001, chat_id=CHAT, thread_id=THREAD, message_id=101)
     await app.handle_update(upd)  # сбой внутри, claim снят
@@ -190,6 +190,7 @@ async def test_g5_failed_update_is_unclaimed(tmp_path):
     await app.handle_update(upd)  # повторная доставка успешна
     assert calls["n"] == 2
     sid = repo.active_session().id
+    await app.handle_scheduled(clock.now())  # тик анализирует сохранённый корпус
     assert repo.get_session(sid).analysis_done is True, "анализ выполнен при повторе"
 
 
@@ -197,34 +198,34 @@ async def test_g5_failed_update_is_unclaimed(tmp_path):
 
 
 async def test_g6_protocol_fixed_after_analysis(tmp_path):
-    """После анализа основной протокол зафиксирован: документ строится из него.
+    """Итоговый документ строится по ВСЕМУ захваченному недельному корпусу.
 
-    Поздняя копия не вытесняет зафиксированный основной протокол (может
-    попасть в «Дополнения» — это дизайн f6), но основной текст и вопросы
-    относятся к проанализированному сообщению.
+    Нет «главного протокола»: анализ и публикация используют все сообщения
+    людей. Позднее сообщение попадает в корпус, документ содержит оба текста,
+    а вопросы не создаются повторно (анализ — ровно один раз).
     """
     app, repo, clock, api = make_app(tmp_path, msk(2026, 1, 6, 22, 0, 5))
     register(app, 5001, "Ян", "yan")
     await app.handle_scheduled(clock.now())
     await send_protocol(app, PROTOCOL, mid=101)
     clock.set(msk(2026, 1, 13, 12, 0, 5))
-    await app.handle_scheduled(clock.now())  # анализ по 101
+    await app.handle_scheduled(clock.now())  # анализ корпуса
     sid = repo.active_session().id
 
-    # поздняя «копия» с большим message_id и другим текстом
+    # позднее дополнение в корпусе (правка/дописывание протокола)
     other = PROTOCOL.replace("Домофон. Влад купил", "Домофон и шлагбаум. Влад купил")
     await send_protocol(app, other, mid=200)
+    assert len(repo.list_questions(sid)) == 5, "повторного анализа нет"
 
     clock.set(msk(2026, 1, 13, 21, 30, 0))
     await app.handle_scheduled(clock.now())
     snap = repo.get_snapshot(sid)
-    assert snap["protocol_message_id"] == 101, "основной протокол зафиксирован анализом"
-    assert "Домофон и шлагбаум" not in snap["protocol_text"], (
-        "основной текст — из проанализированного"
-    )
-    assert len(snap["questions"]) == 5, "повторного анализа по копии нет"
+    # корпус — все сообщения, в хронологическом порядке; ничего не потеряно
+    assert snap["corpus"]["message_ids"] == [101, 200]
+    assert "Домофон и шлагбаум" in snap["protocol_text"]
+    assert len(snap["questions"]) == 5, "повторного анализа по позднему сообщению нет"
     doc = build_final_document(snap).text
-    assert "1. Домофон." in doc, "исходный пункт проанализированного протокола в документе"
+    assert "1. Домофон." in doc, "исходный пункт протокола в документе"
 
 
 # ==== G7: rich-публикация не теряет текст (P0) ====
@@ -321,6 +322,7 @@ async def test_g11_not_modified_no_duplicate_message(tmp_path):
     register(app, 5002, "Влад", "vlad")
     await app.handle_scheduled(clock.now())
     await send_protocol(app, PROTOCOL, mid=101)
+    await app.handle_scheduled(clock.now())  # анализ корпуса
     sid = repo.active_session().id
     q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
     mid = repo.get_ui_state(5002)["message_id"]
@@ -344,6 +346,7 @@ async def test_g11_edit_failure_falls_back_to_new_message(tmp_path):
     register(app, 5002, "Влад", "vlad")
     await app.handle_scheduled(clock.now())
     await send_protocol(app, PROTOCOL, mid=101)
+    await app.handle_scheduled(clock.now())  # анализ корпуса
     sid = repo.active_session().id
     q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
     from commune_secretary.tg.api import TelegramError

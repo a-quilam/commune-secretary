@@ -307,7 +307,8 @@ async def test_a7b_scheduler_calls_llm_once_with_full_text(tmp_path):
     await app.handle_scheduled(clock.now())
     assert len(spy.calls) == 1, "ровно один вызов LLM"
     text, refs = spy.calls[0]
-    assert text == SAMPLE, "модели ушёл ПОЛНЫЙ исходный текст без изменений"
+    assert SAMPLE in text, "модели ушёл ПОЛНЫЙ исходный текст (в корпусе с границами)"
+    assert text.count(SAMPLE) == 1, "текст не задвоен"
     assert refs and {r.display_name for r in refs} == {n for _uid, n in MEMBERS}
     sid = repo.active_session().id
     assert repo.list_questions(sid), "вопросы созданы"

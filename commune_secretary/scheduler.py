@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 from datetime import datetime, timedelta
 
@@ -122,10 +123,8 @@ class SessionFlow:
             await self._close_and_publish(session, now)
             return
         if session.state == SessionState.AWAITING_PROTOCOL:
-            candidate = self._protocol_candidate(session)
-            need_analysis = session.analysis_done or (
-                now >= bounds.analysis_at and candidate is not None
-            )
+            corpus = self._weekly_corpus(session)
+            need_analysis = now >= bounds.analysis_at and not corpus.is_empty
             if need_analysis and not session.analysis_done:
                 if (session.llm_mode or "") == "analysis_failed":
                     # Отказ LLM: тик НЕ повторяет анализ «на каждый тик».
@@ -141,7 +140,7 @@ class SessionFlow:
                 not need_analysis
                 and now >= bounds.reminder_at
                 and not session.reminder_sent
-                and candidate is None
+                and not self._protocol_heading_in_window(session, bounds)
             ):
                 await self._send_reminder(session)
         elif session.state == SessionState.COLLECTING:
@@ -295,36 +294,74 @@ class SessionFlow:
                 await self._deliver_whois(session, req.id, self.clock.now(), skip=busy)
 
     # ==== протокол ====
-    def _protocol_candidate(self, session: Session) -> dict | None:
-        from .ingest import select_protocol
+    # ==== недельный корпус ====
+    def _weekly_corpus(self, session: Session):
+        """Построить недельный корпус из ВСЕХ сообщений людей сессии.
 
-        # после анализа основной протокол зафиксирован: смена кандидата
-        # рассинхронизировала бы вопросы и документ
-        return select_protocol(
-            self.repo.list_protocol_messages(session.id),
-            fixed_message_id=session.protocol_message_id if session.analysis_done else None,
+        Никакого выбора «главного» протокола: корпус — это все сохранённые
+        сообщения людей целевого топика за недельное окно, хронологически.
+        message_id/protocol_message_id здесь не участвуют — анализ идёт по
+        всему корпусу (см. run_analysis).
+        """
+        from .ingest import build_corpus
+
+        return build_corpus(
+            self.repo.list_chronological_messages(session.id),
+            window_start=session.cycle_start,
+            window_end=session.cycle_end,
+        )
+
+    def _publication_corpus(self, session: Session):
+        """Корпус для СНИМКА/публикации: проанализированный текст + поздние сообщения.
+
+        Инвариант: документ строится по тому же тексту, по которому расставлены
+        статусы вопросов (якоря block:<i> — индексы блоков этого текста).
+        Поэтому зафиксированный при анализе корпус берётся как есть (правка
+        старого сообщения нумерацию не сдвигает), а появившиеся ПОСЛЕ анализа
+        сообщения дописываются в конец (не теряются, приходят в примечания).
+        Если анализ не выполнялся — используется обычный недельный корпус.
+        """
+        from .ingest import append_late_messages, corpus_from_snapshot
+
+        raw = json.loads(self.repo.meta_get(f"corpus_snapshot:{session.id}") or "null")
+        stored = self.repo.list_chronological_messages(session.id)
+        if not isinstance(raw, dict):
+            from .ingest import build_corpus
+
+            return build_corpus(
+                stored, window_start=session.cycle_start, window_end=session.cycle_end
+            )
+        # append_late_messages отбирает только то, чего нет в зафиксированном
+        # корпусе (по message_id), поэтому повторный вызов безопасен
+        return append_late_messages(corpus_from_snapshot(raw), stored)
+
+    def _protocol_heading_in_window(self, session: Session, bounds: CycleBounds) -> bool:
+        """Есть ли в окне вт 22:00 — ср 06:00 сообщение, начинающееся с шапки.
+
+        Проверка ПРИСУТСТВИЯ протокола (для решения о напоминании), а не выбор
+        документа: сообщение с «СОБРАНИЕ дд.мм.гг(гг)» в первой строке.
+        """
+        from .ingest import has_protocol_heading_in_window
+
+        return has_protocol_heading_in_window(
+            self.repo.list_chronological_messages(session.id),
+            bounds.start,
+            bounds.reminder_at,
         )
 
     async def on_protocol_saved(self, session: Session, msg: SourceMessage) -> None:
-        """Сокращённый цикл: протокол поступил после 12:00 — анализ сразу (идемпотентно)."""
-        bounds = compute_cycle(self.clock.now(), self.settings.tz)
-        now = self.clock.now()
-        if self.clock.now() >= session.cycle_end:
-            return
-        fresh = self.repo.get_session(session.id)
-        if fresh is None or fresh.analysis_done or fresh.state != SessionState.AWAITING_PROTOCOL:
-            return
-        if now >= bounds.analysis_at and self._protocol_candidate(fresh):
-            # Повтор по ЯВНОМУ событию (новый протокол/правка): сбрасываем
-            # analysis_failed и бюджет автоповторов — новое сообщение означает
-            # «пробуем снова».
-            self.repo.update_session(fresh.id, llm_mode=None)
-            self._reset_analysis_retry(fresh.id)
-            await self.run_analysis(fresh, now)
+        """СОХРАНЕНО ДЛЯ СОВМЕСТИМОСТИ: немедленного анализа по сообщению НЕТ.
 
-    # ==== анализ протокола ====
+        Каждое входящее сообщение лишь сохраняется в корпус (см. App._handle_message).
+        Анализ выполняется ОДИН раз по таймеру (вт 12:00) над всем недельным
+        корпусом — поэтому здесь ничего не делается. Метод оставлен как no-op,
+        чтобы не ломать вызывающий код/тесты, ожидающие наличие хука.
+        """
+        return
+
+    # ==== анализ недельного корпуса ====
     async def run_analysis(self, session: Session, now: datetime) -> dict:
-        """Разбор протокола -> вопросы -> личные опросы. Повторный вызов ничего не меняет.
+        """Разбор ВСЕГО недельного корпуса -> вопросы -> личные опросы. Один раз.
 
         Устойчив к частичному выполнению: если вопросы вставлены, а состояние
         не сменилось (краш между шагами), при следующем вызове анализ
@@ -333,9 +370,9 @@ class SessionFlow:
 
         Отказ анализа (LLMError: сеть, усечённый JSON, структурно неполный
         ответ, недословные/дублирующиеся цитаты) НЕ фиксирует успех: сессия
-        остаётся AWAITING_PROTOCOL c llm_mode=analysis_failed, протокол
-        сохранён, НИ ОДИН вопрос не создан и ни один опрос не отправлен
-        (валидация выполняется ДО вставки, вставка — одной транзакцией).
+        остаётся AWAITING_PROTOCOL c llm_mode=analysis_failed, корпус сохранён,
+        НИ ОДИН вопрос не создан и ни один опрос не отправлен (валидация
+        выполняется ДО вставки, вставка — одной транзакцией).
         Автоматические повторы ограничены (см. _retry_failed_analysis).
         Схема ответа, границы вопросов и их семантика — полностью на стороне
         модели; никакого программного разбиения текста здесь нет.
@@ -343,12 +380,10 @@ class SessionFlow:
         session = self.repo.get_session(session.id) or session
         if session.analysis_done:
             return {"created": 0, "skipped": "already_done"}
-        candidate = self._protocol_candidate(session)
-        if candidate is None:
-            return {"created": 0, "skipped": "no_protocol"}
-        from .ingest import candidate_text
-
-        text = candidate_text(candidate)
+        corpus = self._weekly_corpus(session)
+        if corpus.is_empty:
+            return {"created": 0, "skipped": "no_corpus"}
+        text = corpus.source_text
         if not text.strip():
             return {"created": 0, "skipped": "empty"}
 
@@ -358,9 +393,9 @@ class SessionFlow:
         refs = members_to_refs(members)
         llm_mode = self.llm.mode
         try:
-            # Задача A: модели уходит ПОЛНЫЙ текст одним вызовом; никаких
-            # extract_blocks/секционных деревьев/пред-анализа на Python.
-            result = await self.llm.analyze_protocol(text, refs)
+            # Модели уходит ВЕСЬ корпус одним вызовом (с границами и метаданными
+            # сообщений); цитаты проверяются на дословность по исходному тексту.
+            result = await self.llm.analyze_protocol(corpus.llm_text, refs)
             # Структурная проверка ответа ДО любых записей: битый/дублирующий
             # item -> отказ анализа целиком (атомарно), без частичной выдачи.
             items = self._validate_analysis_items(text, result)
@@ -409,6 +444,11 @@ class SessionFlow:
                     "status": status,
                 }
             )
+        heading_mid = self._heading_message_id(corpus)
+        anchor_mid = heading_mid or (corpus.message_ids[-1] if corpus.message_ids else None)
+        anchor_chat = next(
+            (m.chat_id for m in reversed(corpus.messages) if m.message_id == anchor_mid), None
+        )
         created = self.repo.commit_analysis(
             session.id,
             rows,
@@ -416,18 +456,22 @@ class SessionFlow:
                 "analysis_done": True,
                 "state": SessionState.COLLECTING,
                 "llm_mode": llm_mode,
-                "protocol_message_id": candidate["message_id"],
-                "protocol_chat_id": candidate["chat_id"],
+                "protocol_message_id": anchor_mid,
+                "protocol_chat_id": anchor_chat,
             },
             at=now,
         )
+        # Якоря вопросов (block:<i>) построены по ЭТОМУ корпусу: фиксируем его
+        # в meta, чтобы публикация строила документ по тому же тексту. Иначе
+        # правка/новое сообщение после анализа сдвинули бы нумерацию блоков и
+        # статусы приклеились бы к чужим пунктам.
+        self.repo.meta_set(f"corpus_snapshot:{session.id}", json.dumps(corpus.to_snapshot(), ensure_ascii=False))
         self._reset_analysis_retry(session.id)  # успех: бюджет повторов больше не нужен
-        # аудит: из каких сообщений собран проанализированный текст (многочастный
-        # протокол) — видно в журнале вместе с вопросами и их исполнителями
+        # аудит: из каких сообщений собран проанализированный текст (весь корпус)
         self.repo.log(
-            "analysis_protocol",
-            f"session={session.id} protocol_message_id={candidate['message_id']} "
-            f"parts={list(candidate.get('part_ids') or ())} chars={len(text)}",
+            "analysis_corpus",
+            f"session={session.id} messages={list(corpus.message_ids)} "
+            f"chars={len(text)} llm_chars={len(corpus.llm_text)}",
         )
         self.repo.log(
             "analysis_done",
@@ -440,6 +484,16 @@ class SessionFlow:
         # (см. _retry_failed_analysis) или выполняется по явному событию.
         await self._after_analysis(fresh, now)
         return {"created": created, "model": result.model, "llm_mode": llm_mode}
+
+    def _heading_message_id(self, corpus) -> int | None:
+        """message_id сообщения с шапкой протокола в корпусе (аудит), иначе None."""
+        from .parser import starts_with_protocol_heading
+
+        for m in corpus.messages:
+            if starts_with_protocol_heading(m.text):
+                return m.message_id
+        return None
+
 
     def _validate_analysis_items(self, text: str, result) -> list[tuple[int, str, object]]:
         """СТРУКТУРНАЯ полнота ответа LLM — детерминированная проверка.
@@ -930,7 +984,6 @@ class SessionFlow:
 
     # ==== дедлайн: снимок, публикация, закрытие ====
     async def _close_and_publish(self, session: Session, now: datetime) -> None:
-        from .ingest import candidate_text, select_supplements
         from .publisher import deliver_one, enqueue_final, enqueue_notice
         from .recognize import expire_requests
         from .renderer import build_final_document
@@ -942,15 +995,17 @@ class SessionFlow:
         expired = await expire_requests(self.repo, self.clock, session.id)
         if expired:
             self.repo.log("name_requests_expired", f"session={session.id} count={expired}")
-        candidate = self._protocol_candidate(session)
-        supplements = select_supplements(self.repo.list_protocol_messages(session.id), candidate)
+        # Итоговый документ строится по ВСЕМУ захваченному недельному корпусу
+        # (не по выбранному «главному» протоколу): исходный текст сохраняется
+        # полностью, без молчаливого отбрасывания сообщений.
+        corpus = self._publication_corpus(session)
         questions = self.repo.list_questions(session.id)
         snap = snapshot_questions(questions, session)
-        snap["supplements"] = supplements
-        if candidate:
-            snap["protocol_text"] = candidate_text(candidate)
-            snap["protocol_chat_id"] = candidate["chat_id"]
-            snap["protocol_message_id"] = candidate["message_id"]
+        snap["protocol_text"] = corpus.source_text
+        snap["corpus"] = corpus.to_snapshot()
+        if corpus.messages:
+            snap["protocol_chat_id"] = corpus.messages[0].chat_id
+            snap["protocol_message_id"] = corpus.messages[-1].message_id
         created = self.repo.save_snapshot(session.id, snap, now)  # один раз (уникальность)
         if not created:
             # снимок уже зафиксирован ранее (сбой после 21:30, повтор закрытия):
@@ -960,15 +1015,14 @@ class SessionFlow:
                 snap = saved
         self.repo.update_session(session.id, snapshot_taken=True)
 
-        # Протокол есть, но анализа не было: сессия так и осталась в
+        # Корпус есть, но анализа не было: сессия так и осталась в
         # AWAITING_PROTOCOL (LLM отказал либо анализ не запускался). Такой
-        # протокол НЕЛЬЗЯ подавать как успешно проанализированный итог:
-        # публикуем явную диагностику (существующая инфраструктура уведомлений);
-        # исходный протокол и снимок сохранены, сессия закрывается без финального
-        # документа (статусы публиковать не по чему — вопросов нет, опросы не
-        # рассылались). Сессия в COLLECTING сюда не попадает: её анализ успешен.
+        # корпус НЕЛЬЗЯ подавать как успешно проанализированный итог:
+        # публикуем явную диагностику; исходный корпус и снимок сохранены,
+        # сессия закрывается без финального документа. Сессия в COLLECTING сюда
+        # не попадает: её анализ успешен.
         if (
-            candidate is not None
+            not corpus.is_empty
             and session.state == SessionState.AWAITING_PROTOCOL
             and not session.analysis_done
         ):
@@ -986,7 +1040,7 @@ class SessionFlow:
             )
             return
 
-        if candidate is None and not questions:
+        if corpus.is_empty and not questions:
             enqueue_notice(self.repo, session.id, NO_PROTOCOL_TEXT, kind="notice")
             await self._deliver_notice(session)
             self.repo.update_session(
@@ -1048,6 +1102,15 @@ class SessionFlow:
                 c.execute("DELETE FROM poll_delivery WHERE session_id=?", (sid,))
                 c.execute("DELETE FROM snapshots WHERE session_id=?", (sid,))
                 c.execute("DELETE FROM outbox WHERE session_id=?", (sid,))
+                c.execute(
+                    "DELETE FROM meta WHERE key IN (?,?,?) OR key LIKE ?",
+                    (
+                        f"corpus_snapshot:{sid}",
+                        f"analysis_retries:{sid}",
+                        f"analysis_retry_at:{sid}",
+                        f"analysis_failed_notified:{sid}:%",
+                    ),
+                )
                 c.execute("DELETE FROM sessions WHERE id=?", (sid,))
             purged += 1
         return purged
@@ -1088,8 +1151,8 @@ class SessionFlow:
         """
         session = await self.test_ensure_session(now)
         session = self.repo.get_session(session.id) or session
-        candidate = self._protocol_candidate(session)
-        if candidate is None:
+        corpus = self._weekly_corpus(session)
+        if corpus.is_empty:
             return (
                 "Тестовый протокол не найден. Пришлите текст протокола "
                 "в тестовый топик и повторите /test_start."
@@ -1170,7 +1233,6 @@ class SessionFlow:
         if not session.analysis_done:
             return "Сначала /test_start — анализ протокола и рассылка опросов."
 
-        from .ingest import candidate_text, select_supplements
         from .publisher import deliver_one, enqueue_final
         from .recognize import expire_requests
         from .renderer import build_final_document
@@ -1179,15 +1241,16 @@ class SessionFlow:
         expired = await expire_requests(self.repo, self.clock, session.id)
         if expired:
             self.repo.log("name_requests_expired", f"session={session.id} count={expired}")
-        candidate = self._protocol_candidate(session)
-        supplements = select_supplements(self.repo.list_protocol_messages(session.id), candidate)
+        # /test_finish использует ТОТ ЖЕ корпус-снимок, что и анализ: итоговый
+        # документ строится по захваченному недельному корпусу тестового топика.
+        corpus = self._publication_corpus(session)
         questions = self.repo.list_questions(session.id)
         snap = snapshot_questions(questions, session)
-        snap["supplements"] = supplements
-        if candidate:
-            snap["protocol_text"] = candidate_text(candidate)
-            snap["protocol_chat_id"] = candidate["chat_id"]
-            snap["protocol_message_id"] = candidate["message_id"]
+        snap["protocol_text"] = corpus.source_text
+        snap["corpus"] = corpus.to_snapshot()
+        if corpus.messages:
+            snap["protocol_chat_id"] = corpus.messages[0].chat_id
+            snap["protocol_message_id"] = corpus.messages[-1].message_id
         created = self.repo.save_snapshot(session.id, snap, now)
         if not created:
             saved = self.repo.get_snapshot(session.id)

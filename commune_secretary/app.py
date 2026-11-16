@@ -377,23 +377,19 @@ class App:
         source.edited = edited
         if user.get("is_bot", False):
             return
-        from .ingest import is_protocol_candidate, score_protocol
+        # Сбор ВСЕХ сообщений людей целевого топика непрерывно: никакого
+        # семантического отбора и немедленного анализа. Сообщение сохраняется
+        # (score — только диагностика), корпус уходит в LLM один раз по
+        # расписанию (вт 12:00) в scheduler.run_analysis.
+        from .ingest import score_protocol
 
         score, _reasons = score_protocol(source)
         self.repo.upsert_protocol_message(session.id, source, score, self.clock.now())
-        if is_protocol_candidate(source) and (
-            not edited or self._edit_became_candidate(session, source)
-        ):
-            await self.flow.on_protocol_saved(session, source)
-
-    def _edit_became_candidate(self, session, source) -> bool:
-        """Правка сделала сообщение протоколом (было score<0.5, стало >=0.5)?"""
-        for m in self.repo.list_protocol_messages(session.id):
-            if m["message_id"] == source.message_id and m["chat_id"] == source.chat_id:
-                # в БД уже новый score; «до правки» оцениваем по текущей записи:
-                # если анализ не выполнен и сообщение теперь кандидат — реагируем
-                return not self.repo.get_session(session.id).analysis_done
-        return False
+        self.repo.log(
+            "topic_message_stored",
+            f"session={session.id} message_id={source.message_id} score={score:.2f} "
+            f"edited={int(edited)} chars={len(source.combined_text() or '')}",
+        )
 
     async def _handle_test_chat(self, msg: dict, chat_id: int, user: dict) -> None:
         """Сообщения в тестовом чате: приём протокола + команды инициатора.

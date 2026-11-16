@@ -313,13 +313,89 @@ async def test_openai_compat_ok_response():
         # запрос правильной формы: ОДИН вызов, ПОЛНЫЙ текст в user-сообщении
         assert seen["url"].endswith("/v1/chat/completions")
         assert seen["auth"] == "Bearer secret-key"
-        assert seen["body"]["response_format"] == {"type": "json_object"}
+        assert seen["body"]["response_format"]["type"] == "json_schema"
         assert seen["body"]["model"] == "test-model"
         user_msg = seen["body"]["messages"][1]["content"]
         assert "Надо купить хлеб" in user_msg and "Голосуем?" in user_msg
         assert "Влад" in user_msg
     finally:
         await http.aclose()
+
+
+async def test_openai_compat_analysis_uses_strict_json_schema():
+    """Строгий контракт анализа (дефект Haiku 5.5 «{}»): response_format —
+    json_schema со strict=true, полный ClassificationResult, все поля required,
+    nullable через union с null, additionalProperties=false на всех уровнях."""
+
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content.decode())
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"items": [], "warnings": []}'}}]}
+        )
+
+    llm, http = _client_with(handler)
+    try:
+        await llm.analyze_protocol("Нужно купить хлеб\n", _refs())
+    finally:
+        await http.aclose()
+
+    rf = seen["body"]["response_format"]
+    assert rf["type"] == "json_schema"
+    js = rf["json_schema"]
+    assert js["name"] == "ClassificationResult"
+    assert js["strict"] is True
+    schema = js["schema"]
+    assert schema["type"] == "object"
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {"items", "warnings"}, "все поля верхнего уровня required"
+    assert set(schema["properties"]) == set(schema["required"]), "нет лишних/недостающих полей"
+
+    item = schema["properties"]["items"]["items"]
+    assert item["type"] == "object"
+    assert item["additionalProperties"] is False
+    assert set(item["required"]) == {
+        "quote",
+        "category",
+        "owner",
+        "owner_candidates",
+        "confidence",
+        "notes",
+    }, "умолчания AnalysisItem развёрнуты в required"
+    # nullable-поля — union с null (strict требует явного null)
+    assert item["properties"]["owner"]["type"] == ["string", "null"]
+    assert item["properties"]["confidence"]["type"] == ["number", "null"]
+    assert item["properties"]["notes"]["type"] == ["string", "null"]
+    # non-nullable поля — без null
+    assert item["properties"]["quote"]["type"] == "string"
+    assert item["properties"]["category"]["enum"] == ["task", "decision", "discussion"]
+    assert item["properties"]["owner_candidates"]["type"] == "array"
+    assert item["properties"]["owner_candidates"]["items"] == {"type": "string"}
+    # никаких запрещённых strict-режимом ключевых слов ограничений
+    blob = json.dumps(schema)
+    for forbidden in ('"minimum"', '"maximum"', '"maxLength"', '"minLength"', '"default"'):
+        assert forbidden not in blob, f"strict-схема не должна нести {forbidden}"
+
+
+async def test_openai_compat_pick_category_keeps_json_object():
+    """pick_category вне зоны правки: response_format остаётся json_object."""
+
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content.decode())
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"category": "discussion"}'}}]},
+        )
+
+    llm, http = _client_with(handler)
+    try:
+        await llm.pick_category("Болтаем о разном", _refs())
+    finally:
+        await http.aclose()
+    assert seen["body"]["response_format"] == {"type": "json_object"}
 
 
 async def test_openai_compat_full_text_sent_in_one_call():

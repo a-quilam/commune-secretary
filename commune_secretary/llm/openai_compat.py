@@ -10,8 +10,16 @@ httpx.MockTransport и никогда не выходят в сеть. Люба�
 только схему и дословность цитат (quote in text) — никакого семантического
 пред-анализа на Python.
 
-Диагностика ответа (реальный дефект 16.11.2026: «items Field required,
-input_value={}»): клиент НЕ фабрикует ответ и НЕ подменяет невалидный «{}» на
+Ответ анализа запрашивается СТРОГОЙ JSON-схемой (response_format=json_schema,
+strict): реальный дефект 16.11.2026 — Claude Haiku 5.5 на free-form
+response_format=json_object отвечал HTTP 200, finish_reason=stop и «{}» (11
+выходных токенов), хотя контракт требовал items. Строгая схема передаёт
+провайдеру полный контракт ClassificationResult (все поля required,
+nullable-поля — union с null, additionalProperties=false на каждом уровне),
+поэтому «{}» физически не может быть сгенерирован. pick_category остаётся на
+json_object (вне зоны правки).
+
+Диагностика ответа: клиент НЕ фабрикует ответ и НЕ подменяет невалидный «{}» на
 пустой список. Вместо этого он разбирает ЛЮБУЮ легитимную форму content
 (строка, список частей, reasoning-only), логирует HTTP-статус, finish_reason,
 структуру choice/message, длины content/reasoning, usage и текст ошибки
@@ -47,6 +55,87 @@ from .prompts import (
 log = logging.getLogger("secretary.llm")
 
 _FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*(.*?)\s*```$", re.DOTALL)
+
+
+def analysis_json_schema() -> dict[str, Any]:
+    """JSON Schema ответа анализа для strict structured outputs.
+
+    Полный контракт ClassificationResult, как его видит модель: все поля
+    перечислены в required (strict-режим не допускает умолчаний),
+    nullable-поля — union с null, additionalProperties=false на КАЖДОМ
+    уровне вложенности. Ключевые слова-ограничения (minimum/maxLength/
+    pattern/format/default) намеренно НЕ используются: часть провайдеров
+    (Anthropic) отклоняет неизвестные ограничения; диапазоны значений
+    проверяет pydantic при разборе ответа.
+    """
+    item_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "quote",
+            "category",
+            "owner",
+            "owner_candidates",
+            "confidence",
+            "notes",
+        ],
+        "properties": {
+            "quote": {
+                "type": "string",
+                "description": "дословный фрагмент исходного протокола",
+            },
+            "category": {
+                "type": "string",
+                "enum": [c.value for c in Category],
+                "description": "task | decision | discussion",
+            },
+            "owner": {
+                "type": ["string", "null"],
+                "description": (
+                    "ответственный: имя из списка участников либо из текста; "
+                    "null — по тексту определить нельзя"
+                ),
+            },
+            "owner_candidates": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "рассмотренные, но отклонённые кандидаты; не для назначения",
+            },
+            "confidence": {"type": ["number", "null"], "description": "0.0..1.0 или null"},
+            "notes": {"type": ["string", "null"], "description": "примечание модели или null"},
+        },
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        # Только поля, которые объявлены промптом: model в схеме НЕ участвует
+        # (его всё равно перезаписывает клиент), а strict-режим не разрешает
+        # свойства вне required — лишний required-ключ вынуждал бы модель
+        # угадывать служебное поле.
+        "required": ["items", "warnings"],
+        "properties": {
+            "items": {"type": "array", "items": item_schema},
+            "warnings": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "замечания модели о тексте (может быть пустым)",
+            },
+        },
+    }
+
+
+# response_format анализа: строгая схема (strict) — «{}» невозможен по построению
+ANALYSIS_RESPONSE_FORMAT: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "ClassificationResult",
+        "strict": True,
+        "schema": analysis_json_schema(),
+    },
+}
+
+# response_format прочих вызовов (pick_category): вне зоны правки — как было
+JSON_OBJECT_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
 
 
 def _strip_fences(raw: str) -> str:
@@ -169,9 +258,18 @@ class OpenAICompatLLM(LLMClient):
                 self._owns_http = False
 
     # ---- низкоуровневый вызов ----
-    async def _chat(self, system: str, user: str) -> str:
+    async def _chat(
+        self,
+        system: str,
+        user: str,
+        response_format: dict[str, Any] | None = None,
+    ) -> str:
         """Один chat/completions. Возвращает content; при некорректном/пустом
-        ответе бросает LLMError с диагностикой (никогда не возвращает «{}»)."""
+        ответе бросает LLMError с диагностикой (никогда не возвращает «{}»).
+
+        response_format: None — строгая JSON-схема анализа (ANALYSIS_RESPONSE_FORMAT);
+        явный dict — свой формат (pick_category остаётся на json_object).
+        """
         url = f"{self.api_base}/chat/completions"
         body: dict[str, Any] = {
             "model": self.model_name,
@@ -179,7 +277,9 @@ class OpenAICompatLLM(LLMClient):
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "response_format": {"type": "json_object"},
+            "response_format": (
+                ANALYSIS_RESPONSE_FORMAT if response_format is None else response_format
+            ),
             "max_tokens": self.max_tokens,
         }
         body.update(self._sampling_params())
@@ -288,6 +388,9 @@ class OpenAICompatLLM(LLMClient):
 
         source = strip_corpus_envelope(text)
         user = ANALYZE_USER_TMPL.format(protocol=text, members=_members_line(members))
+        # Строгая JSON-схема (json_schema, strict): провайдер обязан вернуть
+        # полный контракт ClassificationResult — пустой «{}» при strict
+        # структурно невозможен (реальный дефект Haiku 5.5 16.11.2026).
         raw = await self._chat(ANALYZE_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE, user)
         result: ClassificationResult = await self._parse(raw, ClassificationResult, self._last_diag)
         return self._validate_quotes(result, source)
@@ -329,7 +432,12 @@ class OpenAICompatLLM(LLMClient):
 
     async def pick_category(self, text: str, members: list[MemberRef]) -> PickCategoryResult:
         user = PICK_CATEGORY_USER_TMPL.format(text=text, members=_members_line(members))
-        raw = await self._chat(PICK_CATEGORY_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE, user)
+        # pick_category вне зоны правки response_format: остаётся json_object.
+        raw = await self._chat(
+            PICK_CATEGORY_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE,
+            user,
+            response_format=JSON_OBJECT_RESPONSE_FORMAT,
+        )
         result: PickCategoryResult = await self._parse(raw, PickCategoryResult, self._last_diag)
         if result.category == Category.TASK:
             # «Это не задача»: pick_category по контракту возвращает только

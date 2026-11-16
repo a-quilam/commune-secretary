@@ -3,6 +3,10 @@
 Ошибки API/сети при get_updates не прерывают цикл: пауза, продолжение.
 Идемпотентность повторной доставки — ответственность on_update (repo.claim_update),
 но Poller никогда не выдаёт update дважды: offset растёт и фильтрует старые.
+
+Долговечность: offset сохраняется ТОЛЬКО для обновлений, которые on_update
+принял (сохранил в durable-очередь до возврата). Сбой/исключение на обновлении
+оставляет offset на нём — событие придёт снова (at-least-once), потери нет.
 """
 
 from __future__ import annotations
@@ -49,18 +53,38 @@ class Poller:
 
         Возвращает число обработанных. Повторно присланные (update_id < offset)
         отбрасываются — даже если сервер ошибочно отдаёт их снова.
+
+        Гарантия доставки: offset продвигается ТОЛЬКО по непрерывному префиксу
+        успешно принятых обновлений. on_update обязан сначала сохранить событие
+        (durable, SQLite), и лишь затем вернуть управление. Если on_update
+        бросил исключение или вернул явный False, offset остаётся на этом
+        обновлении: Telegram доставит его снова, потери события нет.
         """
         offset = self._offset_store()
         updates = await self._api.get_updates(offset, LONG_POLL_TIMEOUT, self._allowed_updates)
         fresh = [u for u in updates if isinstance(u, dict) and u.get("update_id", 0) >= offset]
+        processed = 0
+        new_offset = offset
         for upd in fresh:
-            await self._on_update(upd)
-            new_offset = upd["update_id"] + 1
-            if new_offset > offset:
-                offset = new_offset
-        if fresh:
-            self._offset_save(offset)
-        return len(fresh)
+            try:
+                accepted = await self._on_update(upd)
+            except Exception:
+                log.exception(
+                    "on_update %s не удался: offset не продвигается (повтор сервера)",
+                    upd.get("update_id"),
+                )
+                break
+            if accepted is False:
+                # событие не принято (например отвергнуто): дальше не двигаемся,
+                # иначе последующие updates «перепрыгнули» бы непринятое
+                break
+            candidate = int(upd["update_id"]) + 1
+            if candidate > new_offset:
+                new_offset = candidate
+            processed += 1
+        if new_offset > offset:
+            self._offset_save(new_offset)
+        return processed
 
     async def run_forever(self) -> None:
         """Цикл до установки stop. Сбои get_updates -> лог, пауза, продолжение."""

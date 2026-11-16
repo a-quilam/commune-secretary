@@ -228,14 +228,19 @@ def members_screen(q: Question, members: list, page: int, per_page: int = PER_PA
 
 
 def not_task_screen(q: Question) -> Screen:
-    """UI-07 (§16): переклассификация пункта. LLM pick_category НЕ вызывается."""
+    """UI-07 (§16): переклассификация пункта БЕЗ обращения к LLM.
+
+    Участник сам выбирает категорию: «Общее решение» (decision) или
+    «Обсуждение» (discussion). Выбор сохраняется прямо в БД (nc_to_fields);
+    никакого запроса к модели по нажатию кнопки не делается.
+    """
     own = f"q{q.id}:{q.version}:"
     text = (
         "❌ Это не задача\n\nКак правильно определить этот пункт?\n\n"
         + (q.source_text or "").strip()
     )
     kb = (
-        (Btn("💬 Обсуждение", own + "nc:d"), Btn("🗳 Коллективное решение", own + "nc:r")),
+        (Btn("🗳 Общее решение", own + "nc:r"), Btn("💬 Обсуждение", own + "nc:d")),
         (Btn("◀️ Назад", encode_q(q.id, q.version, "op")),),
     )
     return Screen(text, kb)
@@ -341,17 +346,22 @@ def admin_screen(
     page: int,
     summary: str = "",
     per_page: int = PER_PAGE,
+    pending_count: int = 0,
 ) -> Screen:
     """UI-13 (§24): админка. Ровно 2 КНОПКИ в строке ([@username] | 🗑️),
     ≤8 участников на страницу, пагинация ap:<page>, низ: Назад | Архив.
 
     members — уже ACTIVE-список (roster.list_for_admin).
+    pending_count>0 — есть зарегистрировавшиеся и ждущие допуска: появляется
+    кнопка «⏳ Ожидают» (aw) — единственный путь допуска (P0-авторизация).
     """
     pages = max(1, ceil(len(members) / per_page))
     page = max(0, min(page, pages - 1))
     chunk = members[page * per_page : (page + 1) * per_page]
 
     rows: list[tuple[Btn, ...]] = [(Btn("➕ Добавить участника", "ad"),)]
+    if pending_count:
+        rows.append((Btn(f"⏳ Ожидают допуска: {pending_count}", "aw"),))
     for m in chunk:
         label = member_label(m)
         rows.append(
@@ -422,6 +432,36 @@ def archive_screen(members: list, page: int, per_page: int = PER_PAGE) -> Screen
     text = "🗄️ Архив"
     if not members:
         text += "\n\nАрхив пуст."
+    return Screen(text, tuple(rows))
+
+
+def pending_list_screen(members: list, page: int, per_page: int = PER_PAGE) -> Screen:
+    """UI-13b: ожидающие допуска (PENDING с реальным id, прошли /start).
+
+    Одна кнопка на участника: «✅ <@username>» (ay:<uid>) — допуск действием
+    суперадмина. ≤8 на страницу, пагинация aw<page>, низ — Назад.
+    """
+    pages = max(1, ceil(len(members) / per_page))
+    page = max(0, min(page, pages - 1))
+    chunk = members[page * per_page : (page + 1) * per_page]
+
+    rows: list[tuple[Btn, ...]] = []
+    for m in chunk:
+        rows.append((Btn(f"✅ {member_label(m)}", encode_admin("y", m.tg_user_id)),))
+    if pages > 1:
+        nav: list[Btn] = []
+        if page > 0:
+            nav.append(Btn("◀️", encode_admin("w", page - 1)))
+        if page < pages - 1:
+            nav.append(Btn("▶️", encode_admin("w", page + 1)))
+        rows.append(tuple(nav))
+    rows.append((Btn("◀️ Назад", "am"),))
+
+    text = "⏳ Ожидают допуска"
+    if not members:
+        text += "\n\nЗаявок на допуск нет."
+    else:
+        text += "\n\nНажми «✅», чтобы открыть участнику доступ к опросам."
     return Screen(text, tuple(rows))
 
 

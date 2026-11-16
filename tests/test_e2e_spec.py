@@ -556,8 +556,12 @@ async def test_e2e04_archive_member(tmp_path):
     app.api.push_update(stale)
     await app.handle_update(stale)
     assert repo.get_question(q_own.id).status is Status.DONE, "мутации нет"
+    # архивному показывается экран «участие недоступно», ответ на callback
+    # содержит понятную причину (не молчание)
     answers = [c for c in api.calls if c.method == "answerCallbackQuery"]
-    assert any("устарели" in (c.payload.get("text") or "") for c in answers), answers
+    assert answers, "callback архивного получил ответ"
+    assert (answers[-1].payload.get("text") or "") != "", "причина отказа непустая"
+    assert "недоступно" in last_screen_text(api, repo, victim).lower()
 
     # 5. Его варианты имени не участвуют в matcher и в списке передачи.
     # Список передачи (UI-06) проверяем ДО архивирования кнопкой ♻️ позже;

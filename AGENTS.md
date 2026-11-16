@@ -36,7 +36,9 @@ commune_secretary/
   config.py     — Settings.from_env(); префикс SECRETARY_*; .env грузится один раз
   storage.py    — Repo(sqlite3): члены, updates, sessions, protocol_messages,
                   questions (version++ при любом изменении), ui_state,
-                  poll_delivery, snapshots, outbox, event_log
+                  poll_delivery, snapshots, outbox, event_log,
+                  update_queue и processed_callbacks (долговечная очередь
+                  входящих updates и дедуп callback через рестарт)
   ingest.py     — нормализация update -> SourceMessage; score_protocol(msg);
                   select_protocol(messages) — выбор актуального протокола
   parser.py     — extract_blocks(text) -> list[Block(index, text, heading)]:
@@ -45,8 +47,8 @@ commune_secretary/
                   в документе — якорь "block:<i>"
   matcher.py    — сопоставление имён LLM-ответа зарегистрированным участникам
                   (нормализация, падежи/псевдонимы, диффузное совпадение)
-  llm/base.py   — схемы pydantic (Block, AnalysisItem, ClassificationResult,
-                  PickCategoryResult) и абстрактный LLMClient
+  llm/base.py   — схемы pydantic (Block, AnalysisItem, ClassificationResult)
+                  и абстрактный LLMClient (единственный путь — analyze_protocol)
   llm/mock.py   — детерминированный fake-LLM (правила в TASK/DECISION/DISCUSSION
                   patterns); результат воспроизводим
   llm/openai_compat.py — реальный OpenAI-compatible вызов (structured JSON,
@@ -65,7 +67,8 @@ commune_secretary/
                   answerCallbackQuery/deleteMessage/getChatMember/getMe/getUpdates
   tg/rich_adapter.py — rich_message: типизированный разбор входящих блоков,
                   исходящий sendRichMessage с проверкой и откатом на файл
-  tg/poller.py  — long polling, фильтр allowed_updates, offset, дедупликация
+  tg/poller.py  — long polling, фильтр allowed_updates, offset продвигается
+                  только по принятым (durable) updates; дедупликация
   app.py        — App: связывает всё; handle_update(); handle_scheduled(now);
                   при старте восстановление сессии и таймеров
 tests/
@@ -75,6 +78,13 @@ tests/
 
 ## Контракты UI (для UX-инженера)
 
+- Допуск (P0-авторизация): единый источник — `membership.is_admitted(member,
+  admin_id)`. Рабочие функции (экраны, кнопки, ввод) открыты только записям
+  с реальным Telegram ID и `membership_state == ACTIVE`, либо самому
+  суперадмину (`SECRETARY_ADMIN_USER_ID`, проверка по числовому ID).
+  `/start` регистрирует всех, но новых не-админов создаёт как PENDING; допуск
+  выдаёт суперадмин через «⚙️ Администрирование → ⏳ Ожидают» (`aw`/`ay:<uid>`).
+  Проверка выполняется на сервере для КАЖДОГО действия.
 - Один основной редактируемый экран на пользователя (`ui_state.message_id`).
 - callback_data ≤ 64 байт, формат из domain.py. Действия над вопросом:
   `st:<код>` статус, `nt` не-задача, `cm` комментарий, `fw:<страница>`,
@@ -90,8 +100,8 @@ tests/
 - Передача вопроса: список зарегистрированных участников, 8 на страницу,
   пагинация без лимита передач; статус сбрасывается в no_answer, версия++,
   новому адресату отправляется уведомление в личку.
-- «Это не задача»: not_task=1, категория переопределяется через
-  `llm.pick_category` (decision|discussion), вопрос исчезает из очереди задач.
+- «Это не задача»: not_task=1, категорию выбирает УЧАСТНИК кнопкой
+  (`nc:r` decision | `nc:d` discussion); LLM в этом сценарии не вызывается.
 - Когда отвечены все вопросы — экран «✅ Всё готово».
 
 ## Контракты Telegram-инженера
@@ -111,8 +121,9 @@ tests/
   («1.» «—» «•») сохраняются В тексте блока дословно.
 - `matcher.match(name, members)`: нормализация (нижний регистр, «ё»->«е»,
   обрезка падежных окончаний не требуется — используем name_variants).
-- `openai_compat`: запрос — chat.completions с response_format=json_object;
-  ответ валидируется ClassificationResult; ошибки -> LLMError (не падение).
+- `openai_compat`: запрос — chat.completions со строгой JSON-схемой
+  (response_format=json_schema, strict); ответ валидируется ClassificationResult;
+  ошибки -> LLMError (не падение). Единственный метод — analyze_protocol.
 - `golden_questions.py`: 30 эталонных вопросов с ручной разметкой
   (text, expected_category, expected_owner, comment). Написан ДО прогона
   реальной модели; менять после прогона запрещено (фиксируется diff в отчёте).
@@ -122,7 +133,8 @@ tests/
 - Группы: A расписание, B Telegram/хранение, C классификация (+30 золотых),
   D UX/переадресация, E публикация, F полные сценарии. Всего ≥ 60.
 - Имена файлов: tests/test_a_schedule.py, test_b_transport.py, test_c_classify.py,
-  test_d_ux.py, test_e_publish.py, test_f_scenarios.py, test_hygiene.py.
+  test_d_ux.py, test_e_publish.py, test_f_scenarios.py, test_hygiene.py,
+  tests/test_s_release.py (харденинг релиза: авторизация, LLM-пути, надёжность).
 - Время задаются через `FakeClock.set_msk(weekday, hh, mm)`.
 - Никаких снов/таймингов на реальное время.
 - Проверяем результат (содержимое БД, экранов, документа), не только отсутствие

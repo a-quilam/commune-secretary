@@ -342,10 +342,11 @@ async def test_not_task_marks_and_leaves_queue(tmp_repo, clock, api):
     ctrl = make_ctrl(tmp_repo, clock, api)
     mid = await prime(api)
     res = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version, "nt"))
-    # UI-07: сначала выбор категории, мутации нет
+    # UI-07: сначала выбор категории, мутации нет; категорию выбирает
+    # УЧАСТНИК (LLM в этом сценарии не участвует)
     assert "Это не задача" in res.screen.text
     labels = [b.label for row in res.screen.keyboard for b in row]
-    assert "💬 Обсуждение" in labels and "🗳 Коллективное решение" in labels
+    assert "💬 Обсуждение" in labels and "🗳 Общее решение" in labels
     assert q1.not_task is False  # ничего не помечено до выбора категории
     # выбор «Обсуждение»
     res2 = await ctrl.handle_callback(UID, CHAT, mid, encode_q(q1.id, q1.version, "nc", "d"))

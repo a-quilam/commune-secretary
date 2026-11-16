@@ -53,15 +53,22 @@ def labels_of(screen) -> list[str]:
 
 
 async def test_m01_outsider_start_not_active(tmp_repo, clock, api):
-    """M01: посторонний /start — не ACTIVE (admin_gate)."""
+    """M01: посторонний /start — не получает доступа (P0-авторизация).
+
+    Контракт релиза: /start разрешён всем и РЕГИСТРИРУЕТ (нужно для заявки на
+    допуск), но допуска не даёт: запись PENDING до явного решения суперадмина.
+    """
     ctrl = make_ctrl(tmp_repo, clock, api)
     ctrl.admin_gate = True
     screen, is_main = await ctrl.handle_start(
         {"id": 9999, "first_name": "Чужой", "username": "stranger"}, CHAT
     )
-    assert "нет доступа" in screen.text
+    assert "не завершена" in screen.text or "нет доступа" in screen.text
     assert is_main is False
-    assert tmp_repo.get_member(9999) is None  # БД не изменена (INV-09)
+    m = tmp_repo.get_member(9999)
+    assert m is not None and m.membership_state is MembershipState.PENDING
+    assert ctrl.is_admitted(9999) is False
+    assert ctrl.user_queue(9999) == []
 
 
 async def test_m02_added_username_is_pending(tmp_repo, clock, api):

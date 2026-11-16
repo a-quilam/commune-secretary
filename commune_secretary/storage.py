@@ -48,6 +48,29 @@ CREATE TABLE IF NOT EXISTS processed_updates (
     update_id INTEGER PRIMARY KEY,
     processed_at TEXT NOT NULL
 );
+-- Надёжная очередь входящих обновлений (at-least-once):
+-- Telegram-подтверждение (getUpdates offset) продвигается ТОЛЬКО после
+-- успешной записи сюда. Обработка идёт из этой таблицы; незавершённые
+-- строки переживают рестарт. Идентификатор обновления — PK: повтор
+-- сервера не создаёт второй задачи.
+CREATE TABLE IF NOT EXISTS update_queue (
+    update_id INTEGER PRIMARY KEY,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending | done | dead
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    received_at TEXT NOT NULL,
+    processed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_update_queue_status ON update_queue (status);
+-- Долговечная дедупликация callback_query.id: после перезапуска повторный
+-- update с тем же id не отвечает на callback второй раз и не дублирует
+-- побочные эффекты.
+CREATE TABLE IF NOT EXISTS processed_callbacks (
+    callback_id TEXT PRIMARY KEY,
+    processed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_processed_callbacks_at ON processed_callbacks (processed_at);
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     cycle_start TEXT NOT NULL,
@@ -340,6 +363,128 @@ class Repo:
         """Снять claim после сбоя обработки, чтобы update мог быть повторён."""
         with self.tx() as c:
             c.execute("DELETE FROM processed_updates WHERE update_id=?", (update_id,))
+
+    def purge_processed_updates(self, keep: int = 5000) -> int:
+        """Обрезать журнал идемпотентности updates (ограничение роста данных).
+
+        processed_updates растёт на каждое принятое событие; без обрезки за
+        месяцы работы таблица становится большой. Оставляем последние keep
+        записей: обновления старше уже не могут быть доставлены Telegram'ом
+        (offset давно ушёл вперёд), идемпотентность свежих сохраняется.
+        """
+        with self.tx() as c:
+            cur = c.execute(
+                "DELETE FROM processed_updates WHERE update_id NOT IN "
+                "(SELECT update_id FROM processed_updates ORDER BY processed_at DESC LIMIT ?)",
+                (keep,),
+            )
+            return cur.rowcount
+
+    # ==== идемпотентность callback_query (долговечная) ====
+    def claim_callback(self, callback_id: str | None) -> bool:
+        """True — этот callback_query.id обрабатывается впервые (переживёт рестарт).
+
+        Telegram может доставить update с нажатием кнопки повторно (at-least-once):
+        повторный answerCallbackQuery запрещён (ошибка «query is too old»), а
+        побочные эффекты уже применены версией/статусом вопроса. Поэтому
+        каждая кнопка обрабатывается ровно один раз; None — нет id, считаем новой.
+        """
+        if not callback_id:
+            return True
+        with self.tx() as c:
+            try:
+                c.execute(
+                    "INSERT INTO processed_callbacks(callback_id, processed_at) VALUES(?,?)",
+                    (callback_id, utcnow_iso()),
+                )
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    def purge_processed_callbacks(self, keep: int = 5000) -> int:
+        with self.tx() as c:
+            cur = c.execute(
+                "DELETE FROM processed_callbacks WHERE callback_id NOT IN "
+                "(SELECT callback_id FROM processed_callbacks ORDER BY processed_at DESC LIMIT ?)",
+                (keep,),
+            )
+            return cur.rowcount
+
+    # ==== надёжная очередь входящих обновлений (at-least-once) ====
+    def enqueue_update(self, update_id: int, payload: str) -> bool:
+        """Сохранить обновление ДО продвижения Telegram offset.
+
+        Идемпотентно: повторная доставка того же update_id не создаёт вторую
+        задачу (INSERT ... ON CONFLICT DO NOTHING). True — строка новая,
+        False — уже была (повтор сервера). Существующая строка НЕ сбрасывается:
+        её статус (done/dead/pending) и число попыток сохраняются.
+        """
+        with self.tx() as c:
+            cur = c.execute(
+                "INSERT INTO update_queue(update_id, payload, status, received_at) "
+                "VALUES(?,?,'pending',?) ON CONFLICT(update_id) DO NOTHING",
+                (update_id, payload, utcnow_iso()),
+            )
+            return cur.rowcount > 0
+
+    def get_update_row(self, update_id: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM update_queue WHERE update_id=?", (update_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_pending_updates(self, limit: int = 500) -> list[dict]:
+        """Незавершённые обновления в порядке поступления (для догона после рестарта)."""
+        rows = self.conn.execute(
+            "SELECT * FROM update_queue WHERE status='pending' ORDER BY update_id LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def finish_update(self, update_id: int) -> None:
+        """Пометить обновление обработанным (эффекты уже идемпотентно применены)."""
+        with self.tx() as c:
+            c.execute(
+                "UPDATE update_queue SET status='done', processed_at=? WHERE update_id=?",
+                (utcnow_iso(), update_id),
+            )
+
+    def fail_update(self, update_id: int, error: str, max_attempts: int) -> str:
+        """Зафиксировать неудачу: attempts++, при исчерпании — терминальный 'dead'.
+
+        Возвращает итоговый статус ('pending' | 'dead'). Терминальный статус
+        защищает от бесконечного повтора некорректного события: оно больше не
+        выбирается list_pending_updates и не блокирует обработку остальных.
+        """
+        with self.tx() as c:
+            row = c.execute(
+                "SELECT attempts FROM update_queue WHERE update_id=?", (update_id,)
+            ).fetchone()
+            attempts = (row["attempts"] if row else 0) + 1
+            status = "dead" if attempts >= max_attempts else "pending"
+            c.execute(
+                "UPDATE update_queue SET attempts=?, status=?, last_error=?, processed_at=? "
+                "WHERE update_id=?",
+                (
+                    attempts,
+                    status,
+                    (error or "")[:500],
+                    utcnow_iso() if status == "dead" else None,
+                    update_id,
+                ),
+            )
+            return status
+
+    def purge_done_updates(self, keep: int = 2000) -> int:
+        """Удалить старые завершённые/мёртвые строки очереди (ограничение роста)."""
+        with self.tx() as c:
+            cur = c.execute(
+                "DELETE FROM update_queue WHERE status IN ('done','dead') AND update_id NOT IN "
+                "(SELECT update_id FROM update_queue WHERE status IN ('done','dead') "
+                " ORDER BY update_id DESC LIMIT ?)",
+                (keep,),
+            )
+            return cur.rowcount
 
     # ==== участники ====
     def upsert_member(self, m: Member, at: datetime) -> None:

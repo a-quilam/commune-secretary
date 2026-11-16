@@ -16,8 +16,9 @@ response_format=json_object отвечал HTTP 200, finish_reason=stop и «{}�
 выходных токенов), хотя контракт требовал items. Строгая схема передаёт
 провайдеру полный контракт ClassificationResult (все поля required,
 nullable-поля — union с null, additionalProperties=false на каждом уровне),
-поэтому «{}» физически не может быть сгенерирован. pick_category остаётся на
-json_object (вне зоны правки).
+поэтому «{}» физически не может быть сгенерирован. Это ЕДИНСТВЕННЫЙ путь
+обращения к модели: запрос от кнопок UI (в т.ч. «это не задача») отсутствует —
+категорию в этом сценарии выбирает участник, а не модель.
 
 Диагностика ответа: клиент НЕ фабрикует ответ и НЕ подменяет невалидный «{}» на
 пустой список. Вместо этого он разбирает ЛЮБУЮ легитимную форму content
@@ -42,13 +43,10 @@ from .base import (
     LLMClient,
     LLMError,
     MemberRef,
-    PickCategoryResult,
 )
 from .prompts import (
     ANALYZE_SYSTEM_PROMPT,
     ANALYZE_USER_TMPL,
-    PICK_CATEGORY_SYSTEM_PROMPT,
-    PICK_CATEGORY_USER_TMPL,
     STRICT_JSON_NOTE,
 )
 
@@ -134,8 +132,8 @@ ANALYSIS_RESPONSE_FORMAT: dict[str, Any] = {
     },
 }
 
-# response_format прочих вызовов (pick_category): вне зоны правки — как было
-JSON_OBJECT_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
+# response_format прочих вызовов не нужен: обращение к модели ровно одно
+# (analyze_protocol) со строгой схемой ANALYSIS_RESPONSE_FORMAT.
 
 
 def _strip_fences(raw: str) -> str:
@@ -268,7 +266,7 @@ class OpenAICompatLLM(LLMClient):
         ответе бросает LLMError с диагностикой (никогда не возвращает «{}»).
 
         response_format: None — строгая JSON-схема анализа (ANALYSIS_RESPONSE_FORMAT);
-        явный dict — свой формат (pick_category остаётся на json_object).
+        явный dict — свой формат (в текущем коде не используется).
         """
         url = f"{self.api_base}/chat/completions"
         body: dict[str, Any] = {
@@ -429,21 +427,6 @@ class OpenAICompatLLM(LLMClient):
         return result.model_copy(
             update={"items": kept, "warnings": warnings, "model": self.model_name}
         )
-
-    async def pick_category(self, text: str, members: list[MemberRef]) -> PickCategoryResult:
-        user = PICK_CATEGORY_USER_TMPL.format(text=text, members=_members_line(members))
-        # pick_category вне зоны правки response_format: остаётся json_object.
-        raw = await self._chat(
-            PICK_CATEGORY_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE,
-            user,
-            response_format=JSON_OBJECT_RESPONSE_FORMAT,
-        )
-        result: PickCategoryResult = await self._parse(raw, PickCategoryResult, self._last_diag)
-        if result.category == Category.TASK:
-            # «Это не задача»: pick_category по контракту возвращает только
-            # decision/discussion; иное — ошибка модели, не падение приложения.
-            raise LLMError("LLM: pick_category вернул task, а не decision/discussion")
-        return result
 
 
 def _snippet(text: str, limit: int = 300) -> str:

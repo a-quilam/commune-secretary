@@ -21,7 +21,6 @@ from .base import (
     ClassificationResult,
     LLMClient,
     MemberRef,
-    PickCategoryResult,
 )
 
 # Ключевые слова категорий. Порядок важен: сначала проверяются решающие маркеры.
@@ -168,14 +167,6 @@ class MockLLM(LLMClient):
             confidence=conf,
             notes=notes,
         )
-
-    async def pick_category(self, text: str, members: list[MemberRef]) -> PickCategoryResult:
-        cat = classify_text(text)
-        if cat == "task":
-            # «не задача» исключает категорию task: оставляем решение/обсуждение
-            cat = "decision" if _score(text, _DEC_RE) > 0 else "discussion"
-        owner, _ = find_owner(text, members)
-        return PickCategoryResult(category=cat, owner=owner, confidence=0.55, notes=None)  # type: ignore[arg-type]
 
 
 _HEADER_RE = re.compile(

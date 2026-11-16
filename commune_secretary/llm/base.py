@@ -62,15 +62,6 @@ class ClassificationResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
-class PickCategoryResult(BaseModel):
-    """Ответ на «это не задача»: категория и пояснение."""
-
-    category: Category  # decision | discussion
-    owner: str | None = None
-    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
-    notes: str | None = None
-
-
 class LLMError(Exception):
     """Ошибка вызова/валидации LLM. Не должна приводить к потере исходного текста."""
 
@@ -78,9 +69,11 @@ class LLMError(Exception):
 class LLMClient(ABC):
     """Интерфейс модели. Реализации: MockLLM (детерминированный) и OpenAICompatLLM.
 
-    analyze_protocol — ЕДИНСТВЕННЫЙ путь анализа: один вызов, на входе полный
-    текст протокола + список участников с вариантами имён. Никаких блоков,
-    деревьев секций и многошагового семантического разбора на Python.
+    analyze_protocol — ЕДИНСТВЕННЫЙ путь обращения к модели: один вызов по
+    расписанию (вт 12:00), на входе полный текст протокола + список участников
+    с вариантами имён. Никаких блоков, деревьев секций и многошагового
+    семантического разбора на Python. Кнопочные сценарии (в т.ч. «это не
+    задача») категорию у модели НЕ запрашивают: её выбирает участник.
     """
 
     mode: str = "abstract"  # 'mock' | 'real'
@@ -91,10 +84,6 @@ class LLMClient(ABC):
         self, text: str, members: list[MemberRef]
     ) -> ClassificationResult:
         """Проанализировать ПОЛНЫЙ текст протокола одним вызовом."""
-
-    @abstractmethod
-    async def pick_category(self, text: str, members: list[MemberRef]) -> PickCategoryResult:
-        """Определить категорию для вопроса, помеченного «это не задача»."""
 
 
 def members_to_refs(members: list[Member]) -> list[MemberRef]:

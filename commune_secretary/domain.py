@@ -284,8 +284,9 @@ def cb_status(status: Status) -> str:
 
 
 _REQUEST_ACTIONS = {"pk", "nk", "nn", "pg", "hd"}  # known|не знаю|никого|страница|скрыть
-# меню, страница, карточка, архив, restore, add, список, стр., назад
-_ADMIN_ACTIONS = set("mpcxrdlgab")
+# меню, страница, карточка, архив, restore, add, список, стр., назад,
+# ожидающие (w), допуск (y)
+_ADMIN_ACTIONS = set("mpcxrdlgabwy")
 
 
 def decode_cb(data: str) -> dict:

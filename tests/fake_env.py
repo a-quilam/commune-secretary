@@ -430,10 +430,15 @@ def make_callback_update(
     user_id: int = 5001,
     chat_id: int = 9001,
     message_id: int = 2001,
-    callback_id: str = "cb1",
+    callback_id: str | None = None,
     update_id: int = 90001,
     thread_id: int | None = None,
 ) -> dict:
+    # В Telegram callback_query.id уникален для КАЖДОГО нажатия: по умолчанию
+    # выводим его из update_id, чтобы повторные нажатия в тестах не выглядели
+    # повторной доставкой одного и того же callback (дедуп в app её отсекает).
+    if callback_id is None:
+        callback_id = f"cb{update_id}"
     msg: dict[str, Any] = {
         "message_id": message_id,
         "date": 0,

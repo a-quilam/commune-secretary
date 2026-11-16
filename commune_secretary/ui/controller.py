@@ -35,12 +35,15 @@ from ..domain import (
     decode_cb,
 )
 from ..llm.base import LLMClient
+from ..membership import is_admitted
 from ..recognize import resolve_request
 from ..roster import (
     add_member_by_username,
+    admit_member,
     archive_member,
     list_archived,
     list_for_admin,
+    list_pending_registered,
     restore_member,
 )
 from ..storage import Repo
@@ -166,6 +169,41 @@ class UIController:
     def _is_admin(self, user_id: int) -> bool:
         return self.admin_id is not None and user_id == self.admin_id
 
+    def _gate_enabled(self) -> bool:
+        """P0-допуск включён, если настроен суперадмин (или явный admin_gate).
+
+        Без настроенного суперадмина допускать участников некому: бот не может
+        выдать доступ, поэтому работает в прежнем открытом режиме
+        (регистрация = допуск). С настроенным SECRETARY_ADMIN_USER_ID работает
+        строгий контракт: PENDING до явного допуска суперадмином.
+        """
+        return self.admin_id is not None or bool(self.admin_gate)
+
+    def is_admitted(self, user_id: int | None) -> bool:
+        """ЕДИНЫЙ допуск к рабочим функциям (P0): числовой id, ACTIVE или суперадмин.
+
+        Регистрация сама по себе доступа не даёт: PENDING/ARCHIVED и
+        незарегистрированные отсекаются. Проверка идёт на сервере для КАЖДОГО
+        действия (команды, текст, кнопки) — скрытая кнопка не является защитой.
+        """
+        if user_id is None:
+            return False
+        m = self.repo.get_member(user_id)
+        if m is None or m.tg_user_id is None or m.tg_user_id < 0:
+            return False
+        if m.membership_state is MembershipState.ARCHIVED:
+            return False  # архивный не допускается никогда (ни при каком режиме)
+        if not self._gate_enabled():
+            return True  # открытый режим: суперадмин не настроен
+        return is_admitted(m, self.admin_id)
+
+    def admitted_ids(self) -> set[int]:
+        """Допущенные к рабочим функциям: ACTIVE с реальным id + суперадмин."""
+        ids = {m.tg_user_id for m in self.repo.list_active_members()}
+        if self.admin_id is not None and self.repo.get_member(self.admin_id) is not None:
+            ids.add(self.admin_id)
+        return ids
+
     def _main(self, user_id: int) -> tuple[Screen, dict]:
         sess = self._session_ok()
         queue = self.user_queue(user_id)
@@ -251,6 +289,8 @@ class UIController:
         m = self.repo.get_member(user_id)
         if m is None:
             return None
+        if not self.is_admitted(user_id):
+            return None  # недоступен (не допущен): экраны не восстанавливаем
         st = self.repo.get_ui_state(user_id).get("screen") or {}
         s = st.get("s")
         if s in _INPUT_STATES:  # приоритет 1: не терять ввод
@@ -328,6 +368,11 @@ class UIController:
     async def handle_start(self, tg_user: dict, chat_id: int) -> tuple[Screen, bool]:
         """Регистрация + выбор экрана по приоритетам §22.3.
 
+        Регистрация разрешена всем, но САМА ПО СЕБЕ доступа не даёт: рабочие
+        функции открываются только допущенным (ACTIVE) — их добавил суперадмин
+        через меню администрирования. Новый посторонний регистрируется как
+        PENDING и видит экран «доступ ещё не подтверждён».
+
         Возвращает (screen, is_main): is_main=True — экран отправляется
         вызывающей стороной как основное UI-сообщение.
         """
@@ -338,52 +383,72 @@ class UIController:
         username = tg_user.get("username")
         existing = self.repo.get_member(uid)
 
-        # посторонний при admin_gate: БД не менять (INV-09)
-        if (
-            self.admin_gate
-            and existing is None
-            and not (username and self.repo.get_member_by_username(username))
-        ):
-            return scr.outsider_screen(), False
-
-        if existing and existing.display_name and existing.display_name != display:
-            self.repo.add_name_variant(uid, existing.display_name)
-
-        # привязка PENDING-записи по username (добавлен админом заранее)
+        # привязка PENDING-записи по username (добавлена админом заранее):
+        # уникальность Telegram-username = подтверждение личности, /start
+        # завершает регистрацию и сразу даёт допуск (действие админа)
         if existing is None and username:
             pending = self.repo.get_member_by_username(username)
             if pending is not None and pending.tg_user_id < 0:
                 bound = self.repo.bind_member(pending, uid, self.clock.now())
                 if bound is not None:
-                    # §26: привязка завершает регистрацию — переводим в ACTIVE
                     self.repo.set_member_state(uid, MembershipState.ACTIVE, self.clock.now())
                     existing = self.repo.get_member(uid)
 
-        member = existing or Member(
-            tg_user_id=uid,
-            display_name=display,
-            username=username,
-            name_variants=[],
-            is_group_member=True,
-            can_dm=True,
-        )
-        if existing is not None and display:
-            # после привязки display_name = имя из Telegram, прежнее — в варианты
-            if existing.display_name and existing.display_name != display:
-                self.repo.add_name_variant(uid, existing.display_name)
-            member = replace(existing, display_name=display, username=username)
+        if existing and existing.display_name and existing.display_name != display:
+            self.repo.add_name_variant(uid, existing.display_name)
+
+        # Состояние новой записи: суперадмин — сразу ACTIVE, посторонний —
+        # PENDING (нужен допуск). upsert не перетирает state существующей записи.
+        if existing is not None:
+            member = Member(
+                tg_user_id=uid,
+                display_name=display,
+                username=username,
+                name_variants=existing.name_variants,
+                is_group_member=existing.is_group_member,
+                can_dm=existing.can_dm,
+                registered_at=existing.registered_at,
+                membership_state=existing.membership_state,
+            )
+        else:
+            # строгий режим (настроен суперадмин): посторонний — PENDING до допуска.
+            # Открытый режим (суперадмин не настроен): допускать некому, регистрация
+            # сразу даёт доступ — прежнее поведение, ничего не ломаем.
+            initial = (
+                MembershipState.ACTIVE
+                if self._is_admin(uid) or not self._gate_enabled()
+                else MembershipState.PENDING
+            )
+            member = Member(
+                tg_user_id=uid,
+                display_name=display,
+                username=username,
+                name_variants=[],
+                is_group_member=True,
+                can_dm=True,
+                membership_state=initial,
+            )
         self.repo.upsert_member(member, self.clock.now())
 
         fresh = self.repo.get_member(uid)
-        state = fresh.membership_state if fresh else MembershipState.ACTIVE
+        state = fresh.membership_state if fresh else MembershipState.PENDING
 
-        if state is MembershipState.PENDING:
-            screen = scr.pending_screen()
-            self.repo.set_ui_state(uid, chat_id, None, {"s": "pending"})
-            return screen, False
+        # суперадмин всегда сохраняет управление, даже при ошибочной конфигурации
+        if self._is_admin(uid) and state is not MembershipState.ACTIVE and fresh is not None:
+            self.repo.set_member_state(uid, MembershipState.ACTIVE, self.clock.now())
+            state = MembershipState.ACTIVE
+
         if state is MembershipState.ARCHIVED:
             screen = scr.archived_screen()
             self.repo.set_ui_state(uid, chat_id, None, {"s": "archived"})
+            return screen, False
+        if state is MembershipState.PENDING and self._gate_enabled():
+            screen = scr.pending_screen()
+            self.repo.set_ui_state(uid, chat_id, None, {"s": "pending"})
+            return screen, False
+        if not self.is_admitted(uid):
+            screen = scr.pending_screen()
+            self.repo.set_ui_state(uid, chat_id, None, {"s": "pending"})
             return screen, False
 
         # ACTIVE: очередь экранов; НОВЫЙ пользователь — welcome (первый контакт:
@@ -420,6 +485,7 @@ class UIController:
         self.repo.set_ui_state(uid, chat_id, None, {"s": "welcome"})
         return screen, False
 
+
     # ==== callback (K-инварианты) ====
     async def handle_callback(
         self,
@@ -435,6 +501,31 @@ class UIController:
         state: dict = {"s": "main"}
         alert: str | None = None
         dm: list[tuple[int, str]] = []
+
+        # P0-авторизация: рабочие кнопки доступны только допущенным. Посторонний
+        # (в т.ч. с валидным форматом callback) не получает ни данных, ни мутаций:
+        # ему показывается его текущий экран (ожидание допуска/архив).
+        if not self.is_admitted(user_id):
+            try:
+                parsed_early = decode_cb(data)
+            except CallbackParseError:
+                parsed_early = {}
+            m_early = self.repo.get_member(user_id)
+            blocked = (
+                scr.archived_screen()
+                if m_early is not None
+                and m_early.membership_state is MembershipState.ARCHIVED
+                else scr.pending_screen()
+            )
+            res.alert = (
+                "Нет прав администратора" if "admin" in parsed_early else "Нет доступа"
+            )
+            res.screen = blocked
+            await self._apply_screen(
+                user_id, chat_id, blocked, {"s": "pending"}, main_message_id=message_id
+            )
+            await self._answer_cq(callback_query_id, res.alert)
+            return res
 
         # K01/K02: callback принимается только от АКТУАЛЬНОГО сообщения.
         # Исключения — rf (перерисовка) и навигация по экранам без мутаций.
@@ -513,6 +604,12 @@ class UIController:
             return self._help(user_id)
         if s in ("nme", "name"):
             return self._name(user_id)
+        if s == "admin":
+            return self._admin_page(user_id, int(st.get("page", 0) or 0))[:2]
+        if s == "pending_list":
+            return self._pending_page(user_id, int(st.get("page", 0) or 0))[:2]
+        if s == "archive":
+            return self._archive_page(user_id, int(st.get("page", 0) or 0))[:2]
         return self._main(user_id)
 
     # ==== ответ на callback_query (дедуп по id; истёкший — не сбой) ====
@@ -562,6 +659,10 @@ class UIController:
             return scr2, state, alert
         if act == "d":  # экран добавления
             return scr.add_member_screen(), {"s": "add_member"}, None
+        if act == "w":  # список ожидающих допуска
+            return self._pending_page(user_id, int(arg or 0))
+        if act == "y":  # допустить участника (PENDING -> ACTIVE)
+            return await self._admin_admit(user_id, int(arg or 0))
         if act == "l":  # архив
             return self._archive_page(user_id, 0)
         if act == "g":  # страница архива
@@ -574,17 +675,42 @@ class UIController:
         """roster-функции — обычные async: честный await без блокировки event loop."""
         return await fn(self.repo, self.clock, user_id)
 
+    async def _admin_admit(self, user_id: int, target: int) -> tuple[Screen, dict, str | None]:
+        """Допуск участника: PENDING -> ACTIVE (единственный путь к рабочим функциям).
+
+        Допускать можно только зарегистрировавшихся (реальный Telegram id);
+        суперадмин и уже активный участник повторно не «допускаются» — это
+        защита от искусственного расширения доступа (M-контракт).
+        """
+        if target == user_id or target == self.admin_id:
+            return self._pending_page(user_id, 0)[0:2] + ("Администратор уже имеет доступ",)
+        member = self.repo.get_member(target)
+        if member is None or member.tg_user_id < 0:
+            return self._pending_page(user_id, 0)[0:2] + ("Участник ещё не зарегистрировался",)
+        if member.membership_state is MembershipState.ARCHIVED:
+            return self._pending_page(user_id, 0)[0:2] + (
+                "Запись в архиве: сначала восстановите",
+            )
+        if member.membership_state is not MembershipState.PENDING:
+            return self._pending_page(user_id, 0)[0:2] + ("Этот участник уже активен",)
+        ok = await self._run_roster(admit_member, target)
+        alert = "✅ Допуск выдан" if ok else "Не получилось допустить"
+        screen, state, _ = self._pending_page(user_id, 0)
+        return screen, state, alert
+
     def _admin_page(self, user_id: int, page: int) -> tuple[Screen, dict, str | None]:
         members = list_for_admin(self.repo)
         active_count = len(members)
-        pending_count = sum(
-            1 for m in self.repo.list_members() if m.membership_state is MembershipState.PENDING
-        )
-        summary = f"Активных: {active_count}" + (
-            f" · Ожидают: {pending_count}" if pending_count else ""
-        )
-        screen = scr.admin_screen(members, page, summary)
+        pending = list_pending_registered(self.repo)
+        summary = f"Активных: {active_count}" + (f" · Ожидают: {len(pending)}" if pending else "")
+        screen = scr.admin_screen(members, page, summary, pending_count=len(pending))
         return screen, {"s": "admin", "page": page}, None
+
+    def _pending_page(self, user_id: int, page: int) -> tuple[Screen, dict, str | None]:
+        """UI-13b: список зарегистрировавшихся и ожидающих допуска (PENDING)."""
+        members = list_pending_registered(self.repo)
+        screen = scr.pending_list_screen(members, page)
+        return screen, {"s": "pending_list", "page": page}, None
 
     def _archive_page(self, user_id: int, page: int) -> tuple[Screen, dict, str | None]:
         members = list_archived(self.repo)
@@ -891,6 +1017,9 @@ class UIController:
     ) -> TextResult:
         st = self.repo.get_ui_state(user_id).get("screen") or {}
         s = st.get("s")
+        # P0-авторизация: текстовый ввод принимается только от допущенных.
+        if not self.is_admitted(user_id):
+            return TextResult(consumed=False)
         # ARCHIVED: все действия недоступны (§27), текст не потребляем
         actor = self.repo.get_member(user_id)
         if actor is not None and actor.membership_state is MembershipState.ARCHIVED:

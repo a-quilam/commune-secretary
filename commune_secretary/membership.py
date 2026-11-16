@@ -14,6 +14,7 @@ __all__ = [
     "can_receive_polls",
     "can_be_assignee",
     "is_synthetic_id",
+    "is_admitted",
     "normalize_username",
 ]
 
@@ -40,3 +41,25 @@ def can_be_assignee(state: MembershipState) -> bool:
 def is_synthetic_id(tg_user_id: int) -> bool:
     """Синтетический отрицательный id PENDING-записи (create_pending_member)."""
     return tg_user_id < 0
+
+
+def is_admitted(member: object | None, admin_id: int | None = None) -> bool:
+    """ЕДИНЫЙ источник допуска к рабочим функциям бота (P0-авторизация).
+
+    Допущен, если запись существует с реальным Telegram ID и либо имеет
+    membership_state == ACTIVE (добавлен суперадмином через меню), либо это
+    сам суперадмин (admin_id): суперадмин сохраняет управление даже при
+    ошибочной конфигурации/состоянии своей записи.
+
+    Регистрация сама по себе допуска НЕ даёт: PENDING/ARCHIVED и синтетические
+    записи отсекаются. Проверяется числовой Telegram ID (tg_user_id), не username.
+    """
+    if member is None:
+        return False
+    uid = getattr(member, "tg_user_id", None)
+    if uid is None or uid < 0:
+        return False
+    if admin_id is not None and uid == admin_id:
+        return True
+    return getattr(member, "membership_state", None) is MembershipState.ACTIVE
+

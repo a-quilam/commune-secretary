@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from dataclasses import dataclass, field
 
@@ -93,6 +94,11 @@ class App:
             log.error("get_me не удался: %s", exc)
         await self._restore_ui_screens()
         await self.handle_scheduled(self.clock.now())
+        # незавершённые обновления очереди (приняты до падения) — обработать снова
+        try:
+            self._resume_pending_updates()
+        except Exception:
+            log.exception("возобновление очереди updates не удалось")
         log.info("recovery завершён: bot_id=%s", self.bot_id)
 
     async def _restore_ui_screens(self) -> None:
@@ -209,23 +215,51 @@ class App:
     def _purge_old_sessions(self) -> None:
         if self.settings.test_only:
             return  # ручная проверка: ничего не чистим
+        # ограничение роста журналов: очередь updates и обработанные callbacks
+        # не могут расти бесконечно (события Telegram за десятки недель)
+        try:
+            self.repo.purge_done_updates()
+            self.repo.purge_processed_callbacks()
+            self.repo.purge_processed_updates()
+        except Exception:
+            log.exception("очистка журналов очереди не удалась")
         s = self.repo.active_regular_session()
         if s is None:
             return
         # чистим только когда начался новый цикл (старая сессия закрыта)
         self.flow.purge_finished_sessions(s.id)
 
-    # ==== updates ====
+    # ==== updates: надёжная очередь (at-least-once, идемпотентные эффекты) ====
+    MAX_UPDATE_ATTEMPTS = 5  # защита от бесконечного повтора некорректного события
+    MAX_UPDATE_PAYLOAD = 262144  # 256 KiB: разумный предел размера update (DoS)
+
     async def handle_update(self, update: dict) -> None:
+        """Обработать ОДНО обновление из устойчивой очереди.
+
+        Строка очереди уже сохранена (enqueue_update) ДО продвижения offset.
+        Здесь: применить эффекты (идемпотентно через repo.claim_update/версии),
+        отметить 'done' при успехе, 'pending'/'dead' при сбое. Сбой одного
+        обновления не останавливает остальные.
+        """
         update_id = update.get("update_id")
+        if update_id is None:
+            await self._dispatch(update)
+            return
+        row = self.repo.get_update_row(int(update_id))
+        if row is not None and row["status"] == "done":
+            return  # уже полностью обработано: повторная доставка не меняет состояние
         try:
             await self._dispatch(update)
         except Exception:
-            log.exception("сбой обработки update %s", update.get("update_id"))
-            if update_id is not None:
-                # обработка не удалась: снимаем claim, чтобы update не потерялся
-                # (Telegram/poller повторит; идемпотентность эффектов — в репо)
+            log.exception("сбой обработки update %s", update_id)
+            # эффект не применён: снимаем claim (если ставился) и помечаем попытку
+            with contextlib.suppress(Exception):
                 self.repo.unclaim_update(update_id)
+            status = self.repo.fail_update(update_id, "обработка не удалась", self.MAX_UPDATE_ATTEMPTS)
+            if status == "dead":
+                log.error("update %s помечен dead (исчерпаны попытки)", update_id)
+            return
+        self.repo.finish_update(update_id)
 
     @staticmethod
     def _update_user_key(update: dict) -> int:
@@ -246,9 +280,53 @@ class App:
                 return int(chat["id"])
         return 0
 
-    async def handle_update_nowait(self, update: dict) -> None:
-        """Не блокировать polling: обработка — задачей; задачи ОДНОГО пользователя
-        строго последовательны (его экраны/вопросы консистентны), разных — параллельны."""
+    def _enqueue(self, update: dict) -> tuple[bool, bool]:
+        """Сохранить update в SQLite ДО продвижения Telegram offset.
+
+        Возвращает (durable, is_new):
+        - durable=True — событие гарантированно лежит в очереди (новое или
+          уже сохранённое ранее): offset можно продвигать;
+        - is_new=False при durable=True — повтор сервера (строка уже была):
+          обрабатывать заново не нужно, но и offset продвигать безопасно;
+        - durable=False — событие отвергнуто (нет update_id или превышен
+          предел размера): offset НЕ продвигается, событие будет доставлено
+          снова, пока не будет принято.
+        """
+        update_id = update.get("update_id")
+        if update_id is None:
+            return False, False
+        try:
+            payload = json.dumps(update, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            payload = ""
+        if len(payload.encode("utf-8", "ignore")) > self.MAX_UPDATE_PAYLOAD:
+            log.error("update %s отвергнут: превышен предел размера", update_id)
+            self.repo.log("update_oversized", f"update_id={update_id}")
+            return False, False
+        is_new = self.repo.enqueue_update(int(update_id), payload)
+        return True, is_new
+
+    async def handle_update_nowait(self, update: dict) -> bool:
+        """Сохранить update и запустить его обработку задачей, не блокируя polling.
+
+        Порядок гарантий: сначала запись в БД (durable), затем — задача.
+        Задачи ОДНОГО пользователя строго последовательны (его экраны/вопросы
+        консистентны), разных — параллельны. Обработка идёт из очереди, поэтому
+        падение процесса между приёмом и обработкой не теряет update (догон —
+        см. _resume_pending_updates).
+
+        Возвращает True, если событие принято (durable) — Poller может двигать
+        offset; False — событие отвергнуто и должно прийти повторно.
+        """
+        durable, is_new = self._enqueue(update)
+        if not durable:
+            return False  # отвергнуто: offset не продвигаем
+        if is_new:
+            self._schedule_update(update)
+        return True
+
+    def _schedule_update(self, update: dict) -> None:
+        """Поставить задачу обработки с сохранением порядка одного пользователя."""
         key = self._update_user_key(update)
         prev = self._chains.get(key)
 
@@ -273,6 +351,37 @@ class App:
                 del self._chains[key]
 
         task.add_done_callback(_cleanup)
+
+    def _resume_pending_updates(self) -> int:
+        """После рестарта заново обработать незавершённые обновления очереди.
+
+        Идемпотентность эффектов обеспечивается claim_update/версиями. Строка
+        в статусе 'pending' означает, что эффекты НЕ подтверждены: возможный
+        claim мог остаться от процесса, убитого между claim_update и эффектом
+        (kill -9). Такой устаревший claim снимается ПЕРЕД повтором — иначе
+        повторный запуск молча пропустил бы обновление, потеряв событие.
+        Обновление, чьи эффекты действительно применились, имеет статус
+        'done' и повторно не выбирается.
+        """
+        rows = self.repo.list_pending_updates()
+        n = 0
+        for row in rows:
+            try:
+                update = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                self.repo.fail_update(
+                    int(row["update_id"]), "некорректный payload", self.MAX_UPDATE_ATTEMPTS
+                )
+                continue
+            with contextlib.suppress(Exception):
+                self.repo.unclaim_update(int(row["update_id"]))  # устаревший claim -> повтор
+            self._schedule_update(update)
+            n += 1
+        if n:
+            log.info("возобновлена обработка %d незавершённых updates", n)
+            self.repo.log("updates_resumed", f"count={n}")
+        return n
+
 
     async def drain(self, timeout: float | None = None) -> None:
         """Дождаться завершения задач обработки updates И фоновых анализов.
@@ -492,6 +601,15 @@ class App:
         # (контроллер и App отвечают через общий набор — ровно один answer);
         # новый update с тем же id отвечает заново, повтор той же обработки — нет
         self._answered_cqs.discard(cq_id or "")
+        # ДОЛГОВЕЧНАЯ дедупликация нажатия (processed_callbacks, переживает
+        # рестарт): повторная доставка того же callback_query.id НЕ применяет
+        # эффекты и НЕ отвечает заново (answerCallbackQuery для старого query
+        # даёт ошибку «query is too old»). Ключ — id нажатия: Telegram выдаёт
+        # новый id на каждое реальное нажатие, поэтому повтор = та же кнопка.
+        if not self.repo.claim_callback(cq_id):
+            self._answered_cqs.add(cq_id or "")
+            self.repo.log("callback_duplicate", f"callback_id={cq_id} user={user_id} data={data}")
+            return
         try:
             decode_cb(data)
         except ValueError:

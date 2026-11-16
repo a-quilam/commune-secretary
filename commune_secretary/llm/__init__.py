@@ -6,7 +6,6 @@ from .base import (
     LLMClient,
     LLMError,
     MemberRef,
-    PickCategoryResult,
 )
 from .mock import MockLLM
 
@@ -17,5 +16,4 @@ __all__ = [
     "LLMError",
     "MemberRef",
     "MockLLM",
-    "PickCategoryResult",
 ]

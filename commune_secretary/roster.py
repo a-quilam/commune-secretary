@@ -113,3 +113,32 @@ def list_archived(repo) -> list[Member]:
         repo.list_members(MembershipState.ARCHIVED),
         key=_by_username_key,
     )
+
+
+def list_pending_registered(repo) -> list[Member]:
+    """PENDING-участники с РЕАЛЬНЫМ Telegram ID: прошли /start, ждут допуска.
+
+    Только такие записи может допустить суперадмин (синтетические PENDING,
+    добавленные по username, допускаются автоматически при /start по username).
+    Сортировка — по отображаемому имени.
+    """
+    return sorted(
+        (m for m in repo.list_members(MembershipState.PENDING) if not is_synthetic_id(m.tg_user_id)),
+        key=lambda m: (m.display_name or "").lower(),
+    )
+
+
+async def admit_member(repo, clock, user_id: int) -> bool:
+    """Допуск участника суперадмином: PENDING → ACTIVE (единственный путь к допуску).
+
+    Отказ/невозможность (нет записи, синтетический id, состояние не PENDING —
+    в том числе ACTIVE и ARCHIVED) — False. Перевод из архива — только явное
+    действие «восстановить» (restore_member), не допуск.
+    """
+    if user_id <= 0 or is_synthetic_id(user_id):
+        return False
+    member = repo.get_member(user_id)
+    if member is None or member.membership_state is not MembershipState.PENDING:
+        return False
+    repo.set_member_state(user_id, MembershipState.ACTIVE, clock.now())
+    return True

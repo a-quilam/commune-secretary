@@ -24,7 +24,7 @@ from .domain import (
     Status,
 )
 from .llm.base import LLMClient, LLMError, members_to_refs
-from .storage import Repo, iso, parse_iso, snapshot_questions
+from .storage import Repo, iso, snapshot_questions
 
 log = logging.getLogger("secretary.scheduler")
 
@@ -40,13 +40,10 @@ NO_PROTOCOL_TEXT = (
     "Протокол собрания не поступил — вопросов нет, ничего не рассылаю. "
     "Присылайте протокол после следующего собрания, сессия начнётся заново."
 )
-# Автоматические повторы отказавшего анализа: строго ограничены и разнесены
-# во времени (никогда не «на каждый тик»). После исчерпания попыток — явная
-# диагностика в целевой топик; дальнейший повтор только по явному событию
-# (новый/исправленный протокол) или вручную (/test_start). Одна неудача НЕ
-# отключает недельный опрос молча: попытки продолжаются в окне до дедлайна.
-ANALYSIS_MAX_AUTO_RETRIES = 2
-ANALYSIS_RETRY_DELAY = timedelta(hours=1)
+# Окно анализа (вт 12:00 МСК + ANALYSIS_WINDOW_MIN) задаётся в clock.compute_cycle.
+# Ровно ОДНА попытка анализа на недельную сессию: отметка о потраченной
+# попытке пишется в SQLite ДО сетевого вызова (см. run_analysis) и после
+# сбоя/тайм-аута/SIGKILL/перезапуска модель автоматически не вызывается снова.
 ANALYSIS_FAILED_TEXT = (
     "⚠️ Протокол получен, но анализ не завершён: вопросы не созданы, личные "
     "опросы не рассылались. Исходный протокол сохранён без изменений. Повтор "
@@ -127,12 +124,20 @@ class SessionFlow:
             need_analysis = now >= bounds.analysis_at and not corpus.is_empty
             if need_analysis and not session.analysis_done:
                 if (session.llm_mode or "") == "analysis_failed":
-                    # Отказ LLM: тик НЕ повторяет анализ «на каждый тик».
-                    # Автоматических повторов не больше ANALYSIS_MAX_AUTO_RETRIES,
-                    # с паузой ANALYSIS_RETRY_DELAY; после исчерпания — явная
-                    # диагностика в целевой топик (outbox), повтор только по
-                    # явному событию (новый протокол) или вручную.
-                    await self._retry_failed_analysis(session, now)
+                    # Отказ LLM: автоматических повторов НЕТ. Тик только
+                    # выставляет явную диагностику в целевой топик (outbox);
+                    # модель автоматически больше не вызывается — ни на
+                    # следующих тиках, ни после перезапуска. Повтор возможен
+                    # лишь по явному событию (новый/исправленный протокол) или
+                    # вручную (/test_start).
+                    await self._notify_analysis_failed(session)
+                    return
+                if bounds.analysis_window_end <= now:
+                    # Окно анализа (вт 12:00 + ANALYSIS_WINDOW) прошло, а
+                    # попытки не было (например, бот поднялся позже): догонять
+                    # и вызывать модель в другие часы ЗАПРЕЩЕНО. Явная
+                    # диагностика; корпус остаётся в БД.
+                    await self._notify_analysis_failed(session)
                     return
                 await self.run_analysis(session, now)
                 return
@@ -147,53 +152,6 @@ class SessionFlow:
             await self._retry_polls(session)
             await self._retry_whois_delivery(session)
             await self._send_personal_reminder(session, now, bounds)
-
-    # ==== отказ анализа: ограниченные повторы и диагностика ====
-    def _analysis_retry_state(self, session_id: int) -> tuple[int, datetime | None]:
-        """(число автоповторов, время последней попытки) — в meta (переживёт рестарт)."""
-        count_raw = self.repo.meta_get(f"analysis_retries:{session_id}") or "0"
-        try:
-            count = int(count_raw)
-        except ValueError:
-            count = 0
-        return count, parse_iso(self.repo.meta_get(f"analysis_retry_at:{session_id}"))
-
-    def _reset_analysis_retry(self, session_id: int) -> None:
-        """Сброс бюджета автоповторов: новый/исправленный протокол — новый шанс."""
-        with self.repo.tx() as c:
-            c.execute(
-                "DELETE FROM meta WHERE key IN (?,?) OR key LIKE ?",
-                (
-                    f"analysis_retries:{session_id}",
-                    f"analysis_retry_at:{session_id}",
-                    f"analysis_failed_notified:{session_id}:%",
-                ),
-            )
-
-    async def _retry_failed_analysis(self, session: Session, now: datetime) -> None:
-        """Автоповтор отказавшего анализа — строго ограничен и разнесён во времени.
-
-        Одна неудача LLM не отключает недельный опрос: в окне до дедлайна
-        планировщик делает не более ANALYSIS_MAX_AUTO_RETRIES повторов, каждый
-        не чаще ANALYSIS_RETRY_DELAY после предыдущего. «На каждый тик» не
-        повторяем. Исчерпав бюджет — явная диагностика в целевой топик (outbox);
-        дальше повтор только по явному событию (новый протокол) или вручную.
-        """
-        count, last_at = self._analysis_retry_state(session.id)
-        if count >= ANALYSIS_MAX_AUTO_RETRIES:
-            await self._notify_analysis_failed(session)
-            return
-        if last_at is not None and now < last_at + ANALYSIS_RETRY_DELAY:
-            return
-        self.repo.meta_set(f"analysis_retries:{session.id}", str(count + 1))
-        self.repo.meta_set(f"analysis_retry_at:{session.id}", iso(now) or "")
-        self.repo.log(
-            "analysis_retry", f"session={session.id} attempt={count + 1} error=auto"
-        )
-        try:
-            await self.run_analysis(session, now)
-        except LLMError:
-            return  # отказ уже зажурналирован run_analysis; следующая попытка — по таймеру
 
     async def _notify_analysis_failed(
         self, session: Session, text: str = ANALYSIS_FAILED_TEXT, kind: str = "analysis_failed"
@@ -382,7 +340,7 @@ class SessionFlow:
         return
 
     # ==== анализ недельного корпуса ====
-    async def run_analysis(self, session: Session, now: datetime) -> dict:
+    async def run_analysis(self, session: Session, now: datetime, manual: bool = False) -> dict:
         """Разбор ВСЕГО недельного корпуса -> вопросы -> личные опросы. Один раз.
 
         Устойчив к частичному выполнению: если вопросы вставлены, а состояние
@@ -395,7 +353,11 @@ class SessionFlow:
         остаётся AWAITING_PROTOCOL c llm_mode=analysis_failed, корпус сохранён,
         НИ ОДИН вопрос не создан и ни один опрос не отправлен (валидация
         выполняется ДО вставки, вставка — одной транзакцией).
-        Автоматические повторы ограничены (см. _retry_failed_analysis).
+        Ровно ОДНА попытка автоматического анализа на недельную сессию: отметка
+        о потраченной попытке пишется в SQLite ДО сетевого вызова, поэтому
+        сбой/тайм-аут/SIGKILL/перезапуск НЕ приводят к повторному вызову модели.
+        Повтор возможен лишь вручную (manual=True, /test_start) либо по явному
+        событию; automatic-вызовов больше одного не бывает.
         Схема ответа, границы вопросов и их семантика — полностью на стороне
         модели; никакого программного разбиения текста здесь нет.
         """
@@ -408,12 +370,21 @@ class SessionFlow:
         text = corpus.source_text
         if not text.strip():
             return {"created": 0, "skipped": "empty"}
+        if not manual and self._analysis_attempt_spent(session.id):
+            # Автоматическая попытка уже была потрачена (в т.ч. процесс убит
+            # после отправки запроса): второй раз модель НЕ вызываем.
+            self.repo.log("analysis_attempt_suppressed", f"session={session.id}")
+            return {"created": 0, "skipped": "attempt_spent"}
 
         # D02/D05: закрытый список — refs для LLM и матчинг строятся только
         # по ACTIVE-участникам (PENDING/ARCHIVED и синтетические id исключены).
         members = self.repo.list_active_members()
         refs = members_to_refs(members)
         llm_mode = self.llm.mode
+        # АТОМАРНАЯ отметка ДО сетевого вызова: после сбоя/тайм-аута/SIGKILL
+        # попытка считается потраченной и повторный автоматический вызов
+        # невозможен, даже если процесс умер до фиксации отказа.
+        self._mark_analysis_attempt(session.id, now)
         try:
             # Модели уходит ВЕСЬ корпус одним вызовом (с границами и метаданными
             # сообщений); цитаты проверяются на дословность по исходному тексту.
@@ -488,7 +459,7 @@ class SessionFlow:
         # правка/новое сообщение после анализа сдвинули бы нумерацию блоков и
         # статусы приклеились бы к чужим пунктам.
         self.repo.meta_set(f"corpus_snapshot:{session.id}", json.dumps(corpus.to_snapshot(), ensure_ascii=False))
-        self._reset_analysis_retry(session.id)  # успех: бюджет повторов больше не нужен
+        self._clear_analysis_failure(session.id)  # успех: диагностика/отметка попытки больше не нужны
         # аудит: из каких сообщений собран проанализированный текст (весь корпус)
         self.repo.log(
             "analysis_corpus",
@@ -502,8 +473,8 @@ class SessionFlow:
         fresh = self.repo.get_session(session.id) or session
         # D15: анализ выполняется ровно один раз на сессию (analysis_done) —
         # повторные тики/перезапуски сюда не возвращаются. При отказе LLM
-        # success не фиксируется (llm_mode=analysis_failed) — повтор ограничен
-        # (см. _retry_failed_analysis) или выполняется по явному событию.
+        # success не фиксируется (llm_mode=analysis_failed), а потраченная
+        # попытка записана ДО вызова: автоматического повтора нет.
         await self._after_analysis(fresh, now)
         return {"created": created, "model": result.model, "llm_mode": llm_mode}
 
@@ -573,12 +544,42 @@ class SessionFlow:
             )
         return items
 
+    def _analysis_attempt_spent(self, session_id: int) -> bool:
+        """Автоматическая попытка анализа уже потрачена? (переживает рестарт)."""
+        return (self.repo.meta_get(f"analysis_attempt:{session_id}") or "") != ""
+
+    def _mark_analysis_attempt(self, session_id: int, now: datetime) -> None:
+        """Атомарно отметить потраченную попытку ДО сетевого вызова LLM.
+
+        Именно это делает запрет повторов реальным: если процесс убит (SIGKILL)
+        между отправкой запроса и сохранением отказа, отметка уже в SQLite и
+        повторный автоматический вызов невозможен. Вставка идемпотентна
+        (ON CONFLICT DO NOTHING): первый вызов фиксируется, повтор — нет.
+        """
+        with self.repo.tx() as c:
+            c.execute(
+                "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+                (f"analysis_attempt:{session_id}", iso(now) or ""),
+            )
+
+    def _clear_analysis_failure(self, session_id: int) -> None:
+        """Сброс отметок отказа/попытки/диагностики при успехе или новом протоколе."""
+        with self.repo.tx() as c:
+            c.execute(
+                "DELETE FROM meta WHERE key IN (?,?) OR key LIKE ?",
+                (
+                    f"analysis_attempt:{session_id}",
+                    f"analysis_failed_at:{session_id}",
+                    f"analysis_failed_notified:{session_id}:%",
+                ),
+            )
+
     def _mark_analysis_failed(self, session: Session, exc: LLMError, now: datetime) -> None:
         """Честный отказ: протокол сохранён, успех не зафиксирован, опросов нет.
 
-        llm_mode и время попытки записываются ОДНОЙ транзакцией: сбой между ними
-        не оставит «флаг без времени» — иначе после рестарта планировщик сделал
-        бы немедленный автоповтор, минуя паузу ANALYSIS_RETRY_DELAY.
+        llm_mode и время попытки записываются ОДНОЙ транзакцией. Отметка о
+        потраченной попытке (analysis_attempt) уже стоит с ДО вызова — отказ её
+        только фиксирует; автоматических повторов после неё нет.
         """
         with self.repo.tx() as c:
             c.execute(
@@ -587,7 +588,7 @@ class SessionFlow:
             c.execute(
                 "INSERT INTO meta(key,value) VALUES(?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (f"analysis_retry_at:{session.id}", iso(now) or ""),
+                (f"analysis_failed_at:{session.id}", iso(now) or ""),
             )
         self.repo.log(
             "analysis_failed",
@@ -1128,11 +1129,12 @@ class SessionFlow:
                 c.execute("DELETE FROM snapshots WHERE session_id=?", (sid,))
                 c.execute("DELETE FROM outbox WHERE session_id=?", (sid,))
                 c.execute(
-                    "DELETE FROM meta WHERE key IN (?,?,?) OR key LIKE ?",
+                    "DELETE FROM meta WHERE key IN (?,?,?,?) OR key LIKE ?",
                     (
                         f"corpus_snapshot:{sid}",
-                        f"analysis_retries:{sid}",
-                        f"analysis_retry_at:{sid}",
+                        f"analysis_attempt:{sid}",
+                        f"analysis_failed_at:{sid}",
+                        f"analysis_running:{sid}",
                         f"analysis_failed_notified:{sid}:%",
                     ),
                 )
@@ -1232,7 +1234,7 @@ class SessionFlow:
         self._set_analysis_running(session_id, True)
         try:
             try:
-                result = await self.run_analysis(session, now)
+                result = await self.run_analysis(session, now, manual=True)
                 created = result.get("created", 0)
                 model = result.get("model", "?")
                 text = (

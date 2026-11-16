@@ -170,14 +170,14 @@ class UIController:
         return self.admin_id is not None and user_id == self.admin_id
 
     def _gate_enabled(self) -> bool:
-        """P0-допуск включён, если настроен суперадмин (или явный admin_gate).
+        """P0-допуск ВСЕГДА включён: саморегистрация не даёт рабочего доступа.
 
-        Без настроенного суперадмина допускать участников некому: бот не может
-        выдать доступ, поэтому работает в прежнем открытом режиме
-        (регистрация = допуск). С настроенным SECRETARY_ADMIN_USER_ID работает
-        строгий контракт: PENDING до явного допуска суперадмином.
+        Открытого режима без суперадмина больше нет. Даже если суперадмин не
+        настроен, новый участник остаётся PENDING и не получает рабочие функции
+        (допускать его некому). Рабочая служба без SECRETARY_ADMIN_USER_ID вообще
+        не запускается — см. app.main: старт завершается понятной ошибкой.
         """
-        return self.admin_id is not None or bool(self.admin_gate)
+        return True
 
     def is_admitted(self, user_id: int | None) -> bool:
         """ЕДИНЫЙ допуск к рабочим функциям (P0): числовой id, ACTIVE или суперадмин.
@@ -193,8 +193,6 @@ class UIController:
             return False
         if m.membership_state is MembershipState.ARCHIVED:
             return False  # архивный не допускается никогда (ни при каком режиме)
-        if not self._gate_enabled():
-            return True  # открытый режим: суперадмин не настроен
         return is_admitted(m, self.admin_id)
 
     def admitted_ids(self) -> set[int]:
@@ -411,12 +409,12 @@ class UIController:
                 membership_state=existing.membership_state,
             )
         else:
-            # строгий режим (настроен суперадмин): посторонний — PENDING до допуска.
-            # Открытый режим (суперадмин не настроен): допускать некому, регистрация
-            # сразу даёт доступ — прежнее поведение, ничего не ломаем.
+            # строгий режим: посторонний — PENDING до допуска суперадмином.
+            # Открытого режима (регистрация = доступ) больше нет: даже без
+            # настроенного суперадмина новый участник остаётся PENDING.
             initial = (
                 MembershipState.ACTIVE
-                if self._is_admin(uid) or not self._gate_enabled()
+                if self._is_admin(uid)
                 else MembershipState.PENDING
             )
             member = Member(

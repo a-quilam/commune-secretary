@@ -242,28 +242,27 @@ async def test_a08_tue_1200_without_protocol_no_questions(tmp_path):
     assert session.analysis_done is False
 
 
-async def test_a09_late_protocol_tue_1500_shortened_cycle(tmp_path):
-    """Поздний протокол вт 15:00 (после 12:00): анализ на ближайшем тике.
+async def test_a09_late_protocol_outside_window_no_analysis(tmp_path):
+    """Поздний протокол вт 15:00 (вне окна анализа): догоняющего анализа НЕТ.
 
-    Немедленного анализа по сообщению нет (архитектура корпуса): сообщение
-    сохраняется, а анализ выполняется на следующем тике планировщика (всё ещё
-    после 12:00, окно до дедлайна), один вызов LLM на весь недельный корпус.
+    Единственная попытка анализа допустима только в узком окне вокруг вт 12:00.
+    Протокол, пришедший позже, сохраняется в корпус, но модель автоматически
+    не вызывается — сессия идёт к дедлайну с явной диагностикой.
     """
     app, repo, clock, api, sid = await start_session(tmp_path, with_protocol=False)
-    clock.set(msk(2026, 1, 13, 15, 0))  # вт 15:00 (после 12:00)
+    clock.set(msk(2026, 1, 13, 15, 0))  # вт 15:00 (вне окна анализа)
     await push_group_message(app, PROTOCOL, message_id=160)
-    # сообщение сохранено в корпус, вопросов пока нет (анализ — по тику)
+    # сообщение сохранено в корпус, вопросов пока нет (анализ — только в окне)
     assert len(repo.list_protocol_messages(sid)) == 1, "сообщение сохранено"
-    assert repo.list_questions(sid) == [], "немедленного LLM-анализа нет"
-    await app.handle_scheduled(clock.now())  # тик после 12:00 анализирует корпус
-    questions = repo.list_questions(sid)
-    assert len(questions) == 5, "анализ корпуса должен создать вопросы"
+    assert repo.list_questions(sid) == []
+    await app.handle_scheduled(clock.now())  # тик вне окна: анализ НЕ запускается
+    assert repo.list_questions(sid) == [], "вне окна анализ не выполняется"
     session = repo.get_session(sid)
-    assert session.state is SessionState.COLLECTING
-    assert session.analysis_done is True
-    # повторный tick не дублирует вопросы
+    assert session.state is SessionState.AWAITING_PROTOCOL
+    assert session.analysis_done is False, "догоняющего анализа нет"
+    # повторный tick тоже не запускает модель
     await app.handle_scheduled(clock.now())
-    assert len(repo.list_questions(sid)) == 5
+    assert repo.list_questions(sid) == []
 
 
 async def test_a10_tue_2129_still_collecting_not_closed(tmp_path):

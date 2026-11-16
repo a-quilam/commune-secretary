@@ -22,7 +22,9 @@ def make_private_app(
 ) -> tuple[App, Repo, FakeClock, FakeApi]:
     from tests.test_f_scenarios import make_app
 
-    app, repo, clock, api = make_app(tmp_path, now or msk(2026, 1, 13, 12, 0, 5), llm=llm)
+    app, repo, clock, api = make_app(
+        tmp_path, now or msk(2026, 1, 13, 12, 0, 5), llm=llm, admin_user_id=USER
+    )
     return app, repo, clock, api
 
 

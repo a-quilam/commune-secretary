@@ -47,11 +47,12 @@ async def prime(api: FakeApi, chat: int = CHAT) -> int:
 
 async def test_start_creates_single_ui_state(tmp_repo, clock, api):
     ctrl = make_ctrl(tmp_repo, clock, api)
+    # P0: саморегистрация рабочего доступа НЕ даёт — посторонний остаётся PENDING
     screen, is_main = await ctrl.handle_start(
         {"id": UID, "first_name": "Ян", "last_name": "Иванов", "username": "yan"}, CHAT
     )
-    assert "Ты зарегистрирован" in screen.text
-    assert "Ян Иванов" in screen.text
+    assert "не завершена" in screen.text or "нет доступа" in screen.text
+    assert is_main is False
     rows = tmp_repo.conn.execute("SELECT * FROM ui_state WHERE user_id=?", (UID,)).fetchall()
     assert len(rows) == 1
     # Отправкой занимается app._send_screen, а не контроллер: message_id здесь
@@ -61,6 +62,9 @@ async def test_start_creates_single_ui_state(tmp_repo, clock, api):
     m = tmp_repo.get_member(UID)
     assert m.display_name == "Ян Иванов"
     assert m.username == "yan"
+    from commune_secretary.domain import MembershipState
+
+    assert m.membership_state is MembershipState.PENDING, "сам не получает доступ"
     # повторный /start не плодит записей ui_state
     await ctrl.handle_start({"id": UID, "first_name": "Ян", "username": "yan"}, CHAT)
     rows = tmp_repo.conn.execute("SELECT * FROM ui_state WHERE user_id=?", (UID,)).fetchall()
@@ -388,7 +392,8 @@ async def test_all_done_and_reactivated_by_forward(tmp_repo, clock, api):
 
 
 async def test_name_change_flow(tmp_repo, clock, api):
-    ctrl = make_ctrl(tmp_repo, clock, api)
+    # суперадмин допущен сразу (P0): смена имени — рабочая функция
+    ctrl = make_ctrl(tmp_repo, clock, api, admin_id=UID)
     await ctrl.handle_start({"id": UID, "first_name": "Ян", "username": "yan"}, CHAT)
     res = await ctrl.handle_callback(UID, CHAT, 1001, "enme")
     assert "Пришли новое имя" in res.screen.text

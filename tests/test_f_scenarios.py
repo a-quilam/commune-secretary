@@ -38,7 +38,9 @@ PROTOCOL = """ПРОТОКОЛ собрания (вторник)
 """
 
 
-def make_app(tmp_path, now: datetime, llm=None) -> tuple[App, Repo, FakeClock, FakeApi]:
+def make_app(
+    tmp_path, now: datetime, llm=None, admin_user_id: int | None = None
+) -> tuple[App, Repo, FakeClock, FakeApi]:
     clock = FakeClock(now)
     api = FakeApi()
     settings = Settings(
@@ -55,6 +57,7 @@ def make_app(tmp_path, now: datetime, llm=None) -> tuple[App, Repo, FakeClock, F
         use_rich="off",
         live_confirmed=False,
         log_level="ERROR",
+        admin_user_id=admin_user_id,
     )
     repo = Repo(connect(settings.db_path))
     app = App(settings, repo, api, clock, llm or MockLLM())

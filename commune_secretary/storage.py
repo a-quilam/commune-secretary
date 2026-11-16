@@ -63,12 +63,14 @@ CREATE TABLE IF NOT EXISTS update_queue (
     processed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_update_queue_status ON update_queue (status);
--- Долговечная дедупликация callback_query.id: после перезапуска повторный
--- update с тем же id не отвечает на callback второй раз и не дублирует
--- побочные эффекты.
+-- Долговечная дедупликация callback_query.id. Запись НЕ означает успешного
+-- применения действия: пока status='pending' (процесс убит после регистрации,
+-- но до сохранения результата) повторная доставка обрабатывается заново; после
+-- успешного применения статус переводится в 'done' и повтор НЕ меняет состояние.
 CREATE TABLE IF NOT EXISTS processed_callbacks (
     callback_id TEXT PRIMARY KEY,
-    processed_at TEXT NOT NULL
+    processed_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
 );
 CREATE INDEX IF NOT EXISTS idx_processed_callbacks_at ON processed_callbacks (processed_at);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -238,6 +240,7 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("members", "membership_state", "TEXT NOT NULL DEFAULT 'active'"),
     ("sessions", "personal_reminder_sent", "INTEGER NOT NULL DEFAULT 0"),
     ("questions", "name_request_id", "INTEGER"),
+    ("processed_callbacks", "status", "TEXT NOT NULL DEFAULT 'pending'"),
 ]
 
 
@@ -252,6 +255,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
         cols = _table_columns(conn, table)
         if cols and column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            if (table, column) == ("processed_callbacks", "status"):
+                # Старые записи прежней схемы означали лишь «нажатие принято»
+                # (дедуп по факту регистрации), НЕ «действие применено»: при
+                # краше между INSERT и сохранением результата эффект мог быть
+                # потерян. Поэтому помечаем их 'pending' — повторная доставка
+                # безопасна (версия вопроса/ID экрана делают повтор no-op),
+                # а риск «молча потерянного действия» исключён.
+                conn.execute("UPDATE processed_callbacks SET status='pending'")
     conn.commit()
 
 
@@ -380,32 +391,83 @@ class Repo:
             )
             return cur.rowcount
 
-    # ==== идемпотентность callback_query (долговечная) ====
+    # ==== идемпотентность callback_query (долговечная, crash-safe) ====
     def claim_callback(self, callback_id: str | None) -> bool:
-        """True — этот callback_query.id обрабатывается впервые (переживёт рестарт).
+        """Зарегистрировать НАЧАЛО обработки нажатия; True — обрабатывать можно.
 
-        Telegram может доставить update с нажатием кнопки повторно (at-least-once):
-        повторный answerCallbackQuery запрещён (ошибка «query is too old»), а
-        побочные эффекты уже применены версией/статусом вопроса. Поэтому
-        каждая кнопка обрабатывается ровно один раз; None — нет id, считаем новой.
+        Разделение «получено» и «применено» — суть crash-safety:
+        - INSERT со статусом 'pending' фиксирует, что событие принято;
+        - True возвращается, если записи ещё не было ИЛИ предыдущая осталась
+          'pending' (процесс убит после регистрации, но до подтверждения) —
+          такая обработка должна быть ВОССТАНОВЛЕНА, а не отброшена;
+        - False — если запись уже 'done': действие успешно применено, повторная
+          доставка НЕ должна менять состояние второй раз.
+
+        None — нет id нажатия: считаем новой (дедуп невозможен).
         """
         if not callback_id:
             return True
         with self.tx() as c:
-            try:
+            row = c.execute(
+                "SELECT status FROM processed_callbacks WHERE callback_id=?",
+                (callback_id,),
+            ).fetchone()
+            if row is not None and row["status"] == "done":
+                return False
+            if row is None:
                 c.execute(
-                    "INSERT INTO processed_callbacks(callback_id, processed_at) VALUES(?,?)",
+                    "INSERT INTO processed_callbacks(callback_id, processed_at, status) "
+                    "VALUES(?,?, 'pending')",
                     (callback_id, utcnow_iso()),
                 )
-                return True
-            except sqlite3.IntegrityError:
-                return False
+            else:
+                # осталась 'pending' с прошлого запуска — восстановление:
+                # обновляем время, повторное применение разрешено
+                c.execute(
+                    "UPDATE processed_callbacks SET processed_at=? WHERE callback_id=?",
+                    (utcnow_iso(), callback_id),
+                )
+            return True
+
+    def finish_callback(self, callback_id: str | None) -> None:
+        """Отметить нажатие успешно применённым ('done'): повтор не мутирует.
+
+        Вызывается ТОЛЬКО после того, как эффекты действия сохранены (экран,
+        статус вопроса и т.п.). Если процесс умрёт до этого вызова, запись
+        останется 'pending' и обработка будет восстановлена после рестарта.
+        """
+        if not callback_id:
+            return
+        with self.tx() as c:
+            c.execute(
+                "UPDATE processed_callbacks SET status='done', processed_at=? WHERE callback_id=?",
+                (utcnow_iso(), callback_id),
+            )
+
+    def release_callback(self, callback_id: str | None) -> None:
+        """Снять регистрацию нажатия после СБОЯ: ничего не применено, повтор нужен.
+
+        Удаляет запись, чтобы упавшее на середине действие не считалось
+        выполненным и было безопасно повторено (эффекты идемпотентны по версии
+        вопроса/ID экрана).
+        """
+        if not callback_id:
+            return
+        with self.tx() as c:
+            c.execute("DELETE FROM processed_callbacks WHERE callback_id=?", (callback_id,))
 
     def purge_processed_callbacks(self, keep: int = 5000) -> int:
+        """Обрезать журнал нажатий, НЕ трогая незавершённые ('pending').
+
+        Удаляются только 'done' записи (защита от роста данных). 'pending'
+        означает «обработка не подтверждена» (возможное восстановление после
+        краха) — такие записи сохраняются и не вычищаются по возрасту.
+        """
         with self.tx() as c:
             cur = c.execute(
-                "DELETE FROM processed_callbacks WHERE callback_id NOT IN "
-                "(SELECT callback_id FROM processed_callbacks ORDER BY processed_at DESC LIMIT ?)",
+                "DELETE FROM processed_callbacks WHERE status='done' AND callback_id NOT IN "
+                "(SELECT callback_id FROM processed_callbacks WHERE status='done' "
+                " ORDER BY processed_at DESC LIMIT ?)",
                 (keep,),
             )
             return cur.rowcount
@@ -426,6 +488,23 @@ class Repo:
                 (update_id, payload, utcnow_iso()),
             )
             return cur.rowcount > 0
+
+    def record_dead_update(self, update_id: int, reason: str) -> None:
+        """Отвергнуть обновление терминально, БЕЗ хранения полного payload.
+
+        Используется для заведомо неприемлемых событий (слишком большой update):
+        в очереди остаётся только id, статус 'dead' и короткая причина. Такая
+        строка не выбирается list_pending_updates (обработки/повтора нет) и не
+        блокирует последующие события. Идемпотентно: повтор сервера не создаёт
+        вторую запись.
+        """
+        with self.tx() as c:
+            c.execute(
+                "INSERT INTO update_queue(update_id, payload, status, attempts, "
+                "last_error, received_at, processed_at) "
+                "VALUES(?, ?, 'dead', 0, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING",
+                (update_id, "", (reason or "")[:500], utcnow_iso(), utcnow_iso()),
+            )
 
     def get_update_row(self, update_id: int) -> dict | None:
         row = self.conn.execute(

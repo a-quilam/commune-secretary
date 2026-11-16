@@ -25,6 +25,11 @@ REMINDER_WD = 2  # среда
 REMINDER_TIME = (6, 0)  # = start + 8ч (формула в compute_cycle)
 ANALYSIS_WD = 1  # вторник
 ANALYSIS_TIME = (12, 0)  # = end - 9ч30м (формула в compute_cycle)
+# Узкое техническое окно анализа: планировщик тикает раз в минуту, поэтому
+# 5 минут гарантированно накрывают дрейф тика. Единственная попытка анализа
+# за недельную сессию допустима ТОЛЬКО в этом окне (вт 12:00 МСК + 5 мин);
+# догоняющие запуски в другие часы запрещены.
+ANALYSIS_WINDOW_MIN = 5
 DEADLINE_WD = 1
 DEADLINE_TIME = (21, 30)
 
@@ -116,6 +121,7 @@ class CycleBounds:
     reminder_at: datetime  # среда 06:00
     analysis_at: datetime  # следующий вторник 12:00
     deadline: datetime  # следующий вторник 21:30 (= end)
+    analysis_window_end: datetime  # вт 12:00 + ANALYSIS_WINDOW (верхняя граница окна)
 
     def contains(self, now: datetime) -> bool:
         return self.start <= now < self.end
@@ -158,6 +164,7 @@ def compute_cycle(now: datetime, tz_name: str = DEFAULT_TZ) -> CycleBounds:
         reminder_at=reminder.astimezone(UTC),
         analysis_at=analysis.astimezone(UTC),
         deadline=end.astimezone(UTC),
+        analysis_window_end=(analysis + timedelta(minutes=ANALYSIS_WINDOW_MIN)).astimezone(UTC),
     )
 
 

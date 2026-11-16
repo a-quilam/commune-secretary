@@ -12,7 +12,9 @@ S01–S16 — проверки требований харденинга пер�
   сбой on_update НЕ продвигает offset; повторная доставка не дублирует эффекты;
   догон незавершённых updates после рестарта.
 - S15–S16 рост данных: журналы очереди и callbacks не растут бесконечно;
-  oversize-update отвергается и не продвигает offset.
+  oversize-update отвергается, помечается 'dead' и НЕ блокирует последующие.
+- S10/S16/S20 crash-safety callbacks: регистрация нажатия НЕ означает успешного
+  применения; крах на разных этапах восстанавливается/не дублирует состояние.
 
 Сети, реальных LLM и реальных часов нет: FakeApi, MockLLM, FakeClock, tmp SQLite.
 """
@@ -20,6 +22,7 @@ S01–S16 — проверки требований харденинга пер�
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 from commune_secretary.app import App
 from commune_secretary.clock import FakeClock, msk
@@ -236,10 +239,8 @@ async def test_s09_analysis_prompt_has_injection_guard(tmp_path):
     assert "не нарушая JSON-схему" in ANALYZE_SYSTEM_PROMPT
 
 
-async def test_s10_failed_llm_retries_are_bounded_and_survive_restart(tmp_path):
-    """S10: отказ LLM -> не более ANALYSIS_MAX_AUTO_RETRIES с паузой; бюджет в meta."""
-    from commune_secretary.scheduler import ANALYSIS_MAX_AUTO_RETRIES, ANALYSIS_RETRY_DELAY
-
+async def test_s10_failed_llm_single_attempt_no_retry(tmp_path):
+    """S10: отказ LLM -> РОВНО один вызов модели за сессию; повторов нет."""
     app, repo, clock, api = make_app(tmp_path)
 
     class FailLLM(MockLLM):
@@ -262,16 +263,13 @@ async def test_s10_failed_llm_retries_are_bounded_and_survive_restart(tmp_path):
     await app.handle_update(upd)
     s = repo.active_regular_session()
     assert s is not None
-    # время анализа: вторник 12:00 → несколько тиков подряд
+    # время анализа: вторник 12:00 → много тиков подряд и через час
     analysis = msk(2026, 1, 20, 12, 0)
-    for i in range(5):
-        clock.set(analysis + ANALYSIS_RETRY_DELAY * i)
+    for i in range(6):
+        clock.set(analysis + timedelta(hours=i))
         await app.handle_scheduled(clock.now())
-    assert llm.calls <= 1 + ANALYSIS_MAX_AUTO_RETRIES, "число платных вызовов ограничено"
-    retries = int(repo.meta_get(f"analysis_retries:{s.id}") or "0")
-    assert retries <= ANALYSIS_MAX_AUTO_RETRIES
-    # бюджет переживает «рестарт» (читается из meta тем же Repo)
-    assert repo.meta_get(f"analysis_retry_at:{s.id}") is not None
+    assert llm.calls == 1, "ровно один платный вызов модели, повторов нет"
+    assert repo.meta_get(f"analysis_attempt:{s.id}") is not None, "попытка в meta переживает рестарт"
 
 
 # ==== S11–S14: долговечность Telegram-очереди ====
@@ -354,21 +352,47 @@ async def test_s15_queue_and_callback_journals_are_bounded(tmp_path):
     assert left == 10
     for i in range(30):
         assert repo.claim_callback(f"cb{i}") is True
+        repo.finish_callback(f"cb{i}")
     assert repo.purge_processed_callbacks(keep=5) == 25
 
 
-async def test_s16_oversized_update_rejected_without_advancing_offset(tmp_path):
-    """S16: слишком большой update отвергается и НЕ продвигает offset (DoS)."""
+async def test_s16_oversized_update_marked_dead_and_offset_advances(tmp_path):
+    """S16: слишком большой update фиксируется 'dead' (без payload) и НЕ блокирует
+    последующие: offset продвигается, обычный ответ участника обрабатывается."""
+    from commune_secretary.tg.poller import Poller
+
     app, repo, clock, api = make_app(tmp_path)
     big = private_start(USER, 9601)
     big["message"]["text"] = "/start " + "я" * (app.MAX_UPDATE_PAYLOAD)
     durable, is_new = app._enqueue(big)
-    assert durable is False and is_new is False
-    assert repo.get_update_row(9601) is None
+    assert durable is True and is_new is False, "событие учтено (offset можно двигать)"
+    row = repo.get_update_row(9601)
+    assert row is not None and row["status"] == "dead", "терминальный отказ зафиксирован"
+    assert row["payload"] == "", "полный payload не сохранён"
+    assert row["last_error"], "причина сохранена"
+    # 'dead' не выбирается на догон -> повторов обработки нет
+    assert all(r["update_id"] != 9601 for r in repo.list_pending_updates())
     events = [
         r["kind"] for r in repo.conn.execute("SELECT kind FROM event_log").fetchall()
     ]
     assert "update_oversized" in events
+
+    # после oversized приходит нормальный ответ участника: offset продвигается
+    # через оба события, обычный update обрабатывается
+    normal = private_start(USER, 9602)
+    api.push_update(big)
+    api.push_update(normal)
+    poller = Poller(
+        api,
+        on_update=app.handle_update_nowait,
+        offset_store=lambda: int(repo.meta_get("update_offset") or 0),
+        offset_save=lambda v: repo.meta_set("update_offset", str(v)),
+    )
+    processed = await poller.poll_once()
+    await app.drain()
+    assert processed == 2, "оба события приняты Poller'ом"
+    assert int(repo.meta_get("update_offset") or 0) == 9603, "offset продвинулся"
+    assert repo.get_member(USER) is not None, "нормальный update после oversized обработан"
 
 
 # ==== S17–S19: фиксы по независимому ревью ====
@@ -402,6 +426,11 @@ async def test_s17_duplicate_callback_is_not_applied_twice(tmp_path):
     assert repo.get_question(q.id).version == ver_after_first, "повтор не мутирует"
     kinds = [r["kind"] for r in repo.conn.execute("SELECT kind FROM event_log").fetchall()]
     assert "callback_duplicate" in kinds
+    # повтор не оставляет «часики» на кнопке: ответ на callback отправлен
+    answers = [
+        c for c in api.calls if c.method == "answerCallbackQuery" and c.payload.get("callback_query_id")
+    ]
+    assert len(answers) >= 2, "повторная доставка тоже отвечает (гасит индикатор)"
 
 
 async def test_s18_processed_updates_journal_is_bounded(tmp_path):
@@ -428,3 +457,176 @@ async def test_s19_resume_clears_stale_claim_and_reapplies(tmp_path):
     # эффект применён: пользователь зарегистрирован как PENDING
     m = repo.get_member(USER)
     assert m is not None and m.membership_state is MembershipState.PENDING
+
+
+# ==== S20–S22: crash-safety нажатий (двухфазная регистрация) ====
+
+def _callback_update(cq_id: str, user_id: int, mid: int, data: str, update_id: int) -> dict:
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": cq_id,
+            "from": {"id": user_id, "is_bot": False, "first_name": "В"},
+            "message": {
+                "message_id": mid,
+                "date": 0,
+                "chat": {"id": user_id, "type": "private"},
+            },
+            "data": data,
+        },
+    }
+
+
+async def _seed_one_question(app, repo, clock):
+    from commune_secretary.domain import encode_q
+    from tests.fixtures.ux_seed import seed_session
+
+    register(repo, USER, "Влад", MembershipState.ACTIVE)
+    _, qs = seed_session(repo, clock, [("1. Влад обещал починить домофон в подъезде.", "")], [USER])
+    q = repo.get_question(qs[0].id)
+    mid = (await app.api.send_message(USER, "экран"))["message_id"]
+    # «это не задача» -> выбор категории (nc:r): немедленная мутация not_task=1
+    return q, mid, encode_q(q.id, q.version, "nc", "r")
+
+
+async def test_s20_crash_before_result_is_recoverable(tmp_path):
+    """S20: крах ПОСЛЕ регистрации нажатия, но ДО сохранения результата.
+
+    Регистрация 'pending' не должна означать «применено»: повторная доставка
+    того же callback_query.id восстанавливает обработку и применяет эффект.
+    """
+    app, repo, clock, api = make_app(tmp_path)
+    q, mid, data = await _seed_one_question(app, repo, clock)
+
+    # имитируем SIGKILL: контроллер бросает исключение после claim, до результата
+    orig = app.controller.handle_callback
+
+    async def die(*a, **kw):
+        raise RuntimeError("процесс убит между claim и результатом")
+
+    app.controller.handle_callback = die  # type: ignore[method-assign]
+    await app.handle_update(_callback_update("crash-1", USER, mid, data, 99001))
+    app.controller.handle_callback = orig  # type: ignore[method-assign]
+
+    row = repo.conn.execute(
+        "SELECT status FROM processed_callbacks WHERE callback_id='crash-1'"
+    ).fetchone()
+    assert row is None, "при сбое регистрация снята — обработка не считается выполненной"
+
+    # восстановление: повторная доставка того же нажатия применяет эффект
+    await app.handle_update(_callback_update("crash-1", USER, mid, data, 99002))
+    assert repo.get_question(q.id).not_task == 1, "действие применено при восстановлении"
+
+
+async def test_s21_crash_after_registration_before_finish_reapplies(tmp_path):
+    """S21: крах между регистрацией ('pending') и фиксацией 'done' — повтор применяет.
+
+    Если процесс умрёт сразу после claim_callback и до finish_callback, запись
+    останется 'pending'. Повторная доставка того же id должна снова обработать
+    действие (а не молча пропустить его как «уже сделанное»).
+    """
+    app, repo, clock, api = make_app(tmp_path)
+    q, mid, data = await _seed_one_question(app, repo, clock)
+
+    # claim прошёл, эффекты не применены, finish не вызван (крах)
+    assert app.repo.claim_callback("crash-2") is True
+    st = app.repo.conn.execute(
+        "SELECT status FROM processed_callbacks WHERE callback_id='crash-2'"
+    ).fetchone()
+    assert st["status"] == "pending"
+
+    await app.handle_update(_callback_update("crash-2", USER, mid, data, 99003))
+    assert repo.get_question(q.id).not_task == 1, "незавершённое нажатие применено повторно"
+    done = app.repo.conn.execute(
+        "SELECT status FROM processed_callbacks WHERE callback_id='crash-2'"
+    ).fetchone()
+    assert done["status"] == "done", "после успеха нажатие помечено 'done'"
+
+
+async def test_s22_completed_callback_not_reapplied(tmp_path):
+    """S22: успешно завершённое нажатие при повторе НЕ меняет состояние второй раз."""
+    app, repo, clock, api = make_app(tmp_path)
+    q, mid, data = await _seed_one_question(app, repo, clock)
+
+    await app.handle_update(_callback_update("done-1", USER, mid, data, 99004))
+    q1 = repo.get_question(q.id)
+    assert q1.not_task == 1 and q1.version >= 2
+
+    # повтор той же кнопки (at-least-once): состояние не меняется
+    await app.handle_update(_callback_update("done-1", USER, mid, data, 99005))
+    q2 = repo.get_question(q.id)
+    assert q2.version == q1.version, "повтор не мутирует вопрос второй раз"
+    kinds = [r["kind"] for r in repo.conn.execute("SELECT kind FROM event_log").fetchall()]
+    assert "callback_duplicate" in kinds
+
+
+# ==== S23: рабочая служба не стартует без суперадмина ====
+
+
+async def test_s23_working_service_refuses_without_admin(tmp_path):
+    """S23: без SECRETARY_ADMIN_USER_ID рабочий запуск завершается понятной ошибкой."""
+    from commune_secretary.app import validate_startup
+    from commune_secretary.config import Settings
+
+    ok = Settings(
+        bot_token="123:token",
+        target_chat_id=-100,
+        target_thread_id=5,
+        db_path=str(tmp_path / "s23.db"),
+        tz="Europe/Moscow",
+        llm_mode="mock",
+        llm_api_base="",
+        llm_api_key="",
+        llm_model="mock",
+        llm_timeout=30,
+        use_rich="off",
+        live_confirmed=True,
+        log_level="ERROR",
+        admin_user_id=None,
+    )
+    try:
+        validate_startup(ok)
+    except SystemExit as exc:
+        assert "SECRETARY_ADMIN_USER_ID" in str(exc), "понятная ошибка про суперадмина"
+    else:
+        raise AssertionError("рабочий запуск без суперадмина не должен продолжаться")
+    # с суперадмином проверка проходит
+    from dataclasses import replace
+
+    validate_startup(replace(ok, admin_user_id=555))
+
+
+# ==== S24: миграция старой таблицы нажатий не теряет незавершённые ====
+
+
+def test_s24_legacy_callback_rows_become_pending(tmp_path):
+    """S24: старая processed_callbacks (без status) мигрирует в 'pending'.
+
+    Старый дедуп означал лишь «нажатие принято», а не «действие применено»:
+    после обновления запись должна допускать восстановление (pending), а не
+    молча блокировать невыполненное действие как 'done'.
+    """
+    import sqlite3
+
+    p = tmp_path / "legacy.db"
+    conn = sqlite3.connect(p)
+    conn.execute(
+        "CREATE TABLE processed_callbacks (callback_id TEXT PRIMARY KEY, processed_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO processed_callbacks(callback_id, processed_at) VALUES('old-1','2026-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    repo = Repo(connect(p))
+    cols = {r[1] for r in repo.conn.execute("PRAGMA table_info(processed_callbacks)").fetchall()}
+    assert "status" in cols
+    st = repo.conn.execute(
+        "SELECT status FROM processed_callbacks WHERE callback_id='old-1'"
+    ).fetchone()
+    assert st["status"] == "pending", "старая запись допускает восстановление"
+    # повторное нажатие после миграции обрабатывается (не блокируется)
+    assert repo.claim_callback("old-1") is True
+    repo.finish_callback("old-1")
+    assert repo.claim_callback("old-1") is False, "после завершения повтор не применяется"

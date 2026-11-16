@@ -284,13 +284,13 @@ class App:
         """Сохранить update в SQLite ДО продвижения Telegram offset.
 
         Возвращает (durable, is_new):
-        - durable=True — событие гарантированно лежит в очереди (новое или
-          уже сохранённое ранее): offset можно продвигать;
-        - is_new=False при durable=True — повтор сервера (строка уже была):
-          обрабатывать заново не нужно, но и offset продвигать безопасно;
-        - durable=False — событие отвергнуто (нет update_id или превышен
-          предел размера): offset НЕ продвигается, событие будет доставлено
-          снова, пока не будет принято.
+        - durable=True — событие гарантированно учтено (новое/уже сохранённое
+          ранее в очереди, либо отвергнутое как слишком большое с записью
+          'dead'): offset можно продвигать;
+        - is_new=False при durable=True — повтор сервера (строка уже была) либо
+          отвергнутое по размеру событие: обрабатывать заново не нужно;
+        - durable=False — событие отвергнуто без следа (нет update_id): offset
+          НЕ продвигается, событие будет доставлено снова.
         """
         update_id = update.get("update_id")
         if update_id is None:
@@ -300,9 +300,18 @@ class App:
         except (TypeError, ValueError):
             payload = ""
         if len(payload.encode("utf-8", "ignore")) > self.MAX_UPDATE_PAYLOAD:
+            # Слишком большое событие: безопасно фиксируем ОТКАЗ как 'dead'
+            # (без сохранения полного payload — только id и причина) и
+            # сообщаем Poller'у, что событие «принято». Offset продвигается,
+            # иначе сервер бесконечно пересылал бы этот update, блокируя все
+            # последующие. 'dead' не выбирается в list_pending_updates —
+            # повторов обработки тоже нет.
+            self.repo.record_dead_update(
+                int(update_id), f"превышен предел размера update ({self.MAX_UPDATE_PAYLOAD} байт)"
+            )
             log.error("update %s отвергнут: превышен предел размера", update_id)
             self.repo.log("update_oversized", f"update_id={update_id}")
-            return False, False
+            return True, False
         is_new = self.repo.enqueue_update(int(update_id), payload)
         return True, is_new
 
@@ -601,18 +610,25 @@ class App:
         # (контроллер и App отвечают через общий набор — ровно один answer);
         # новый update с тем же id отвечает заново, повтор той же обработки — нет
         self._answered_cqs.discard(cq_id or "")
-        # ДОЛГОВЕЧНАЯ дедупликация нажатия (processed_callbacks, переживает
-        # рестарт): повторная доставка того же callback_query.id НЕ применяет
-        # эффекты и НЕ отвечает заново (answerCallbackQuery для старого query
-        # даёт ошибку «query is too old»). Ключ — id нажатия: Telegram выдаёт
-        # новый id на каждое реальное нажатие, поэтому повтор = та же кнопка.
+        # ДОЛГОВЕЧНАЯ регистрация нажатия (processed_callbacks, переживает
+        # рестарт): запись 'pending' фиксирует, что событие ПРИНЯТО, но НЕ что
+        # действие ПРИМЕНЕНО. Повторная доставка того же callback_query.id:
+        # - 'done'  -> действие уже выполнено, повтор НЕ меняет состояние;
+        # - 'pending' (процесс убит после регистрации, до результата) ->
+        #   обработка восстанавливается, эффекты идемпотентны по версии вопроса.
+        # Ключ — id нажатия: Telegram выдаёт новый id на каждое реальное нажатие.
         if not self.repo.claim_callback(cq_id):
-            self._answered_cqs.add(cq_id or "")
             self.repo.log("callback_duplicate", f"callback_id={cq_id} user={user_id} data={data}")
+            # Действие уже применено: не мутируем повторно, но гасим «часики»
+            # на кнопке (answerCallbackQuery). Для устаревшего query это даёт
+            # «query is too old» — _answer обрабатывает это штатно (info-лог).
+            await self._answer(cq_id, "Уже обработано")
             return
         try:
             decode_cb(data)
         except ValueError:
+            # неизвестная кнопка: мутаций нет — фиксируем как завершённую
+            self.repo.finish_callback(cq_id)
             await self._answer(cq_id, "Неизвестная кнопка")
             return
         try:
@@ -621,9 +637,22 @@ class App:
             )
         except Exception:
             log.exception("сбой callback %s", data)
+            # результат НЕ сохранён: снимаем регистрацию, чтобы повтор после
+            # рестарта не считал действие выполненным (эффекты идемпотентны)
+            with contextlib.suppress(Exception):
+                self.repo.release_callback(cq_id)
             await self._answer(cq_id, "Ошибка, попробуйте ещё раз")
             return
-        await self._apply_cb_result(chat_id, message_id, user_id, cq_id, result)
+        try:
+            await self._apply_cb_result(chat_id, message_id, user_id, cq_id, result)
+        except Exception:
+            log.exception("применение результата callback %s не удалось", data)
+            with contextlib.suppress(Exception):
+                self.repo.release_callback(cq_id)
+            raise
+        # Эффекты сохранены: только теперь нажатие считается применённым —
+        # повторная доставка этого же callback_query.id больше ничего не меняет.
+        self.repo.finish_callback(cq_id)
 
     async def _apply_cb_result(self, chat_id, message_id, user_id, cq_id, result) -> None:
         # экран и ответ на callback контроллер применяет сам через порт;
@@ -869,6 +898,31 @@ class App:
         return s.id if s else None
 
 
+def validate_startup(settings: Settings) -> None:
+    """Предохранители запуска рабочей службы (без сети и побочных эффектов).
+
+    Вынесено из main() для тестируемости: проверяет, что настроены Telegram и
+    суперадмин. Без SECRETARY_ADMIN_USER_ID служба НЕ запускается — открытого
+    режима (саморегистрация = доступ) больше нет, допускать участников некому.
+    """
+    if not settings.telegram_ready:
+        raise SystemExit(
+            "Не заданы SECRETARY_BOT_TOKEN / SECRETARY_TARGET_CHAT_ID / SECRETARY_TARGET_THREAD_ID — "
+            "заполните .env (см. .env.example)"
+        )
+    if settings.admin_user_id is None:
+        raise SystemExit(
+            "Не задан SECRETARY_ADMIN_USER_ID — рабочая служба не запускается. "
+            "Открытого режима (саморегистрация = доступ) больше нет: без суперадмина "
+            "допускать участников некому. Укажите технический ID владельца бота "
+            "(см. .env.example) и повторите запуск."
+        )
+    if not settings.live_confirmed:
+        raise SystemExit(
+            "Безопасный режим: установите SECRETARY_LIVE=yes, чтобы запустить бота вживую"
+        )
+
+
 def main() -> None:
     """Точка входа реального запуска. Без токена/конфигурации не стартует."""
     from .config import ConfigError
@@ -877,15 +931,7 @@ def main() -> None:
         settings = Settings.from_env()
     except ConfigError as exc:
         raise SystemExit(f"Ошибка конфигурации: {exc}") from None
-    if not settings.telegram_ready:
-        raise SystemExit(
-            "Не заданы SECRETARY_BOT_TOKEN / SECRETARY_TARGET_CHAT_ID / SECRETARY_TARGET_THREAD_ID — "
-            "заполните .env (см. .env.example)"
-        )
-    if not settings.live_confirmed:
-        raise SystemExit(
-            "Безопасный режим: установите SECRETARY_LIVE=yes, чтобы запустить бота вживую"
-        )
+    validate_startup(settings)
     logging.basicConfig(
         level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )

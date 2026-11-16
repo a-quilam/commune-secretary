@@ -346,7 +346,8 @@ async def test_u17_new_question_after_finish_reopens_ui01(tmp_repo, clock, api):
 
 async def test_u18_no_questions_main_or_empty_list(tmp_repo, clock, api):
     """U18: нет вопросов — главная (UI-08) и пустой UI-11 по маршруту."""
-    ctrl = make_ctrl(tmp_repo, clock, api)
+    # суперадмин допущен сразу (P0): проверяем UI-маршрут, не гейт
+    ctrl = make_ctrl(tmp_repo, clock, api, admin_id=UID)
     screen, is_main = await ctrl.handle_start({"id": UID, "first_name": "Ян"}, CHAT)
     assert "Ты зарегистрирован" in screen.text  # первый контакт — welcome
     # повторный /start существующего без вопросов — главная

@@ -2,9 +2,10 @@
 отсутствие молчаливой потери вопросов.
 
   G2-01 отказ LLM: успех не зафиксирован, вопросов и опросов нет, отказ журналирован;
-  G2-02 автоматические повторы ОГРАНИЧЕНЫ и разнесены во времени (не каждый тик);
-  G2-03 исчерпание повторов -> явная диагностика в целевой топик (outbox/notice);
-  G2-04 успешный автоповтор после временного сбоя: вопросы созданы, опросы ушли;
+  G2-02 автоматических повторов НЕТ: один вызов LLM на сессию, тики не повторяют;
+  G2-03 после отказа — явная диагностика в целевой топик (outbox/notice), один раз;
+  G2-04 крах после отправки запроса: повторный автоматический вызов НЕ делается
+        (отметка попытки в SQLite стоит ДО сетевого вызова);
   G2-05 дедлайн при отказе анализа: диагностика, НЕ финальный протокол; исходник цел,
         личных опросов нет; состояние closed_no_protocol;
   G2-06 структурная неполнота ответа (недословная цитата) -> LLMError, вопросов нет;
@@ -16,13 +17,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from commune_secretary.domain import SessionState
 from commune_secretary.llm.base import LLMError
 from commune_secretary.llm.mock import MockLLM
-from commune_secretary.scheduler import (
-    ANALYSIS_MAX_AUTO_RETRIES,
-    ANALYSIS_RETRY_DELAY,
-)
 from tests.fake_env import make_message
 from tests.test_a2_analysis import CHAT, SAMPLE, THREAD, TUE_ANALYSIS, make_app
 from tests.test_a_schedule import register_members
@@ -101,39 +100,31 @@ async def test_g2_01_failure_fixates_nothing(tmp_path):
     assert corpus.messages and corpus.messages[0].text == SAMPLE
 
 
-# ==== G2-02: повторы ограничены и разнесены во времени ====
+# ==== G2-02: автоматических повторов НЕТ ====
 
 
-async def test_g2_02_retries_bounded_and_spaced(tmp_path):
-    """Не «на каждый тик»: повторы только по таймеру и не больше лимита."""
+async def test_g2_02_no_automatic_retries(tmp_path):
+    """Ровно один вызов LLM на сессию: ни частые тики, ни любые задержки не повторяют."""
     llm = AlwaysFailLLM()
     app, repo, clock, api = await _seed_with_protocol(tmp_path, llm)
     sid = repo.active_session().id
-    assert llm.calls == 1, "первый анализ — сразу по расписанию"
+    assert llm.calls == 1, "первый анализ — сразу по расписанию (вт 12:00)"
 
-    # тики каждые 10 минут: таймер повтора не истёк — вызовов нет
+    # тики каждые 10 минут: автоматических повторов нет
     for _ in range(5):
         clock.advance(minutes=10)
         await app.handle_scheduled(clock.now())
     assert llm.calls == 1, "частые тики не повторяют анализ"
 
-    # прошёл ANALYSIS_RETRY_DELAY -> ровно один автоповтор
-    clock.advance(seconds=ANALYSIS_RETRY_DELAY.total_seconds())
-    await app.handle_scheduled(clock.now())
-    assert llm.calls == 2, "один поворот по таймеру"
-    clock.advance(seconds=ANALYSIS_RETRY_DELAY.total_seconds())
-    await app.handle_scheduled(clock.now())
-    assert llm.calls == 1 + ANALYSIS_MAX_AUTO_RETRIES, "бюджет автоповторов исчерпан"
-
-    # дальше автоматических вызовов больше нет
+    # и через любое время (час, три, до дедлайна) — вызовов ровно один
     for _ in range(4):
         clock.advance(hours=1)
         await app.handle_scheduled(clock.now())
-    assert llm.calls == 1 + ANALYSIS_MAX_AUTO_RETRIES
+    assert llm.calls == 1, "автоматических повторов нет вообще (не только по таймеру)"
     assert repo.list_questions(sid) == [], "вопросы не создавались"
 
 
-# ==== G2-03: постоянный сбой — явная диагностика ====
+# ==== G2-03: постоянный сбой — явная диагностика, один раз ====
 
 
 async def test_g2_03_persistent_failure_diagnosed(tmp_path):
@@ -142,12 +133,9 @@ async def test_g2_03_persistent_failure_diagnosed(tmp_path):
     sid = repo.active_session().id
     assert llm.calls == 1
 
-    # выжигаем бюджет автоповторов (каждый — через паузу)
-    for _ in range(ANALYSIS_MAX_AUTO_RETRIES):
-        clock.advance(seconds=ANALYSIS_RETRY_DELAY.total_seconds())
-        await app.handle_scheduled(clock.now())
-    clock.advance(seconds=ANALYSIS_RETRY_DELAY.total_seconds())
-    await app.handle_scheduled(clock.now())  # бюджет исчерпан -> диагностика
+    # ни одного повтора; тик после отказа выставляет диагностику
+    clock.advance(minutes=1)
+    await app.handle_scheduled(clock.now())
 
     notices = _notices(repo, sid)
     assert len(notices) == 1, "диагностика поставлена в outbox один раз"
@@ -161,32 +149,63 @@ async def test_g2_03_persistent_failure_diagnosed(tmp_path):
     assert len(sent) == 1 and sent[0].payload["message_thread_id"] == THREAD
     assert "analysis_failed_notified" in [e["kind"] for e in repo.last_log(30)]
 
-    # повторные тики не плодят второе уведомление (дедуп + флаг)
+    # повторные тики не плодят второе уведомление и не вызывают модель
     for _ in range(3):
         clock.advance(hours=1)
         await app.handle_scheduled(clock.now())
     assert len(_notices(repo, sid)) == 1
+    assert llm.calls == 1, "модель больше не вызывается автоматически"
 
 
-# ==== G2-04: успешный автоповтор после временного сбоя ====
+# ==== G2-04: крах после отправки запроса — повторного вызова нет ====
 
 
-async def test_g2_04_transient_failure_recovers(tmp_path):
-    llm = FlakyOnceLLM(failures=1)
-    app, repo, clock, api = await _seed_with_protocol(tmp_path, llm)
-    sid = repo.active_session().id
-    assert repo.get_session(sid).analysis_done is False
+class CrashAfterSendLLM(MockLLM):
+    """Отправляет запрос (счётчик растёт), затем «процесс умирает» (BaseException)."""
 
-    clock.advance(seconds=ANALYSIS_RETRY_DELAY.total_seconds())
-    await app.handle_scheduled(clock.now())  # автоповтор успешен
-    sess = repo.get_session(sid)
-    assert sess.analysis_done is True
-    assert sess.state is SessionState.COLLECTING
-    questions = repo.list_questions(sid)
-    assert questions, "вопросы созданы после восстановления"
-    assert any(repo.poll_delivery(sid, uid) is not None for uid, _n in [(5001, "Ян"), (5002, "Влад")])
-    kinds = [e["kind"] for e in repo.last_log(30)]
-    assert "analysis_done" in kinds
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    @property
+    def mode(self):
+        return "real"
+
+    async def analyze_protocol(self, text, refs):
+        self.calls += 1
+        # имитация SIGKILL/аварии ПОСЛЕ сетевого вызова, но до сохранения отказа:
+        # BaseException не перехватывается обычным except LLMError
+        raise BaseException("процесс убит после отправки запроса")
+
+
+async def test_g2_04_crash_after_request_does_not_recall(tmp_path):
+    """Аварийное завершение после отправки запроса: модель повторно НЕ вызывается.
+
+    Реальный риск SIGKILL между сетевым вызовом и сохранением результата.
+    Отметка о потраченной попытке пишется в SQLite ДО вызова, поэтому даже
+    «рестарт» (новое приложение на той же базе) не запускает второй анализ.
+    """
+    llm = CrashAfterSendLLM()
+    app, repo, clock, api = make_app(tmp_path, llm=llm)
+    register_members(repo, clock)
+    await app.handle_scheduled(clock.now())
+    clock.advance(hours=1)
+    upd = make_message(SAMPLE, user_id=5002, chat_id=CHAT, thread_id=THREAD, message_id=200)
+    await app.handle_update(upd)
+    clock.set(TUE_ANALYSIS)
+    with pytest.raises(BaseException):  # noqa: B017 — имитация SIGKILL, не Exception
+        await app.handle_scheduled(clock.now())  # первый анализ: крах после отправки
+    assert llm.calls == 1
+
+    # «рестарт» на той же БД: попытка уже потрачена — второго вызова нет
+    app2, repo2, clock2, api2 = make_app(tmp_path, llm=llm)
+    clock2.set(TUE_ANALYSIS)
+    await app2.handle_scheduled(clock2.now())
+    assert llm.calls == 1, "после краха и рестарта модель не вызывается снова"
+    sid = repo2.active_regular_session().id
+    assert repo2.list_questions(sid) == []
+    assert repo2.get_session(sid).analysis_done is False
+    assert repo2.meta_get(f"analysis_attempt:{sid}") is not None, "попытка зафиксирована до вызова"
 
 
 # ==== G2-05: дедлайн при отказе анализа ====
@@ -410,7 +429,7 @@ def test_g2_13_failure_flag_and_timestamp_single_transaction(tmp_path):
 
     flow._mark_analysis_failed(repo.get_session(s.id), LLMError("boom"), clock_time)
     assert repo.get_session(s.id).llm_mode == "analysis_failed"
-    assert repo.meta_get(f"analysis_retry_at:{s.id}")
+    assert repo.meta_get(f"analysis_failed_at:{s.id}")
     assert "analysis_failed" in [e["kind"] for e in repo.last_log(5)]
 
 

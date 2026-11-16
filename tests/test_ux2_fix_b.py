@@ -377,14 +377,14 @@ def carry_over_chats(src: FakeApi, dst: FakeApi) -> None:
 async def test_b07_restart_edits_saved_message(tmp_path):
     """Перезапуск App на той же БД + _restore_ui_screens: sendMessage в личку НЕТ."""
     db_path = str(tmp_path / "b07.db")
-    app1, repo1, clock, api1 = make_app(tmp_path, db_path=db_path)
+    app1, repo1, clock1, api1 = make_app(tmp_path, db_path=db_path, admin_user_id=5001)
     upd = private_update("/start", 5001, 4001, 97001)
     deliver(app1, upd)
     await app1.handle_update(upd)
     mid1 = repo1.get_ui_state(5001)["message_id"]
     assert mid1 is not None
 
-    app2, repo2, clock2, api2 = make_app(tmp_path, db_path=db_path)
+    app2, repo2, clock2, api2 = make_app(tmp_path, db_path=db_path, admin_user_id=5001)
     carry_over_chats(api1, api2)  # сообщения чата пережили перезапуск
     await app2._restore_ui_screens()
 
@@ -396,13 +396,13 @@ async def test_b07_restart_edits_saved_message(tmp_path):
 async def test_b07b_restart_dead_message_replaced_once(tmp_path):
     """Edit не удался при рестарте: новое сообщение записано, старое удалено (1 попытка)."""
     db_path = str(tmp_path / "b07b.db")
-    app1, repo1, clock, api1 = make_app(tmp_path, db_path=db_path)
+    app1, repo1, clock1, api1 = make_app(tmp_path, db_path=db_path, admin_user_id=5001)
     upd = private_update("/start", 5001, 4001, 97001)
     deliver(app1, upd)
     await app1.handle_update(upd)
     mid1 = repo1.get_ui_state(5001)["message_id"]
 
-    app2, repo2, clock2, api2 = make_app(tmp_path, db_path=db_path)
+    app2, repo2, clock2, api2 = make_app(tmp_path, db_path=db_path, admin_user_id=5001)
     carry_over_chats(api1, api2)
     api2.fail("editMessageText", TelegramError(400, "Bad Request: message to edit not found"))
     await app2._restore_ui_screens()

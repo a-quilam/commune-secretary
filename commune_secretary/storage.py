@@ -939,6 +939,24 @@ class Repo:
             out.append(d)
         return out
 
+    def list_chronological_messages(self, session_id: int) -> list[dict]:
+        """Все сохранённые сообщения сессии в ХРОНОЛОГИЧЕСКОМ порядке.
+
+        Порядок: дата отправки из payload (ISO, растёт монотонно), затем
+        message_id (разрыв совпадений и правок). Используется построением
+        недельного корпуса: исходный порядок сообщений неприкосновенен.
+        """
+        rows = self.conn.execute(
+            "SELECT * FROM protocol_messages WHERE session_id=? ORDER BY message_id",
+            (session_id,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["payload"] = json.loads(d["payload"])
+            out.append(d)
+        return out
+
     # ==== вопросы ====
     def insert_question(
         self,

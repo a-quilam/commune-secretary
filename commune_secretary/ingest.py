@@ -1,13 +1,22 @@
-"""Приём и отбор протоколов: фильтрация updates, оценка «протокольности», выбор актуального.
+"""Приём сообщений целевого топика и построение недельного корпуса.
 
-Логика уровня приложения; транспортно-зависимый разбор — в tg/normalize.py.
+Архитектура (исправлена): бот НЕ выбирает «главный протокол» и не приклеивает
+к нему соседние фрагменты. Вместо этого собираются ВСЕ сообщения людей из
+целевого топика за недельное окно; в один момент (вт 12:00) весь корпус в
+хронологическом порядке уходит модели ОДНИМ запросом. Модель сама решает, что
+важно. Никакого семантического пред-анализа и отбрасывания «непохожих» сообщений.
+
+Модуль изолирован от сети: чистые функции над сохранёнными строками repo.
 """
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from datetime import datetime
 
 from .domain import SourceMessage
+from .parser import starts_with_protocol_heading
 
 
 def target_filter(
@@ -26,19 +35,16 @@ def target_filter(
     return thread_id == target_thread_id
 
 
-_BIG = re.compile(r"\S")
-
-
 def score_protocol(msg: SourceMessage) -> tuple[float, list[str]]:
-    """Эвристическая оценка «это похоже на протокол собрания» (0..1) + причины.
+    """Эвристическая оценка «это похоже на протокол» (0..1) + причины.
 
-    Используется для: выбора актуального протокола из нескольких и решения
-    о напоминании (случайное короткое сообщение напоминание не подавляет).
+    Диагностическая метрика: сохраняется рядом с сообщением для журнала/аудита.
+    НИКОГДА не используется для фильтрации сообщений из корпуса и не влияет на
+    решение об анализе — все сообщения людей хранятся и уходят в корпус.
     """
     text = msg.combined_text() or ""
     reasons: list[str] = []
     score = 0.0
-    # импорт на месте, чтобы не тянуть модуль парсера на старте приложения
     from .parser import looks_like_protocol
 
     base, base_reasons = looks_like_protocol(text)
@@ -54,189 +60,259 @@ def score_protocol(msg: SourceMessage) -> tuple[float, list[str]]:
     if numbered >= 3:
         score += 0.1
         reasons.append(f"пунктов={numbered}")
-    if msg.thread_id is not None:
-        score += 0.0  # топик проверяется фильтром, на оценку не влияет
     return min(score, 1.0), reasons
 
 
-def is_protocol_candidate(msg: SourceMessage) -> bool:
-    """Достаточно ли сообщения, чтобы считать его протоколом (и подавить напоминание)."""
-    score, _ = score_protocol(msg)
-    return score >= 0.5 and not msg.is_bot and bool((msg.combined_text() or "").strip())
-
-
-def _text_of(m: dict) -> str:
+def message_text(m: dict) -> str:
     """Текстовое содержимое сохранённого сообщения (текст или прочитанный .txt)."""
     payload = m.get("payload") or {}
     return payload.get("text") or payload.get("doc_text") or ""
 
 
-def is_protocol_like(m: dict) -> bool:
-    """Сообщение может быть частью протокола: не бот, score >= 0.5, непустой текст."""
-    return (
-        not (m.get("payload") or {}).get("is_bot")
-        and m.get("candidate_score", 0) >= 0.5
-        and bool(_text_of(m).strip())
-    )
+def is_human_message(m: dict) -> bool:
+    """Сообщение человека (не бот) с непустым текстом — кандидат в корпус.
+
+    Сообщения бота, команды и сервисные updates исключаются вызывающим (в
+    app.py); здесь дополнительный защитный фильтр по флагу is_bot.
+    """
+    payload = m.get("payload") or {}
+    if payload.get("is_bot"):
+        return False
+    return bool(message_text(m).strip())
 
 
-# Детерминированный разделитель частей одного протокола: пустая строка добавляет
-# только границу блока (parser.extract_blocks), ни один символ частей не теряется
-# и не переписывается (§32: исходный текст неприкосновенен).
+# Детерминированный разделитель: сохраняет границы блоков при разбиении
+# parser.extract_blocks и гарантирует, что ни один символ исходника не потерян
+# и не переписан (исходный текст неприкосновенен).
 PART_SEPARATOR = "\n\n"
+# Служебная граница сообщения в LLM-корпусе (не является исходным текстом;
+# модели запрещено цитировать эти строки).
+CORPUS_BOUNDARY = "════════ MESSAGE {mid} ════════"
+CORPUS_META_PREFIX = "Автор: "
+_BOUNDARY_LINE_RE = re.compile(r"^════════ MESSAGE \d+ ════════\s*$")
+_META_LINE_RE = re.compile(r"^Автор: .*$")
 
 
-def group_protocol_documents(messages: list[dict]) -> list[list[dict]]:
-    """Сгруппировать протоколоподобные сообщения в документы (части одного протокола).
+@dataclass(frozen=True)
+class CorpusMessage:
+    """Одна запись хронологического корпуса с метаданными источника."""
 
-    Telegram режет длинный текст на сообщения ≤4096 символов, поэтому один
-    протокол часто приходит двумя-тремя частями. Части склеиваются ТОЛЬКО при
-    совпадении явных границ и метаданных:
+    message_id: int
+    chat_id: int | None
+    date: str | None
+    user_id: int | None
+    user_name: str | None
+    edited: bool
+    edit_date: str | None
+    text: str
 
-    - один и тот же чат и топик (thread_id);
-    - один и тот же отправитель (user_id);
-    - сообщение не открывает НОВУЮ шапку документа (parser.starts_document):
-      сильное слово начала документа («Протокол/Собрание/Повестка/Итоги») в
-      первой непустой строке — граница между разными собраниями, а не
-      продолжение предыдущего.
 
-    Внутри документа части идут строго по возрастанию message_id (хронология
-    без учёта правок: правка обновляет ту же строку, порядок частей не меняет).
-    Сообщения с score < 0.5 частями не считаются — случайная реплика в топик
-    протокол не «удлиняет».
+@dataclass(frozen=True)
+class WeeklyCorpus:
+    """Хронологический корпус недельного окна: источник + LLM-представление.
+
+    source_text — дословная конкатенация текстов сообщений в хронологическом
+        порядке (для рендерера и контроля сохранности);
+    llm_text — тот же порядок, но с явными границами и метаданными сообщений
+        (message_id/дата/автор), чтобы модель понимала границы источников;
+    messages — метаданные всех сообщений (аудит/снимок);
+    history_incomplete — диагностический флаг вызывающего (история топика
+        получена не полностью). На анализ и публикацию не влияет: решения
+        принимаются только по фактически сохранённым сообщениям.
     """
-    from .parser import starts_document
 
-    buckets: dict[tuple, list[dict]] = {}
-    for m in sorted(messages, key=lambda x: x["message_id"]):
-        if not is_protocol_like(m):
+    source_text: str
+    llm_text: str
+    messages: tuple[CorpusMessage, ...]
+    window_start: datetime | None = None
+    window_end: datetime | None = None
+    history_incomplete: bool = False
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.messages
+
+    @property
+    def message_ids(self) -> tuple[int, ...]:
+        return tuple(m.message_id for m in self.messages)
+
+    def to_snapshot(self) -> dict:
+        """Сериализуемое представление для снимка дедлайна."""
+        return {
+            "source_text": self.source_text,
+            "llm_text": self.llm_text,
+            "message_ids": list(self.message_ids),
+            "messages": [
+                {
+                    "message_id": m.message_id,
+                    "chat_id": m.chat_id,
+                    "date": m.date,
+                    "user_id": m.user_id,
+                    "user_name": m.user_name,
+                    "edited": m.edited,
+                    "edit_date": m.edit_date,
+                    "text": m.text,
+                }
+                for m in self.messages
+            ],
+            "history_incomplete": self.history_incomplete,
+        }
+
+
+def _chrono_key(m: dict) -> tuple[str, int]:
+    """Ключ хронологии: сначала дата сообщения, затем message_id.
+
+    Дата из payload (ISO) — время отправки; message_id разрывает совпадения и
+    правки (правка обновляет ту же строку и порядок не меняет).
+    """
+    payload = m.get("payload") or {}
+    return (str(payload.get("date") or ""), int(m["message_id"]))
+
+
+def strip_corpus_envelope(llm_text: str) -> str:
+    """Убрать служебные границы/метаданные корпуса, вернув чистый исходный текст.
+
+    Нужна детерминированному MockLLM (и любому офлайн-разбору): служебные строки
+    границ сообщений не являются исходным текстом и не должны становиться
+    цитатами. Порядок строк текста при этом не меняется.
+
+    Строка «Автор: …» удаляется ТОЛЬКО как метаданные корпуса — сразу после
+    служебной границы. Одноимённая строка ВНУТРИ сообщения человека остаётся
+    частью исходного текста и не искажает разбор.
+    """
+    out: list[str] = []
+    after_boundary = False
+    for ln in (llm_text or "").splitlines():
+        if _BOUNDARY_LINE_RE.match(ln):
+            after_boundary = True
             continue
-        key = (
-            m["chat_id"],
-            m.get("thread_id"),
-            (m.get("payload") or {}).get("user_id"),
+        if after_boundary and _META_LINE_RE.match(ln):
+            after_boundary = False
+            continue
+        after_boundary = False
+        out.append(ln)
+    return "\n".join(out)
+
+
+def build_corpus(
+    messages: list[dict],
+    *,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    history_incomplete: bool = False,
+) -> WeeklyCorpus:
+    """Построить недельный корпус из ВСЕХ сообщений людей, хронологически.
+
+    Никакого отбора по сходству: в корпус попадает каждое сообщение человека с
+    непустым текстом. Порядок — по времени отправки, затем по message_id
+    (дубликаты update и правки уже схлопнуты repo по (chat_id, message_id)).
+    """
+    ordered = sorted((m for m in messages if is_human_message(m)), key=_chrono_key)
+    entries: list[CorpusMessage] = []
+    source_parts: list[str] = []
+    llm_parts: list[str] = []
+    for m in ordered:
+        payload = m.get("payload") or {}
+        entry = CorpusMessage(
+            message_id=int(m["message_id"]),
+            chat_id=m.get("chat_id"),
+            date=payload.get("date"),
+            user_id=payload.get("user_id"),
+            user_name=payload.get("user_name"),
+            edited=bool(payload.get("edit_date")),
+            edit_date=payload.get("edit_date"),
+            text=message_text(m),
         )
-        buckets.setdefault(key, []).append(m)
-
-    docs: list[list[dict]] = []
-    # порядок документов детерминирован: по первому (наименьшему) message_id
-    for bucket in sorted(buckets.values(), key=lambda b: b[0]["message_id"]):
-        parts: list[dict] = []
-        for m in bucket:
-            if parts and starts_document(_text_of(m)):
-                docs.append(parts)
-                parts = []
-            parts.append(m)
-        if parts:
-            docs.append(parts)
-    return docs
-
-
-def _doc_key(doc: list[dict]) -> tuple:
-    """Приоритет документа: полноценность (score) -> свежая правка -> поздний id."""
-    return max(
-        (m["candidate_score"], m.get("edit_date") or "", m["message_id"]) for m in doc
+        entries.append(entry)
+        source_parts.append(entry.text)
+        meta_parts = [p for p in (entry.user_name, (entry.date or "")[:16].replace("T", " ")) if p]
+        boundary = CORPUS_BOUNDARY.format(mid=entry.message_id)
+        if meta_parts:
+            llm_parts.append(f"{boundary}\n{CORPUS_META_PREFIX}{' | '.join(meta_parts)}\n{entry.text}")
+        else:
+            llm_parts.append(f"{boundary}\n{entry.text}")
+    return WeeklyCorpus(
+        source_text=PART_SEPARATOR.join(source_parts),
+        llm_text="\n\n".join(llm_parts),
+        messages=tuple(entries),
+        window_start=window_start,
+        window_end=window_end,
+        history_incomplete=history_incomplete,
     )
 
 
-def select_protocol(messages: list[dict], fixed_message_id: int | None = None) -> dict | None:
-    """Выбрать актуальный протокол из сохранённых сообщений сессии.
+def corpus_from_snapshot(data: dict) -> WeeklyCorpus:
+    """Восстановить корпус, ЗАФИКСИРОВАННЫЙ анализом (для публикации)."""
+    messages = tuple(
+        CorpusMessage(
+            message_id=int(m["message_id"]),
+            chat_id=m.get("chat_id"),
+            date=m.get("date"),
+            user_id=m.get("user_id"),
+            user_name=m.get("user_name"),
+            edited=bool(m.get("edited")),
+            edit_date=m.get("edit_date"),
+            text=m.get("text") or "",
+        )
+        for m in (data.get("messages") or [])
+    )
+    return WeeklyCorpus(
+        source_text=data.get("source_text") or "",
+        llm_text=data.get("llm_text") or "",
+        messages=messages,
+        history_incomplete=bool(data.get("history_incomplete")),
+    )
 
-    Возвращает «кандидат» — словарь основного (последнего) сообщения документа
-    плюс:
-      * ``combined_text`` — ПОЛНЫЙ текст документа: все части одного протокола,
-        склеенные хронологически через детерминированный разделитель
-        (PART_SEPARATOR). Именно этот текст уходит в LLM одним вызовом и в снимок;
-      * ``part_ids`` — message_id всех частей в порядке склейки (аудит: из чего
-        собран текст).
 
-    Если анализ уже выполнен и зафиксирован protocol_message_id, документ
-    берётся тот, что содержит это сообщение, а текст обрезается до частей
-    с message_id <= зафиксированного: вопросы созданы именно из этого текста,
-    а поздние сообщения остаются дополнениями и не «дописываются» задним числом.
-    Без фиксации приоритет документа: полноценность (score) -> свежая правка
-    (edit_date) -> поздний message_id. Собственные сообщения бота исключены.
+def append_late_messages(base: WeeklyCorpus, messages: list[dict]) -> WeeklyCorpus:
+    """Дописать к зафиксированному корпусу сообщения, появившиеся ПОСЛЕ анализа.
+
+    Инвариант публикации: текст документа обязан совпадать с текстом, по
+    которому проставлены статусы вопросов (якоря ``block:<i>``). Поэтому
+    проанализированная часть НЕ пересобирается (правка старого сообщения не
+    меняет документ и не сдвигает нумерацию блоков), а новые сообщения
+    добавляются строго в КОНЕЦ: индексы уже проанализированных блоков
+    сохраняются, поздний текст публикуется в примечаниях и не теряется.
     """
-    docs = group_protocol_documents(messages)
-    if not docs:
-        return None
-
-    doc: list[dict] | None = None
-    main: dict | None = None
-    if fixed_message_id is not None:
-        for d in docs:
-            hit = next((m for m in d if m["message_id"] == fixed_message_id), None)
-            if hit is not None:
-                doc, main = d, hit
-                break
-    if doc is None:
-        doc = max(docs, key=_doc_key)
-        main = max(doc, key=lambda m: m["message_id"])
-
-    parts = [m for m in doc if m["message_id"] <= main["message_id"]]
-    parts.sort(key=lambda m: m["message_id"])
-    combined = PART_SEPARATOR.join(_text_of(m) for m in parts)
-    return {
-        **main,
-        "combined_text": combined,
-        "part_ids": tuple(m["message_id"] for m in parts),
-        "part_count": len(parts),
-    }
+    known = set(base.message_ids)
+    late = [m for m in messages if int(m.get("message_id") or -1) not in known]
+    if not late:
+        return base
+    extra = build_corpus(late)
+    return WeeklyCorpus(
+        source_text=_join(base.source_text, extra.source_text),
+        llm_text=_join(base.llm_text, extra.llm_text),
+        messages=base.messages + extra.messages,
+        window_start=base.window_start,
+        window_end=base.window_end,
+        history_incomplete=base.history_incomplete,
+    )
 
 
-def candidate_text(candidate: dict | None) -> str:
-    """Полный текст документа-кандидата (все части протокола, по порядку)."""
-    if not candidate:
-        return ""
-    if "combined_text" in candidate:
-        return candidate["combined_text"]
-    return _text_of(candidate)
+def _join(a: str, b: str) -> str:
+    return f"{a}{PART_SEPARATOR}{b}" if a else b
 
 
-SUPPLEMENT_MARK = re.compile(r"(?i)\b(дополн|добав)")
+def has_protocol_heading_in_window(
+    messages: list[dict], window_start: datetime, window_end: datetime
+) -> bool:
+    """Есть ли в окне [window_start, window_end) сообщение, НАЧИНАЮЩЕЕСЯ с шапки.
 
-
-def select_supplements(messages: list[dict], main: dict | None) -> list[dict]:
-    """Дополнения к основному протоколу (публикуются вместе с ним).
-
-    Дополнение — сообщение ПОСЛЕ последней части основного документа
-    (message_id больше), не от бота, с непустым текстом, у которого score >= 0.5
-    (протокольный фрагмент, не ставший основным) ИЛИ в тексте есть маркер
-    «дополн…/добав…». Части самого документа (``part_ids`` кандидата) в
-    дополнения не попадают: их текст уже включён в основной. Возвращается
-    по возрастанию message_id. Дополнения НЕ анализируются повторно: вопросы
-    создаются только из основного протокола (вопросы по дополнениям появились
-    бы после дедлайна — их статусы собрать негде).
+    Проверка ПРИСУТСТВИЯ протокола (не выбор документа): сообщение человека,
+    первая непустая строка которого — «СОБРАНИЕ дд.мм.гг(гг)» и т.п. Окно
+    задаётся границами цикла (вт 22:00 — ср 06:00).
     """
-    if main is None:
-        return []
-    # части документа идентифицируются парой (message_id, chat_id): message_id
-    # уникален только в пределах чата
-    part_ids = set(main.get("part_ids") or ()) | {main["message_id"]}
-    own = {(m["message_id"], m["chat_id"]) for m in messages if m["message_id"] in part_ids}
-    if not own:
-        own = {(main["message_id"], main["chat_id"])}
-    main_mid = max(mid for mid, _ in own)
-    out: list[dict] = []
-    for m in sorted(messages, key=lambda x: x["message_id"]):
-        if (m["message_id"], m["chat_id"]) in own:
-            continue  # это часть основного документа
-        if m["message_id"] <= main_mid:
-            continue  # дополнения ищем только после основного
-        if m["payload"].get("is_bot"):
+    from .storage import parse_iso
+
+    for m in messages:
+        if not is_human_message(m):
             continue
-        text = _text_of(m).strip()
-        if not text:
+        payload = m.get("payload") or {}
+        ts = parse_iso(payload.get("date"))
+        if ts is None:
             continue
-        marked = bool(SUPPLEMENT_MARK.search(text))
-        if m["candidate_score"] >= 0.5 or marked:
-            out.append(
-                {
-                    "message_id": m["message_id"],
-                    "chat_id": m["chat_id"],
-                    "text": text,
-                    "score": m["candidate_score"],
-                    "marked": marked,
-                }
-            )
-    return out
+        if not (window_start <= ts < window_end):
+            continue
+        if starts_with_protocol_heading(message_text(m)):
+            return True
+    return False

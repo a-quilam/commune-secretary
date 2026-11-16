@@ -130,6 +130,27 @@ def starts_document(text: str) -> bool:
     return False
 
 
+# Заголовок протокола в НАЧАЛЕ сообщения: «СОБРАНИЕ 20.04.26», «СОБРАНИЕ 02.09.2026»,
+# «ПРОТОКОЛ 6 января» и т.п. Требуется и «сильное» слово, и дата — это проверка
+# ПРИСУТСТВИЯ протокола в окне вторник 22:00 — среда 06:00, а не выбор документа.
+_HEADING_WORD_RE = re.compile(r"^\s*(?:собрани\w*|протокол\w*)\b", re.IGNORECASE)
+_HEADING_DATE_RE = re.compile(r"\d{1,2}[.\-/]\d{1,2}[.\-/]\d{2,4}")
+
+
+def starts_with_protocol_heading(text: str) -> bool:
+    """Начинается ли сообщение с шапки протокола («СОБРАНИЕ 20.04.26»).
+
+    Проверка присутствия: первая непустая строка содержит «собрание/протокол»
+    и дату (дд.мм.гг или дд.мм.гггг). Не является правилом выбора документа —
+    используется только для решения о напоминании в окне вт 22:00 — ср 06:00.
+    """
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        return bool(_HEADING_WORD_RE.match(line) and _HEADING_DATE_RE.search(line))
+    return False
+
+
 def locate_quote(text: str, quote: str) -> int | None:
     """Найти ДОСЛОВНУЮ цитату в оригинале и вернуть якорь "block:<i>".
 

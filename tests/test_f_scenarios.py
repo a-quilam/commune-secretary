@@ -153,10 +153,14 @@ async def test_f1_normal_week_full_cycle(tmp_path) -> None:
 
     doc = final_doc(repo, session.id)
     text = doc["text"]
-    assert "1. Домофон" in text  # исходный текст сохранён
-    assert "✅ Сделано. Ответственный: Влад" in text
-    assert "⚪ Нет ответа" in text  # коврик никому не назначен
-    assert "Ответственный не найден" in text
+    # сводка: статусы/ответственные в блоках вопросов
+    assert "Статус: ✅ Сделано" in text
+    assert "Ответственный: Влад" in text
+    assert "Статус: ⚪ Нет ответа" in text  # коврик никому не назначен
+    assert "Ответственный: не определён" in text
+    # дословный исходник — отдельным приложением
+    assert "1. Домофон" in doc["source_text"], "исходный текст сохранён дословно"
+    assert "Присутствовали: Ян, Влад, Яся, Марк" in doc["source_text"]
     # напоминание не отправлялось (протокол был)
     reminders = [
         c
@@ -183,9 +187,9 @@ async def test_f1_protocol_text_preserved_line_by_line(tmp_path) -> None:
         for o in repo.outbox_by_session(sid)
         if o["kind"] in ("final_protocol", "final_protocol_part")
     ]
-    text = rows[0]["payload"]["text"]
-    # Документ v2 перенумеровывает ведущие числовые маркеры пунктов (§31),
-    # поэтому сравниваем строки с отбрасыванием маркера «N.»/«N)».
+    # Дословный исходник — ОТДЕЛЬНОЕ приложение (source_text), не сводка:
+    # сводка переформулирует пункты короткими заголовками, поэтому строки
+    # протокола сверяются по приложению.
     import re
 
     num_mark = re.compile(r"^\s*\d{1,3}[.)]\s+")
@@ -193,10 +197,10 @@ async def test_f1_protocol_text_preserved_line_by_line(tmp_path) -> None:
     def norm(line: str) -> str:
         return num_mark.sub("", line.strip())
 
-    doc_lines = {norm(ln) for ln in text.splitlines() if ln.strip()}
+    src_lines = {norm(ln) for ln in rows[0]["payload"]["source_text"].splitlines() if ln.strip()}
     for line in PROTOCOL.splitlines():
         if line.strip():
-            assert norm(line) in doc_lines, f"потеряна строка протокола: {line!r}"
+            assert norm(line) in src_lines, f"потеряна строка протокола: {line!r}"
 
 
 # ==== F2: цепочка переадресаций ====
@@ -236,7 +240,8 @@ async def test_f2_forward_chain_a_b_c(tmp_path) -> None:
     clock.set(msk(2026, 1, 13, 21, 30, 0))
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
-    assert "✅ Сделано. Ответственный: Влад" in text
+    assert "Статус: ✅ Сделано" in text
+    assert "Ответственный: Влад" in text
 
 
 async def test_f2_old_buttons_do_not_change_forwarded_question(tmp_path) -> None:
@@ -282,8 +287,12 @@ async def test_f3_partial_answers_last_addressee_shown(tmp_path) -> None:
     clock.set(msk(2026, 1, 13, 21, 30, 0))
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
-    assert "⚪ Нет ответа. Ответственный: Яся" in text
-    assert "✅" in text
+    tasks_zone = text.split("ЗАДАЧИ", 1)[1].split("ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ", 1)[0]
+    assert "Ответственный: Яся" in tasks_zone
+    assert "Статус: ⚪ Нет ответа" in tasks_zone
+    assert "Статус: ✅ Сделано" in text
+    # Яся получила опрос и не ответила — это названо отдельно
+    assert "Получили опрос и не ответили" in text
 
 
 async def test_f3_not_task_question_excluded_from_queue(tmp_path) -> None:
@@ -528,11 +537,13 @@ async def test_f6_all_messages_published_in_corpus(tmp_path) -> None:
     def norm(line: str) -> str:
         return num_mark.sub("", line.strip())
 
-    doc_lines = {norm(ln) for ln in text.splitlines() if ln.strip()}
+    doc = final_doc(repo, sid)
+    doc_lines = {norm(ln) for ln in doc["source_text"].splitlines() if ln.strip()}
     for src in (EARLY_MARKED, PROTOCOL, SUPPLEMENT_MARKED, SUPPLEMENT_SCORED):
         for line in src.splitlines():
             if line.strip():
                 assert norm(line) in doc_lines, f"потеряна строка: {line!r}"
+    assert "Актуализированный протокол" in text, "сводка отдельно от исходника"
     reminders = [
         c
         for c in api.messages(CHAT, "sendMessage")
@@ -563,6 +574,8 @@ async def test_f6_two_documents_in_one_week_corpus(tmp_path) -> None:
     assert snap["corpus"]["message_ids"] == [101, 102], "оба собрания в корпусе"
     assert "СОБРАНИЕ 07.01.26" in snap["protocol_text"]
     assert "1. Домофон" in snap["protocol_text"]
-    text = final_doc(repo, sid)["text"]
-    assert "СОБРАНИЕ 07.01.26" in text
-    assert "1. Домофон" in text
+    doc = final_doc(repo, sid)
+    source = doc["source_text"]
+    assert "СОБРАНИЕ 07.01.26" in source, "оба собрания дословно в исходнике"
+    assert "1. Домофон" in source
+    assert "Актуализированный протокол" in doc["text"]

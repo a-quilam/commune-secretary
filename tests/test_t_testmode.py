@@ -229,10 +229,8 @@ async def test_t7_start_after_finish_new_session(tmp_path):
 
 
 async def test_t8_text_preserved_in_snapshot(tmp_path):
-    """Снимок содержит исходный текст дословно; документ v2 сохраняет строки.
-
-    §31 разрешает перенумерацию ведущих числовых маркеров пунктов —
-    строки документа сравниваются с отбрасыванием маркера «N.»/«N)».
+    """Снимок содержит исходный текст дословно; исходник-приложение сохраняет
+    строки без потерь, сводка — отдельный отчёт по вопросам.
     """
     import re
 
@@ -248,10 +246,15 @@ async def test_t8_text_preserved_in_snapshot(tmp_path):
     assert snap["protocol_text"] == PROTOCOL, "текст протокола дословно"
     num_mark = re.compile(r"^\s*\d{1,3}[.)]\s+")
     doc = build_final_document(snap)
-    doc_lines = {num_mark.sub("", ln.strip()) for ln in doc.text.splitlines() if ln.strip()}
+    # дословные строки протокола — в ИСХОДНИКЕ (приложении), а не в сводке
+    src_lines = {num_mark.sub("", ln.strip()) for ln in doc.source_text.splitlines() if ln.strip()}
     for line in PROTOCOL.splitlines():
         if line.strip():
-            assert num_mark.sub("", line.strip()) in doc_lines, f"потеряна строка: {line!r}"
+            assert num_mark.sub("", line.strip()) in src_lines, f"потеряна строка: {line!r}"
+    # сводка самодостаточна и не смешивает исходник с анализом
+    assert doc.text.startswith("📋 Актуализированный протокол")
+    assert "ЗАДАЧИ" in doc.text
+    assert "ПРОТОКОЛ собрания (вторник)" not in doc.text, "исходник не примешан к сводке"
 
 
 async def test_t9_finish_without_start(tmp_path):

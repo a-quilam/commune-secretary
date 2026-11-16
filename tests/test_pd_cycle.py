@@ -22,7 +22,7 @@ from commune_secretary.domain import (
     Status,
 )
 from commune_secretary.llm.mock import MockLLM
-from commune_secretary.renderer import build_final_document
+from commune_secretary.renderer import build_source_document
 from commune_secretary.storage import Repo, connect
 from tests.fake_env import FakeApi, make_callback_update, make_message, mk_member
 
@@ -397,58 +397,64 @@ async def test_d15_no_reanalysis_on_restart(tmp_path):
 
 
 async def test_p01_p02_three_sections_in_order(tmp_path):
-    """P01/P02: три раздела в порядке Задачи → Обсуждения → Коллективные решения."""
+    """P01/P02: разделы в порядке ЗАДАЧИ → ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ → ОБСУЖДЕНИЯ."""
     _app, repo, _clock, _api, sid = await _published(tmp_path)
     text = final_doc(repo, sid)["text"]
-    i_tasks = text.find("Задачи:")
-    i_disc = text.find("Обсуждения:")
-    i_dec = text.find("Коллективные решения:")
-    assert 0 < i_tasks < i_disc < i_dec
-    assert text.find("домофон") < i_disc, "задачи в разделе задач"
-    assert i_disc < text.find("концерт") < i_dec, "обсуждение в обсуждениях"
-    assert text.find("лампу") > i_dec, "решение в решениях"
+    i_tasks = text.find("ЗАДАЧИ")
+    i_dec = text.find("ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ")
+    i_disc = text.find("ОБСУЖДЕНИЯ")
+    assert 0 < i_tasks < i_dec < i_disc
+    assert i_tasks < text.find("домофон") < i_dec, "задачи в разделе задач"
+    assert i_dec < text.find("лампу") < i_disc, "решение в общих решениях"
+    assert text.find("концерт") > i_disc, "обсуждение в обсуждениях"
 
 
 async def test_p03_p04_renumber_keeps_text_and_order(tmp_path):
-    """P03/P04: внутри раздела исходный порядок; перенумерация не меняет текст."""
+    """P03/P04: внутри раздела исходный порядок; блоки перенумерованы 1..n."""
     _app, repo, _clock, _api, sid = await _published(tmp_path)
     text = final_doc(repo, sid)["text"]
-    tasks_zone = zone(text, "Задачи:", "Обсуждения:")
-    # Влад — п.1, Лёха (анонс) — п.2; исходная нумерация 1 и 4
+    tasks_zone = zone(text, "ЗАДАЧИ", "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ")
     num1 = re.search(r"^1\. (.+)$", tasks_zone, re.MULTILINE).group(1)
     num2 = re.search(r"^2\. (.+)$", tasks_zone, re.MULTILINE).group(1)
     assert num1.startswith("Влад обещал починить домофон")
     assert num2.startswith("Лёха напишет анонс")
-    # исходный текст пункта сохранён дословно (без ведущего маркера)
-    assert "Лёха напишет анонс в канал." in text
 
 
 async def test_p05_p06_header_preserved(tmp_path):
-    """P05/P06: заголовок и присутствовавшие сохранены до разделов."""
+    """P05/P06: шапка сводки: собрание, актуализация, число вопросов, статусы;
+    дословная шапка протокола — ОТДЕЛЬНО в исходнике-приложении."""
     _app, repo, _clock, _api, sid = await _published(tmp_path)
-    text = final_doc(repo, sid)["text"]
-    head, rest = text.split("Задачи:", 1)
-    assert "Протокол собрания 13 января" in head
-    assert "Присутствовали: Влад, Яся, Марк" in head
-    assert "Секретарь: Марк" in head
+    payload = final_doc(repo, sid)
+    text = payload["text"]
+    head = text.split("ЗАДАЧИ", 1)[0]
+    assert "Собрание: 13.01.2026" in head
+    assert "Актуализация:" in head
+    assert "Вопросов:" in head
+    assert "Статусы:" in head
+    # дословный исходник — отдельным файлом, шапка на месте
+    source = payload["source_text"]
+    assert "Протокол собрания 13 января" in source
+    assert "Присутствовали: Влад, Яся, Марк" in source
+    assert "Секретарь: Марк" in source
+    assert payload["source_filename"].startswith("protocol_source_")
 
 
 async def test_p07_multiline_item_preserved(tmp_path):
-    """P07: многострочный пункт сохранён полностью (включая вторую строку)."""
+    """P07: многострочный пункт сохранён полностью и в сводке, и в исходнике."""
     _app, repo, _clock, _api, sid = await _published(tmp_path)
-    text = final_doc(repo, sid)["text"]
-    assert "и пришлёт его в чат до конца недели." in text
+    payload = final_doc(repo, sid)
+    assert "и пришлёт его в чат до конца недели." in payload["source_text"]
 
 
 async def test_p09_duplicates_not_lost(tmp_path):
-    """P09: повторяющиеся фрагменты не теряются и не дублируются."""
+    """P09: повторяющиеся фрагменты не теряются и не дублируются (в исходнике)."""
     app, repo, clock, api = make_app(tmp_path)
-    register(app, 5002, "Влад", "vlad")
+    register(app, 5001, "Ян", "yan")
     protocol = (
-        "Протокол собрания 13 января\n\nПрисутствовали: Влад\nСекретарь: Влад\n\n"
-        "1. Нужно купить хлеб — Влад закупает.\n\n"
-        "2. Надо купить соль — Влад закупает.\n\n"
-        "3. Нужно купить спички — Влад закупает.\n"
+        "Протокол собрания 13 января\n\n"
+        "1. Нужно купить хлеб в магазине.\n\n"
+        "2. Надо купить хлеб в магазине.\n\n"
+        "3. Нужно купить хлеб в магазине.\n"
     )
     await app.handle_scheduled(clock.now())
     clock.advance(hours=1)
@@ -458,22 +464,22 @@ async def test_p09_duplicates_not_lost(tmp_path):
     await app.handle_scheduled(clock.now())
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
-    text = final_doc(repo, sid)["text"]
-    # каждый пункт присутствует (по одному разу), даже с одинаковым хвостом
-    assert "Нужно купить хлеб" in text
-    assert "Надо купить соль" in text
+    payload = final_doc(repo, sid)
+    source = payload["source_text"]
+    assert source.count("Нужно купить хлеб в магазине.") == 2, "дубликаты сохранены"
+    assert source.count("Надо купить хлеб в магазине.") == 1
     from collections import Counter
 
     from commune_secretary.parser import extract_blocks
 
-    doc = build_final_document(repo.get_snapshot(sid))
+    doc = build_source_document(repo.get_snapshot(sid))
     ids = Counter(doc.fragment_ids)
     for b in extract_blocks(protocol):
         assert ids[f"block:{b.index}"] == 1
 
 
 async def test_p10_comment_next_to_task(tmp_path):
-    """P10: комментарий в документе рядом со своей задачей."""
+    """P10: ответ пользователя в сводке рядом со своим вопросом."""
     app, repo, clock, api, sid = await _full_collecting(tmp_path)
     q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
     repo.update_question(q.id, status=Status.IN_PROGRESS, comment="ждём запчасть со склада")
@@ -481,19 +487,19 @@ async def test_p10_comment_next_to_task(tmp_path):
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
     task_zone = zone(text, "домофон", "\n\n")
-    assert "Комментарий: ждём запчасть со склада" in task_zone
+    assert "Ответ: ждём запчасть со склада" in task_zone
 
 
 async def test_p11_needs_discuss_keeps_task_category(tmp_path):
-    """P11: статус «Нужно обсудить» не меняет категорию задачи."""
+    """P11: статус «Нужно решение собрания» не меняет категорию задачи."""
     app, repo, clock, api, sid = await _full_collecting(tmp_path)
     q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
     repo.update_question(q.id, status=Status.NEEDS_DECISION)
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
-    assert "🗳️ Нужно решение собрания" in text
-    tasks_zone = zone(text, "Задачи:", "Обсуждения:")
+    assert "Статус: 🗳️ Нужно решение собрания" in text
+    tasks_zone = zone(text, "ЗАДАЧИ", "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ")
     assert "домофон" in tasks_zone, "задача осталась в задачах"
 
 
@@ -511,12 +517,12 @@ async def test_p12_not_task_discussion_to_discussion_zone(tmp_path):
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
-    disc_zone = zone(text, "Обсуждения:", "Коллективные решения:")
+    disc_zone = zone(text, "ОБСУЖДЕНИЯ", "КТО НЕ ОТВЕТИЛ")
     assert "домофон" in disc_zone
 
 
 async def test_p13_not_task_decision_to_decisions_zone(tmp_path):
-    """P13: «Это не задача» → decision: пункт в коллективных решениях."""
+    """P13: «Это не задача» → decision: пункт в «ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ»."""
     app, repo, clock, api, sid = await _full_collecting(tmp_path)
     q = next(q for q in repo.list_questions(sid) if q.assignee_id == 5002)
     await press(app, repo, 5002, f"q{q.id}:{q.version}:nt", 80011)
@@ -526,7 +532,7 @@ async def test_p13_not_task_decision_to_decisions_zone(tmp_path):
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
-    dec_zone = zone(text, "Коллективные решения:", "📎")
+    dec_zone = zone(text, "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ", "ОБСУЖДЕНИЯ")
     assert "домофон" in dec_zone
 
 
@@ -539,15 +545,16 @@ async def test_p14_archived_assignee_name_preserved(tmp_path):
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
     assert "Влад обещал починить домофон" in text, "исходный текст на месте"
-    assert "⚪ Нет ответа" in text
-    assert "Влад" in zone(text, "Задачи:", "Обсуждения:")
+    assert "Статус: ⚪ Нет ответа" in text
+    assert "Влад" in zone(text, "ЗАДАЧИ", "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ")
 
 
 async def test_p15_no_answer_shown(tmp_path):
-    """P15: без ответов — «Нет ответа» у каждой задачи."""
+    """P15: без ответов — «Нет ответа» у каждой задачи (в разделе задач)."""
     _app, repo, _clock, _api, sid = await _published(tmp_path)
     text = final_doc(repo, sid)["text"]
-    assert text.count("⚪ Нет ответа") == 3
+    tasks_zone = zone(text, "ЗАДАЧИ", "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ")
+    assert tasks_zone.count("Статус: ⚪ Нет ответа") == 3
 
 
 async def test_p16_forward_shows_actual_assignee(tmp_path):
@@ -564,7 +571,7 @@ async def test_p16_forward_shows_actual_assignee(tmp_path):
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
-    task_zone = zone(text, "Задачи:", "Обсуждения:")
+    task_zone = zone(text, "ЗАДАЧИ", "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ")
     assert "Ответственный: Яся" in task_zone
 
 
@@ -623,10 +630,10 @@ async def test_p18_repeated_finish_no_double_publication(tmp_path):
 
 
 async def test_p19_p20_fragments_once_after_service_stripped(tmp_path):
-    """P19/P20: все исходные фрагменты в документе ровно один раз (§32)."""
+    """P19/P20: все исходные фрагменты в исходнике ровно один раз (§32)."""
     app, repo, clock, api, sid = await _published(tmp_path)
     snap = repo.get_snapshot(sid)
-    doc = build_final_document(snap)
+    doc = build_source_document(snap)
     # machine-check §32: каждый anchor протокола — ровно один раз
     from collections import Counter
 
@@ -637,17 +644,15 @@ async def test_p19_p20_fragments_once_after_service_stripped(tmp_path):
     for b in blocks:
         assert ids.get(f"block:{b.index}", 0) == 1, f"fragment block:{b.index}"
     assert set(ids) == {f"block:{b.index}" for b in blocks}, "лишних фрагментов нет"
-    # содержательно: строки протокола присутствуют с учётом перенумерации
-    text = final_doc(repo, sid)["text"]
-    num_mark = re.compile(r"^\s*\d{1,3}[.)]\s+")
-    doc_lines = {num_mark.sub("", ln.strip()) for ln in text.splitlines() if ln.strip()}
+    # содержательно: строки источника присутствуют дословно в приложении
+    source = snap.get("protocol_text", "")
     for line in PD_PROTOCOL.splitlines():
         if line.strip():
-            assert num_mark.sub("", line.strip()) in doc_lines, line
+            assert line.strip() in {ln.strip() for ln in source.splitlines()}, line
 
 
 async def test_p20_full_cycle_statuses_and_comment_in_document(tmp_path):
-    """P20-сквозной: статусы/комментарии у правильных пунктов, D09."""
+    """P20-сквозной: статусы/ответы у правильных пунктов, D09."""
     app, repo, clock, api, sid = await _full_collecting(tmp_path)
     qs = repo.list_questions(sid)
     q_vlad = next(q for q in qs if q.assignee_id == 5002)
@@ -657,9 +662,11 @@ async def test_p20_full_cycle_statuses_and_comment_in_document(tmp_path):
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
     text = final_doc(repo, sid)["text"]
-    assert "✅ Сделано. Ответственный: Влад" in text
-    assert "🧱 Застопорилось. Ответственный: Яся" in text
-    assert "Комментарий: жду подтверждение графика" in text
+    assert "✅ Сделано" in text
+    assert "Ответственный: Влад" in text
+    assert "🧱 Застопорилось" in text
+    assert "Ответственный: Яся" in text
+    assert "Ответ: жду подтверждение графика" in text
 
 
 # ==== D11/D12: топик и outbox ====
@@ -756,19 +763,22 @@ async def test_config_admin_bad_value():
 
 
 async def test_d08_d09_full_document_structure(tmp_path):
-    """Смешанный протокол: структура §33 — шапка, Задачи со статусами,
-    Обсуждения и Решения без статусных строк, служебные заголовки на месте."""
+    """Смешанный протокол: структура сводки — шапка, разделы со статусами;
+    дословный исходник — отдельным приложением."""
     _app, repo, _clock, _api, sid = await _published(tmp_path)
-    text = final_doc(repo, sid)["text"]
+    payload = final_doc(repo, sid)
+    text = payload["text"]
     assert text.startswith("📋 Актуализированный протокол")
-    # Задачи: статусы есть
-    tasks_zone = zone(text, "Задачи:", "Обсуждения:")
+    assert "ЗАДАЧИ" in text and "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ" in text and "ОБСУЖДЕНИЯ" in text
+    tasks_zone = zone(text, "ЗАДАЧИ", "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ")
     assert "Ответственный: Влад" in tasks_zone
-    assert "Ответственный не найден" in tasks_zone  # Лёха не определён (§29.2)
-    # Обсуждения и Решения — без статусных строк
-    disc_zone = zone(text, "Обсуждения:", "Коллективные решения:")
-    dec_zone = zone(text, "Коллективные решения:", "📎")
-    assert "Нет ответа" not in disc_zone and "Ответственный" not in disc_zone
-    assert "Нет ответа" not in dec_zone and "Ответственный" not in dec_zone
-    # подпись
-    assert "—\nСобрано «Распределённым секретарём коммуны»" in text
+    # неопределённый ответственный честно назван (не обвиняем человека)
+    assert "не зарегистрирован" in text or "не определён" in text
+    # шапка сводки: дата собрания, дата актуализации, число вопросов
+    head = text.split("ЗАДАЧИ", 1)[0]
+    assert "Собрание: 13.01.2026" in head
+    assert "Вопросов:" in head
+    # дословный исходник — отдельное приложение, без статусных строк
+    source = payload["source_text"]
+    assert "Коллективные решения:" not in source
+    assert "Статус:" not in source

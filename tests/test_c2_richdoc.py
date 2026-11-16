@@ -1,17 +1,19 @@
-"""Пакет C: настоящий Rich Message итогового протокола — визуальная структура.
+"""Пакет C: настоящий Rich Message итоговой СВОДКИ — визуальная структура.
 
-C1  заголовок документа — heading size 2; шапка протокола — paragraph'ы;
-C2  разделы — heading size 4 («Задачи:», «Обсуждения:», «Коллективные решения:»);
-C3  пункты — list с value = номер; статусные строки и комментарии — в том же
-    item, bold-шапка + plain-остаток (не всё bold);
-C4  многострочный пункт: все строки в ТОМ ЖЕ item (продолжение не отрывается);
-C5  строки исходника (URL, повторы) сохраняются ровно один раз;
-C6  короткий протокол: ровно один sendRichMessage, без sendDocument/sendMessage;
-C7  длинный протокол: несколько частей; каждая часть <= 30000 симв.; ни одна
-    часть не заканчивается heading'ом (нет «висячих» заголовков);
-C8  перенос заголовка на границе частей: heading в начале следующей части;
-C9  use_rich="on" успех: sendMessage-публикации нет (молчаливой подмены нет);
-C10 preserve_check инварианты на богатом протоколе (3 категории+комментарии).
+Формат v3 (живой дефект 16.11.2026): сводка — самостоятельный отчёт,
+дословный исходник — отдельным файлом-приложением.
+
+C1  заголовок сводки — heading size 2; шапка (собрание/актуализация/статусы)
+    — paragraph'ы с bold-ярлыками;
+C2  разделы (ЗАДАЧИ / ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ / ОБСУЖДЕНИЯ) — heading size 4;
+C3  пункты — list с обязательным label и value = номер; строки «Ответственный:»,
+    «Статус:», «Ответ:» — в том же item (bold-ярлык + plain-остаток);
+C4  короткая сводка: ровно один sendRichMessage + файл исходника;
+C5  строки сводки — ровно один раз; URL исходника не искажён (в приложении);
+C6  длинная сводка: несколько частей; каждая <= 30000 симв.; ни одна часть не
+    заканчивается heading'ом (нет «висячих» заголовков);
+C7  перенос заголовка на границе частей: heading в начале следующей части;
+C9  инвариант flat_text_of: конкатенация rich-текста == текст сводки построчно.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from commune_secretary.tg.rich_adapter import (
     flat_text_of,
     split_protocol_blocks,
 )
+from tests.test_e_publish import add_all_questions, long_protocol
 from tests.test_ux2_fix_d import (
     ASSIGNEES,
     CHAT,
@@ -41,8 +44,8 @@ from tests.test_ux2_fix_d import (
 
 
 async def test_c01_header_and_section_headings(tmp_path):
-    """Заголовок документа — heading size 2; «Задачи:»/«Обсуждения:»/
-    «Коллективные решения:» — heading size 4; шапка — не заголовок."""
+    """Заголовок сводки — heading size 2; разделы ЗАДАЧИ / ПОВЕСТКА И ОБЩИЕ
+    РЕШЕНИЯ / ОБСУЖДЕНИЯ — heading size 4; шапка — не заголовок."""
     protocol = PROTOCOL + (
         "\n6. Стоит обсудить расписание дежурств — кто когда подменяет.\n"
         "7. Решили собрание переносить на 20:00 — теперь раньше.\n"
@@ -79,23 +82,28 @@ async def test_c01_header_and_section_headings(tmp_path):
         all_blocks.extend(c.payload["rich_message"]["blocks"])
     heads = [b for b in all_blocks if b.get("type") == "heading"]
     by_text = {b["text"]: b["size"] for b in heads}
-    assert by_text.get("Задачи:") == 4
-    assert by_text.get("Обсуждения:") == 4
-    assert by_text.get("Коллективные решения:") == 4
+    assert by_text.get("ЗАДАЧИ") == 4
+    assert by_text.get("ОБСУЖДЕНИЯ") == 4
+    assert by_text.get("ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ") == 4
     doc_head = next(b for b in heads if "Актуализированный протокол" in b["text"])
     assert doc_head["size"] == 2
-    # шапка протокола — paragraph'ы, не headings
+    # шапка сводки — paragraph'ы, не headings
     assert not any(
-        b.get("type") == "heading" and "Присутствовали" in (b.get("text") or "") for b in all_blocks
+        b.get("type") == "heading" and "Собрание:" in (b.get("text") or "") for b in all_blocks
     )
+    # шапка содержит даты и число вопросов
+    paras = [flat_text([b]) for b in all_blocks if b.get("type") == "paragraph"]
+    assert any("Собрание: 06.01.2026" in p for p in paras)
+    assert any("Актуализация:" in p and "(МСК)" in p for p in paras)
+    assert any(p.startswith("Вопросов:") for p in paras)
 
 
 # ==== C3: списки, статусы, точечный bold ====
 
 
 async def test_c02_numbered_items_with_status_in_item(tmp_path):
-    """Пункты-задачи — list items со value; статусная строка в том же item;
-    статус — bold-шапка + plain-остаток (не «всё bold»)."""
+    """Пункты-задачи — list items с label и value; строки ответственного/статуса/
+    ответа — в том же item; ярлык — bold, остаток — plain-строка."""
     app, repo, clock, api, sid, blocks = await seed_full(tmp_path)
     qid = add_question(
         repo,
@@ -119,78 +127,63 @@ async def test_c02_numbered_items_with_status_in_item(tmp_path):
     assert lists
     items = [it for b in lists for it in b["items"]]
     vals = [it.get("value") for it in items]
-    assert vals == [1, 2, 3, 4, 5], "value = перенумерованные номера пунктов"
-    # вопрос отвечен только у первых двух: у остальных «Нет ответа»
+    assert vals == [1, 2], "value = перенумерованные номера вопросов в сводке"
+    assert all(it.get("label") for it in items), "label обязателен в list item"
     done_item = next(it for it in items if NEEDLES[0] in flat_text(it["blocks"]))
-    # статус и комментарий в том же item
     item_flat = flat_text(done_item["blocks"])
-    assert "✅ Сделано. Ответственный: Ян" in item_flat
-    assert "Комментарий: взял деньги у Веры" in item_flat
-    # bold только на «шапке»: статусный параграф — RichText [bold, plain]
+    assert "Ответственный: Ян" in item_flat
+    assert "Статус: ✅ Сделано" in item_flat
+    assert "Ответ: взял деньги у Веры" in item_flat
+    # bold только на ярлыке: каждый RichText-параграф = [bold, plain-строка]
     rich_paras = [pb for pb in done_item["blocks"] if isinstance(pb.get("text"), list)]
-    assert rich_paras, "статусные строки размечены RichText"
+    assert rich_paras, "строки блока размечены RichText"
     for pb in rich_paras:
         nodes = pb["text"]
-        assert nodes[0]["type"] == "bold"
+        assert isinstance(nodes[0], dict) and nodes[0]["type"] == "bold"
         assert len(nodes) >= 2, "не всё bold: есть plain-остаток"
-        assert all(len(n["text"]) > 0 for n in nodes)
+        # plain-остаток — СТРОКА, а не узел {"type":"plain"} (иначе 400 от Telegram)
+        assert all(isinstance(n, str) for n in nodes[1:])
 
 
-# ==== C4: многострочные пункты ====
-
-
-async def test_c03_multiline_item_stays_in_item(tmp_path):
-    """Продолжение многострочного пункта остаётся в том же list-item."""
-    protocol = PROTOCOL + (
-        "\n6. Нужно провести большую уборку в зале и на кухне\n"
-        "перед приходом гостей в субботу,\n"
-        "расписать дежурства по дням недели.\n"
-    )
-    app, repo, clock, api, sid, blocks = await seed_full(tmp_path, protocol)
-    add_question(repo, sid, blocks, "уборку", at=clock.now(), assignee_id=5003, assignee_name="Яся")
-    await close_at_deadline(app, clock)
-    all_blocks: list[dict] = []
-    for c in rich_calls(api, CHAT):
-        all_blocks.extend(c.payload["rich_message"]["blocks"])
-    items = [it for b in all_blocks if b.get("type") == "list" for it in b["items"]]
-    clean_item = next(it for it in items if "уборку" in flat_text(it["blocks"]))
-    item_flat = flat_text(clean_item["blocks"])
-    assert "перед приходом гостей в субботу," in item_flat
-    assert "расписать дежурства по дням недели." in item_flat
-    # строка-продолжение не стала отдельным paragraph-блоком верхнего уровня
-    top_flat = [flat_text([b]) for b in all_blocks if b.get("type") == "paragraph"]
-    assert not any("перед приходом гостей" in t for t in top_flat)
-
-
-# ==== C5: сохранность строк и URL ====
+# ==== C4/C5: сохранность строк и URL ====
 
 
 async def test_c04_lines_and_url_exactly_once(tmp_path):
-    """Каждая непустая строка документа есть в rich-тексте ровно один раз; URL не искажён."""
+    """Строки сводки есть в rich-тексте ровно один раз; URL исходника сохранён
+    дословно в файле-приложении."""
     protocol = PROTOCOL + "\n6. Нужно прочитать регламент по ссылке https://example.com/дом до среды.\n"
     app, repo, clock, api, sid, blocks = await seed_full(tmp_path, protocol)
     add_question(
         repo, sid, blocks, NEEDLES[0], at=clock.now(), assignee_id=5001, assignee_name="Ян"
     )
     await close_at_deadline(app, clock)
-    rows = [o for o in repo.outbox_by_session(sid) if o["kind"] == "final_protocol"]
-    doc = rows[0]["payload"]["text"]
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
+    doc = "\n".join(
+        o["payload"]["text"] for o in sorted(rows, key=lambda o: o["payload"].get("part_no", 0))
+    )
     rich_doc = "\n".join(flat_text(c.payload["rich_message"]["blocks"]) for c in rich_calls(api, CHAT))
     doc_counter = Counter(ln.strip() for ln in doc.splitlines() if ln.strip())
     rich_counter = Counter(ln.strip() for ln in rich_doc.splitlines() if ln.strip())
-    missing = doc_counter - rich_counter
-    missing.pop("—", None)
-    assert not missing, f"потеряны строки документа: {dict(missing)}"
-    extra = rich_counter - doc_counter
-    assert not extra, f"лишние строки: {dict(extra)}"
-    assert "https://example.com/дом" in rich_doc
+    assert not (doc_counter - rich_counter), f"потеряны строки сводки: {dict(doc_counter - rich_counter)}"
+    assert not (rich_counter - doc_counter), f"лишние строки: {dict(rich_counter - doc_counter)}"
+    source_docs = [
+        d for d in api.messages(CHAT, "sendDocument") if "protocol_source_" in d.payload["filename"]
+    ]
+    assert source_docs, "исходник приложен отдельным файлом"
+    src = source_docs[0].payload["document"].decode("utf-8")
+    assert "https://example.com/дом" in src
 
 
-# ==== C6/C9: короткий протокол — ровно один rich, без подмен ====
+# ==== C6: короткая сводка — ровно один rich, исходник файлом ====
 
 
 async def test_c05_short_protocol_single_rich_no_substitution(tmp_path):
-    """Короткий протокол: 1 sendRichMessage; sendDocument и sendMessage-публикации нет."""
+    """Короткая сводка: 1 sendRichMessage; sendMessage-публикации нет;
+    документом уходит только исходник."""
     app, repo, clock, api, sid, blocks = await seed_full(tmp_path)
     add_question(
         repo, sid, blocks, NEEDLES[0], at=clock.now(), assignee_id=5001, assignee_name="Ян"
@@ -198,7 +191,8 @@ async def test_c05_short_protocol_single_rich_no_substitution(tmp_path):
     await close_at_deadline(app, clock)
     rich = rich_calls(api, CHAT)
     assert len(rich) == 1
-    assert api.messages(CHAT, "sendDocument") == []
+    docs = api.messages(CHAT, "sendDocument")
+    assert all("protocol_source_" in d.payload["filename"] for d in docs)
     msgs = [
         c
         for c in api.messages(CHAT, "sendMessage")
@@ -211,22 +205,10 @@ async def test_c05_short_protocol_single_rich_no_substitution(tmp_path):
 
 
 async def test_c06_long_protocol_no_dangling_heading(tmp_path):
-    """Длинный протокол: >=2 частей; каждая <=30000 симв.; ни одна часть не
+    """Длинная сводка: >=2 частей; каждая <=30000 симв.; ни одна часть не
     заканчивается heading-блоком; строки все на месте."""
-    from tests.test_e_publish import long_protocol
-
-    protocol = long_protocol(n=230)
-    app, repo, clock, api, sid, blocks = await seed_full(tmp_path, protocol)
-    add_question(
-        repo,
-        sid,
-        blocks,
-        "материал номер 3",
-        at=clock.now(),
-        assignee_id=5001,
-        assignee_name="Ян",
-        status=Status.DONE,
-    )
+    app, repo, clock, api, sid, blocks = await seed_full(tmp_path, long_protocol(n=230))
+    add_all_questions(repo, sid, blocks, at=clock.now())
     await close_at_deadline(app, clock)
     parts = rich_calls(api, CHAT)
     assert len(parts) >= 2
@@ -238,6 +220,11 @@ async def test_c06_long_protocol_no_dangling_heading(tmp_path):
     flat_all = "\n".join(flat_text(c.payload["rich_message"]["blocks"]) for c in parts)
     for i in range(1, 231):
         assert f"материал номер {i}" in flat_all
+    # нумерация страниц — у каждой части
+    for i, c in enumerate(parts, start=1):
+        assert f"Сводка — часть {i} из {len(parts)}" in flat_text(
+            c.payload["rich_message"]["blocks"]
+        )
 
 
 def test_c07_split_moves_heading_to_next_part():
@@ -250,13 +237,24 @@ def test_c07_split_moves_heading_to_next_part():
             {
                 "type": "list",
                 "items": [
-                    {"blocks": [{"type": "paragraph", "text": f"{i}. " + "х" * 950}], "value": i}
+                    {
+                        "label": str(i),
+                        "value": i,
+                        "blocks": [{"type": "paragraph", "text": f"{i}. " + "х" * 950}],
+                    }
                 ],
             }
         )
     # заголовок на границе
-    blocks.append({"type": "heading", "text": "Обсуждения:", "size": 4})
-    blocks.append({"type": "list", "items": [{"blocks": [{"type": "paragraph", "text": "1. у"}]}]})
+    blocks.append({"type": "heading", "text": "ОБСУЖДЕНИЯ", "size": 4})
+    blocks.append(
+        {
+            "type": "list",
+            "items": [
+                {"label": "1", "value": 1, "blocks": [{"type": "paragraph", "text": "1. у"}]}
+            ],
+        }
+    )
     parts = split_protocol_blocks(blocks, limit_blocks=400, limit_chars=30000)
     assert len(parts) >= 2
     for part in parts:
@@ -287,25 +285,39 @@ def test_c09_build_blocks_richtext_concat_doublesource():
     """Инвариант flat_text_of: конкатенация rich-текста == renderer-текст
     построчно (мультимножество непустых строк)."""
     text = (
-        "📋 Актуализированный протокол — 13.01.2026\n"
+        "📋 Актуализированный протокол\n"
+        "Собрание: 06.01.2026\n"
+        "Актуализация: 13.01.2026 (МСК)\n"
+        "Вопросов: 2\n"
+        "Статусы: ✅ Сделано — 1 · ⚪ Нет ответа — 1\n"
         "\n"
-        "Протокол собрания 6 января\n"
-        "Присутствовали: Ян, Влад\n"
-        "\n"
-        "Задачи:\n"
+        "ЗАДАЧИ\n"
         "\n"
         "1. Купить хлеб до пятницы.\n"
-        "✅ Сделано. Ответственный: Ян\n"
-        "Комментарий: взял у Веры\n"
+        "Ответственный: Ян\n"
+        "Статус: ✅ Сделано\n"
+        "Ответ: взял у Веры\n"
         "2. Починить кран.\n"
-        "⚪ Нет ответа. Ответственный: Влад\n"
+        "Ответственный: Влад\n"
+        "Статус: ⚪ Нет ответа\n"
+        "Ответ: — Опрос не доставлялся\n"
         "\n"
-        "—\n"
-        "Собрано «Распределённым секретарём коммуны». Полный исходный текст протокола включён без изменений.\n"
+        "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ\n"
+        "\n"
+        "Вопросов в этом разделе нет.\n"
+        "\n"
+        "ОБСУЖДЕНИЯ\n"
+        "\n"
+        "Вопросов в этом разделе нет.\n"
+        "\n"
+        "КТО НЕ ОТВЕТИЛ\n"
+        "\n"
+        "Все, кому доставлялся опрос, ответили.\n"
     )
     blocks = build_protocol_blocks(text)
     flat = flat_text_of(blocks)
     src_counter = Counter(ln.strip() for ln in text.splitlines() if ln.strip())
     doc_counter = Counter(ln.strip() for ln in flat.splitlines() if ln.strip())
-    src_counter.pop("—", None)
-    assert doc_counter == src_counter
+    assert doc_counter == src_counter, (
+        f"+{dict(doc_counter - src_counter)} -{dict(src_counter - doc_counter)}"
+    )

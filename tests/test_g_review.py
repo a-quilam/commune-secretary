@@ -280,17 +280,17 @@ def test_g8_config_invalid_float():
 
 
 def test_g9_header_date_is_msk():
-    """Дедлайн вт 21:30 MSK = ср по UTC; заголовок и имя файла — MSK-дата."""
+    """Дедлайн вт 21:30 MSK = ср по UTC; дата заголовка и имя файла — MSK-дата."""
 
     bounds = compute_cycle(msk(2026, 1, 6, 22, 0))
-    snap = snapshot_questions(
-        [], type("S", (), {"id": 1, "cycle_start": bounds.start, "cycle_end": bounds.end})()
-    )
+    session = type(
+        "S", (), {"id": 1, "cycle_start": bounds.start, "cycle_end": bounds.end, "is_test": False}
+    )()
+    snap = snapshot_questions([], session, bounds.end)
     doc = build_final_document(snap)
-    assert "13.01.2026" in doc.text, "дата заголовка по MSK"
-    assert doc.filename == "protocol_13.01.2026.txt".replace(".", "") or doc.filename.startswith(
-        "protocol_"
-    )
+    # дедлайн вт 21:30 MSK — это уже среда по UTC, но отчёт датируется MSK-днём
+    assert "13.01.2026" in doc.text, "дата актуализации по MSK"
+    assert "14012026" not in doc.filename, "имя файла не должно уезжать на UTC-сутки"
     assert "13012026" in doc.filename, "имя файла по MSK-дате"
 
 

@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from commune_secretary.app import App
@@ -45,6 +47,9 @@ TUE_END = msk(2026, 1, 13, 21, 30)
 # Пункты протокола -> anchor'ы block:3..block:7
 NEEDLES = ["хлеб", "кран", "отчёт", "дрова", "полку"]
 ASSIGNEES = [(5001, "Ян"), (5002, "Влад"), (5005, "Лиза"), (5004, "Марк"), (5003, "Яся")]
+
+# Нумерованный пункт («1. …») — по нему длинный протокол превращается в вопросы.
+_NUM_MARK_RE = re.compile(r"^\s*\d{1,3}[.)]\s+")
 
 
 def long_protocol(n: int = 40) -> str:
@@ -163,6 +168,29 @@ def add_question(
     )
 
 
+def add_all_questions(repo: Repo, sid: int, blocks, *, at, status=Status.DONE) -> int:
+    """Добавить КАЖДЫЙ нумерованный пункт длинного протокола как вопрос.
+
+    Нужно, чтобы сводка (а не дословный исходник) перевалила лимит 4096:
+    в новом формате длину сводки задают именно вопросы с их статусами.
+    """
+    n = 0
+    for b in blocks:
+        if _NUM_MARK_RE.match(b.text):
+            add_question(
+                repo,
+                sid,
+                blocks,
+                b.text[:30],
+                at=at,
+                assignee_id=5001,
+                assignee_name="Ян",
+                status=status,
+            )
+            n += 1
+    return n
+
+
 def close_at_deadline(app: App, clock: FakeClock, minutes: int = 0):
     clock.set(TUE_END)
     clock.advance(minutes=minutes)
@@ -203,7 +231,7 @@ def db_count(repo: Repo, table: str, sid: int) -> int:
 
 
 async def test_e01_all_answered_markers_and_responsible(tmp_path):
-    """Все ответили: каждый вопрос получает свой маркер и «Ответственный:»."""
+    """Все ответили: каждый вопрос получает свой статус и «Ответственный:»."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
     statuses = [
         Status.DONE,
@@ -221,22 +249,22 @@ async def test_e01_all_answered_markers_and_responsible(tmp_path):
         qids.append(qid)
     await close_at_deadline(app, clock)
     text = final_text(repo, sid)
-    for marker in ("✅", "🛠", "💤", "🧱", "🗳️"):
-        assert marker in text, marker
+    # статусы — единый словарь domain.Status (icon/title), без изобретённых иконок
+    for st in statuses:
+        assert f"Статус: {st.icon} {st.title}" in text, st
     assert text.count("Ответственный:") == 5
     assert [repo.get_question(q).status for q in qids] == statuses
 
 
 async def test_e02_no_answers_shown(tmp_path):
-    """Никто не ответил: в тексте «⚪» и «Нет ответа»."""
+    """Никто не ответил: у каждого вопроса «⚪ Нет ответа»."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
     for needle, (uid, name) in zip(NEEDLES, ASSIGNEES, strict=False):
         add_question(repo, sid, blocks, needle, at=clock.now(), assignee_id=uid, assignee_name=name)
     await close_at_deadline(app, clock)
     text = final_text(repo, sid)
-    assert "⚪" in text
-    assert "Нет ответа" in text
-    assert text.count("Нет ответа") >= 5
+    tasks_zone = text.split("ЗАДАЧИ", 1)[1].split("ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ", 1)[0]
+    assert tasks_zone.count("Статус: ⚪ Нет ответа") == 5
 
 
 async def test_e03_partial_answers_responsible_named(tmp_path):
@@ -281,8 +309,8 @@ async def test_e04_forwarded_question_shows_last_addressee(tmp_path):
 
 
 async def test_e05_not_task_discussion_no_no_answer_line(tmp_path):
-    """«Это не задача» (discussion): вопрос в разделе «Обсуждения:», без
-    статусных строк и маркеров."""
+    """«Это не задача» (discussion): вопрос уходит в раздел «ОБСУЖДЕНИЯ» —
+    не остаётся в «ЗАДАЧИ» и не выглядит решением."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
     q1 = add_question(
         repo, sid, blocks, NEEDLES[0], at=clock.now(), assignee_id=5001, assignee_name="Ян"
@@ -292,42 +320,44 @@ async def test_e05_not_task_discussion_no_no_answer_line(tmp_path):
         add_question(repo, sid, blocks, needle, at=clock.now(), assignee_id=uid, assignee_name=name)
     await close_at_deadline(app, clock)
     text = final_text(repo, sid)
-    # вопрос ушёл в раздел «Обсуждения:» — вне раздела «Задачи:»
-    tasks_zone = text.split("Задачи:", 1)[1].split("Обсуждения:", 1)[0]
+    tasks_zone = text.split("ЗАДАЧИ", 1)[1].split("ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ", 1)[0]
     assert NEEDLES[0] not in tasks_zone, "not_task-вопрос не должен остаться в разделе задач"
-    assert "Обсуждения:" in text
-    disc_zone = text.split("Обсуждения:", 1)[1].split("Коллективные решения:", 1)[0]
-    assert NEEDLES[0] in disc_zone
-    # в обсуждении нет статусных строк: ни «Нет ответа», ни маркера решения
-    assert "Нет ответа" not in disc_zone
+    disc_zone = text.split("ОБСУЖДЕНИЯ", 1)[1].split("КТО НЕ ОТВЕТИЛ", 1)[0]
+    assert NEEDLES[0] in disc_zone, "не-задача в разделе обсуждений"
+    # обсуждение не приписано разделу общих решений
     assert "🗳️" not in disc_zone
 
 
 async def test_e06_long_protocol_sent_as_document(tmp_path):
-    """Протокол > 4096 символов: отправка через sendDocument, filename protocol_*."""
+    """Сводка > 4096 символов: отправляется файлом, filename protocol_*;
+    дословный исходник — отдельным приложением."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path, protocol_text=long_protocol())
-    add_question(
-        repo,
-        sid,
-        blocks,
-        "материал номер 3",
-        at=clock.now(),
-        assignee_id=5001,
-        assignee_name="Ян",
-        status=Status.DONE,
-    )
+    n = add_all_questions(repo, sid, blocks, at=clock.now())
+    assert n == 40, "все пункты длинного протокола стали вопросами"
     await close_at_deadline(app, clock)
     docs = api.messages(CHAT, "sendDocument")
-    assert docs, "длинный протокол должен уйти файлом"
-    assert docs[0].payload["filename"].startswith("protocol_")
-    assert docs[0].payload["message_thread_id"] == THREAD
-    assert docs[0].payload["document"].decode("utf-8").count("Ответственный:") == 1
+    assert docs, "длинная сводка должна уйти файлом"
+    summary_docs = [d for d in docs if "protocol_source_" not in d.payload["filename"]]
+    assert summary_docs, "сводка должна уйти файлом, а не только исходник"
+    summary_doc = summary_docs[0]
+    assert summary_doc.payload["filename"].startswith("protocol_")
+    assert summary_doc.payload["message_thread_id"] == THREAD
+    body = summary_doc.payload["document"].decode("utf-8")
+    assert body.startswith("📋 Актуализированный протокол")
+    assert body.count("Ответственный:") == 40
+    assert "ЗАДАЧИ" in body
+    # исходник приложен отдельным файлом с дословным текстом
+    source_docs = [d for d in docs if "protocol_source_" in d.payload["filename"]]
+    assert source_docs, "исходник должен идти отдельным приложением"
+    src = source_docs[0].payload["document"].decode("utf-8")
+    assert "материал номер 40" in src
+    assert "Ответственный:" not in src, "исходник дословный, без статусных строк"
     rows = final_rows(repo, sid)
     assert len(rows) == 1 and rows[0]["status"] == "sent"
 
 
 async def test_e07_short_protocol_sent_as_message(tmp_path):
-    """Короткий протокол: обычный sendMessage, без документа."""
+    """Короткая сводка: обычный sendMessage; исходник — отдельным файлом."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
     add_question(
         repo,
@@ -340,15 +370,18 @@ async def test_e07_short_protocol_sent_as_message(tmp_path):
         status=Status.IN_PROGRESS,
     )
     await close_at_deadline(app, clock)
-    assert api.messages(CHAT, "sendDocument") == []
+    docs = api.messages(CHAT, "sendDocument")
+    assert len(docs) == 1 and "protocol_source_" in docs[0].payload["filename"], (
+        "документом идёт только исходник; сводка — сообщением"
+    )
     msgs = api.messages(CHAT, "sendMessage")
-    assert msgs, "короткий протокол должен уйти сообщением"
+    assert msgs, "короткая сводка должна уйти сообщением"
     assert "📋 Актуализированный протокол" in msgs[0].payload["text"]
     assert msgs[0].payload["text"] == final_text(repo, sid)
 
 
 async def test_e08_preserve_check_and_original_lines_kept(tmp_path):
-    """Сохранность исходного текста: preserve_check ok и все строки протокола в документе."""
+    """Сохранность: preserve_check ok; все строки протокола — в исходнике."""
     app, repo, clock, api, sid, blocks = await seed(tmp_path)
     add_question(
         repo,
@@ -366,24 +399,22 @@ async def test_e08_preserve_check_and_original_lines_kept(tmp_path):
     ok, missing = preserve_check(snapshot)
     assert ok is True, missing
     assert missing == []
-    text = final_text(repo, sid)
-    doc_lines = {ln.strip() for ln in text.splitlines()}
+    payload = final_rows(repo, sid)[0]["payload"]
+    source_lines = {ln.strip() for ln in payload["source_text"].splitlines()}
     for line in PROTOCOL.splitlines():
         if line.strip():
-            assert line.strip() in doc_lines, f"строка протокола потеряна: {line!r}"
+            assert line.strip() in source_lines, f"строка протокола потеряна: {line!r}"
 
 
 async def test_e09_send_failure_keeps_pending_then_retry_delivers(tmp_path):
     """Сбой отправки: outbox остаётся pending, state=closed, без падения; потом доставлено."""
-    flaky = FlakyApi({"sendDocument": 2})  # первые два вызова sendDocument падают
-    app, repo, clock, api, sid, blocks = await seed(
-        tmp_path, protocol_text=long_protocol(), api=flaky
-    )
+    flaky = FlakyApi({"sendMessage": 2})  # первые два вызова sendMessage падают
+    app, repo, clock, api, sid, blocks = await seed(tmp_path, api=flaky)
     add_question(
         repo,
         sid,
         blocks,
-        "материал номер 3",
+        NEEDLES[0],
         at=clock.now(),
         assignee_id=5001,
         assignee_name="Ян",
@@ -399,21 +430,19 @@ async def test_e09_send_failure_keeps_pending_then_retry_delivers(tmp_path):
     assert session.state is SessionState.CLOSED
     assert session.closed_at is not None
     # сбой закончился -> повторная доставка
-    flaky._remaining["sendDocument"] = 0
+    flaky._remaining["sendMessage"] = 0
     clock.advance(minutes=5)
     await app.handle_scheduled(clock.now())
     rows = final_rows(repo, sid)
     assert rows[0]["status"] == "sent"
     assert rows[0]["tg_message_id"] is not None
-    assert len(api.messages(CHAT, "sendDocument")) == 1
+    assert len(api.messages(CHAT, "sendMessage")) == 1
 
 
 async def test_e10_restart_during_publication_delivers_exactly_once(tmp_path):
     """Перезапуск во время публикации: недоставленный outbox доставлен новым App ровно раз."""
-    flaky = FlakyApi({"sendDocument": 2})
-    app, repo, clock, api, sid, blocks = await seed(
-        tmp_path, protocol_text=long_protocol(), api=flaky
-    )
+    flaky = FlakyApi({"sendMessage": 2})
+    app, repo, clock, api, sid, blocks = await seed(tmp_path, api=flaky)
     clock.set(TUE_END)
     await app.handle_scheduled(clock.now())
     rows = final_rows(repo, sid)
@@ -426,7 +455,7 @@ async def test_e10_restart_during_publication_delivers_exactly_once(tmp_path):
     assert len(rows) == 1, "final_protocol должен быть один"
     assert rows[0]["status"] == "sent"
     assert rows[0]["tg_message_id"] is not None
-    assert len(api2.messages(CHAT, "sendDocument")) == 1, "ровно одна доставка документа"
+    assert len(api2.messages(CHAT, "sendMessage")) == 1, "ровно одна доставка сводки"
 
 
 async def test_e11_old_session_purged_after_new_cycle(tmp_path):

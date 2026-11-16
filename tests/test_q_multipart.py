@@ -593,8 +593,18 @@ async def test_q4_snapshot_and_document_use_whole_corpus(tmp_path):
         if o["kind"] in ("final_protocol", "final_protocol_part")
     ]
     assert outbox, "финальный документ поставлен в очередь"
-    text = outbox[0]["payload"]["text"]
-    assert "СОБРАНИЕ 20.04.26" in text and "ахаха" in text, "весь корпус в документе"
+    payload = outbox[0]["payload"]
+    # Сводка — самостоятельный отчёт; дословный корпус (оба протокола + реплика)
+    # сохраняется отдельным приложением-исходником без потерь. Пустые строки —
+    # разделители блоков, поэтому сверяются непустые строки (дословно, по порядку).
+    src_lines = [ln.rstrip() for ln in payload["source_text"].splitlines() if ln.strip()]
+    exp_lines = [ln.rstrip() for ln in expected.splitlines() if ln.strip()]
+    assert src_lines == exp_lines, "исходник = весь захваченный корпус"
+    assert "СОБРАНИЕ 20.04.26" in payload["source_text"]
+    assert "ахаха" in payload["source_text"]
+    text = payload["text"]
+    assert "Актуализированный протокол" in text
+    assert "ЗАДАЧИ" in text
 
 
 # ==== Q5: варианты ответов модели (Claude Haiku 5.5) ====

@@ -7,12 +7,14 @@ FakeApi (журнал вызовов) и SQLite (questions/ui_state/name_request
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import UTC, datetime
 
 from commune_secretary.app import App
 from commune_secretary.clock import msk
 from commune_secretary.config import Settings
 from commune_secretary.domain import (
+    Category,
     MembershipState,
     RequestState,
     SessionState,
@@ -20,7 +22,9 @@ from commune_secretary.domain import (
     encode_admin,
 )
 from commune_secretary.llm.mock import MockLLM
+from commune_secretary.renderer import _short_heading, build_final_document, preserve_check
 from commune_secretary.storage import Repo, connect
+from commune_secretary.tg.rich_adapter import flat_text_of
 from tests.fake_env import FakeApi, FakeClock, make_callback_update, make_message, mk_member
 
 CHAT = -1002000
@@ -289,12 +293,12 @@ async def test_e2e01_regular_member(tmp_path):
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
     doc_text = final_doc(repo, sid)["text"]
-    tasks_zone = doc_text.split("Задачи:", 1)[1].split("Обсуждения:", 1)[0]
-    assert "✅ Сделано. Ответственный: Влад" in tasks_zone, tasks_zone
-    assert "🛠 В работе. Ответственный: Влад" in tasks_zone
-    assert "🗣 Нужно обсудить. Ответственный: Влад" in tasks_zone
-    assert "Комментарий: защёлка встала, ждём саморезы" in tasks_zone
-    assert doc_text.count("Ответственный: Влад") == 3
+    tasks_zone = doc_text.split("ЗАДАЧИ", 1)[1].split("ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ", 1)[0]
+    assert "Статус: ✅ Сделано" in tasks_zone, tasks_zone
+    assert "Статус: 🔄 В работе" in tasks_zone
+    assert "Статус: 💬 Обсуждение" in tasks_zone
+    assert "Ответ: защёлка встала, ждём саморезы" in tasks_zone
+    assert tasks_zone.count("Ответственный: Влад") == 3
 
 
 async def test_e2e01_step9_comment_button_opens_prompt(tmp_path):
@@ -365,7 +369,8 @@ async def test_e2e02_reassign_owner(tmp_path):
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
     doc_text = final_doc(repo, sid)["text"]
-    assert "✅ Сделано. Ответственный: Яся" in doc_text
+    assert "Статус: ✅ Сделано" in doc_text
+    assert "Ответственный: Яся" in doc_text
 
 
 # ==== E2E-03 — неизвестное имя (§51) ====
@@ -568,11 +573,12 @@ async def test_e2e04_archive_member(tmp_path):
     clock.set(DEADLINE)
     await app.handle_scheduled(clock.now())
     doc_text = final_doc(repo, sid)["text"]
-    tasks_zone = doc_text.split("Задачи:", 1)[1].split("Обсуждения:", 1)[0]
+    tasks_zone = doc_text.split("ЗАДАЧИ", 1)[1].split("ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ", 1)[0]
     assert "Влад" in tasks_zone, "исходное имя сохранено (§27)"
     # отвеченный до архива вопрос сохранил статус; неотвеченные — «Нет ответа»
-    assert "✅ Сделано. Ответственный: Влад" in tasks_zone, "записанный ответ не удалён"
-    assert tasks_zone.count("⚪ Нет ответа") == 2, tasks_zone
+    assert "Статус: ✅ Сделано" in tasks_zone, "записанный ответ не удалён"
+    assert "Ответственный: Влад" in tasks_zone
+    assert tasks_zone.count("Статус: ⚪ Нет ответа") == 2, tasks_zone
 
     # 7-8. Восстановление: снова доступен для будущих назначений (§27)
     assert repo.get_member(victim).membership_state is MembershipState.ARCHIVED
@@ -653,8 +659,9 @@ async def test_e2e05_test_cycle(tmp_path):
     assert doc_calls, "документ ушёл в тестовый топик"
     doc_text = doc_calls[-1].payload.get("text") or doc_calls[-1].payload.get("caption")
     assert "домофон" in doc_text
-    assert "✅ Сделано. Ответственный: Влад" in doc_text
-    assert "анонс выйдет в пятницу" in doc_text, "комментарий в документе"
+    assert "Статус: ✅ Сделано" in doc_text
+    assert "Ответственный: Влад" in doc_text
+    assert "Ответ: анонс выйдет в пятницу" in doc_text, "комментарий в документе"
     # в основной чат ничего не ушло
     assert not [c for c in api.calls if c.payload.get("chat_id") == CHAT]
 
@@ -761,6 +768,233 @@ async def test_e2e06_recovery(tmp_path):
     await app2.handle_scheduled(clock.now())
     doc_text = final_doc(repo2, sid)["text"]
     assert "домофон" in doc_text
-    assert "✅ Сделано. Ответственный: Влад" in doc_text, "сохранённый ответ в документе"
+    assert "Статус: ✅ Сделано" in doc_text, "сохранённый ответ в документе"
+    assert "Ответственный: Влад" in doc_text
     # имя осталось исходным (whois закрыт «Не знаю», §29.2)
     assert "Лёха напишет анонс" in doc_text
+
+
+# ==== E2E-07 — итоговая публикация: сводка + приложения (живой дефект 16.11.2026) ====
+
+
+# Полный тестовый корпус (29 пунктов, как в живой сессии 10): задачи трёх
+# зарегистрированных исполнителей, решения, обсуждения и пункт с
+# незарегистрированным «Лёхой». Каждый пункт начинается с TASK-маркера, поэтому
+# MockLLM классифицирует его (без маркера формулировка ушла бы в обсуждение).
+PROTOCOL_29 = """СОБРАНИЕ 13.01.26
+
+Присутствовали: Гоша, Яся, Марк, Влад
+Секретарь: Гоша
+
+1. Надо купить кварцевые лампы за 4-5к из общего бюджета — Гоша займётся закупкой.
+2. Надо починить домофон в подъезде — Гоша купит защёлку в выходные.
+3. Надо подготовить квартальный отчёт — Гоша закончит к среде.
+4. Надо оплатить домофонную компанию до конца месяца — Гоша заплатит по счёту.
+5. Надо заменить проводку в коридоре — Гоша согласует электрика на неделе.
+6. Надо повесить полку на кухне — Яся исполнитель, дедлайн в субботу.
+7. Надо привезти дрова на склад — Марк отвечает за доставку топлива.
+8. Надо разобрать кладовку — Влад займётся в выходные по плану.
+9. Надо починить смеситель на кухне — Яся договорится с мастером.
+10. Надо купить барные стулья — Марк закажет доставку на склад.
+11. Нужно решить, пускаем ли гостей из Питера в подвал — человек 10.
+12. Голосуем за перенос фрижной закупки на Алексеевскую — забирать за 900р.
+13. Решим вопрос с оплатой интернета на общем собрании.
+14. Нужно решить, покупаем ли новый коврик в прихожую.
+15. Решим, в какую комнату переставить шкаф под аквариум.
+16. Решим вопрос о дежурстве по ведению собрания на квартал.
+17. Нужно решить, чинить ли старую стиральную машину или покупать новую.
+18. Обсудим использование проектора для маппинга на мох.
+19. Проведём встречу по киноклубу: обсудим фильм про коммунаров.
+20. Пригласим на лекцию про кооперацию соседей из дома напротив.
+21. Почитаем вслух устав коммуны на следующей встрече.
+22. Проведём мастер-класс по ремонту велосипедов для желающих.
+23. Надо найти место для склада декораций — Лёха обещал помочь.
+24. Надо заказать инфоплакаты в нормальном размере, яркие цвета.
+25. Надо повесить расписание дежурств на видное место.
+26. Надо разобрать зелёную коробку с никчемостями.
+27. Надо докрасить окно изнутри кухни — купить белую краску.
+28. Надо установить камеру во дворе — кабель уже проложен.
+29. Надо заменить наличник на двери кухни — замер уже сделан.
+"""
+
+GOSHA = 5100  # инициатор теста = единственный получатель личных опросов (TEST_ONLY)
+
+
+async def _seed_test_cycle_29(tmp_path, **extra):
+    """Тестовая сессия с 29 вопросами: протокол -> /test_start -> опрос инициатора."""
+    app, repo, clock, api = make_app(
+        tmp_path,
+        llm=UnknownNameLLM(),
+        test_chat_id=TEST_CHAT,
+        test_thread_id=TEST_THREAD,
+        test_initiator_id=GOSHA,
+        test_only=True,
+        **extra,
+    )
+    for uid, name in ((GOSHA, "Гоша"), (5003, "Яся"), (5004, "Марк"), (5005, "Влад")):
+        register(app, uid, name)
+    upd = make_message(
+        PROTOCOL_29, user_id=GOSHA, chat_id=TEST_CHAT, thread_id=TEST_THREAD, message_id=85000
+    )
+    await app.handle_update(upd)
+    await send_cmd(app, "/test_start", uid=GOSHA, mid=85001)
+    await app.drain()
+    sid = repo.test_session().id
+    return app, repo, clock, api, sid
+
+
+async def test_e2e07_final_publication_structured_report(tmp_path):
+    """E2E-07: /test_finish публикует ЧИТАЕМУЮ структурированную сводку + приложения.
+
+    Живой дефект 16.11.2026: публикация была смесью сырого текста протокола и
+    обрывков вопросов без внятных статусов (rich-часть 1/3 -> failed с 400). Здесь
+    проверяются итоговый документ и то, что РЕАЛЬНО уходит в Telegram: части сводки,
+    архивный TXT сводки и дословный недельный исходник, адрес (тестовый топик).
+    """
+    app, repo, clock, api, sid = await _seed_test_cycle_29(tmp_path, use_rich="on")
+
+    # 1. Проанализированы все 29 пунктов, сессия в опросе
+    qs = repo.list_questions(sid)
+    assert len(qs) == 29, "все пункты корпуса стали вопросами"
+    assert {q.local_no for q in qs} == set(range(1, 30))
+    assert repo.get_session(sid).state is SessionState.COLLECTING
+    assert Counter(q.category for q in qs) == {
+        Category.TASK: 17,
+        Category.DECISION: 8,
+        Category.DISCUSSION: 4,
+    }
+
+    # 2. TEST_ONLY: личный опрос доставлен ТОЛЬКО инициатору — остальных не
+    #    беспокоили (молчание людей не приписывается им в документе).
+    delivery = repo.list_poll_delivery(sid)
+    assert [r["user_id"] for r in delivery] == [GOSHA]
+    assert delivery[0]["status"] == "sent"
+    assert any(e["kind"] == "test_dm_skipped" for e in repo.last_log(60))
+
+    # 3. Смешанные ответы инициатора: сделано / в работе / комментарий / молчание
+    mine = [q for q in qs if q.assignee_id == GOSHA and not q.not_task]
+    assert len(mine) == 5, "инициатор назначен на пять задач из корпуса"
+    await press(app, repo, GOSHA, f"q{mine[0].id}:{mine[0].version}:st:d", 90001)
+    await press(app, repo, GOSHA, f"q{mine[1].id}:{mine[1].version}:st:i", 90002)
+    q_cm = repo.get_question(mine[2].id)
+    await press(app, repo, GOSHA, f"q{q_cm.id}:{q_cm.version}:cm", 90003)
+    await send_text(app, GOSHA, "оплатил по счёту, жду подтверждения", 90004)
+    # mine[3] и mine[4] остаются без ответа (опрос доставлен -> «ответ не получен»)
+
+    # 4. «Это не задача»: своя задача -> общее решение (переклассификация в БД)
+    q_nt = repo.get_question(mine[3].id)
+    await press(app, repo, GOSHA, f"q{q_nt.id}:{q_nt.version}:nt", 90005)
+    await press(app, repo, GOSHA, f"q{q_nt.id}:{q_nt.version}:nc:r", 90006)
+    q_nt = repo.get_question(q_nt.id)
+    assert q_nt.not_task is True
+    assert q_nt.category is Category.DECISION
+    assert q_nt.status is Status.NEEDS_DECISION
+    assert q_nt.version == 2, "переклассификация подняла версию"
+
+    # 5. Публикация
+    await send_cmd(app, "/test_finish", uid=GOSHA, mid=85002)
+    sess = repo.get_session(sid)
+    assert sess.state is SessionState.CLOSED and sess.published_at is not None
+
+    # 6. Снимок — источник правды: статусы публикации совпадают с БД на момент фиксации
+    snap = repo.get_snapshot(sid)
+    assert snap is not None
+    snap_by_id = {q["id"]: q for q in snap["questions"]}
+    for q in repo.list_questions(sid):
+        assert snap_by_id[q.id]["status"] == q.status.value, "статус в снимке = БД"
+        assert snap_by_id[q.id]["category"] == q.category.value
+    assert snap_by_id[q_nt.id]["not_task"] is True
+    assert snap_by_id[q_nt.id]["category"] == "decision"
+
+    # 7. Готовый документ: структура и читаемость (детерминированно из снимка)
+    doc = build_final_document(snap)
+    assert doc.text.splitlines()[0] == "📋 Актуализированный протокол"
+    assert "Собрание: 13.01.2026" in doc.text, "дата СОБРАНИЯ из шапки (не дата отчёта)"
+    assert "Актуализация: 13.01.2026 (МСК)" in doc.text
+    assert "Вопросов: 29" in doc.text
+    for title in ("ЗАДАЧИ", "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ", "ОБСУЖДЕНИЯ", "КТО НЕ ОТВЕТИЛ"):
+        assert title in doc.text, f"раздел {title} присутствует"
+    # статусы — ровно словарь домена (icon/title), без выдуманных формулировок
+    assert "Статус: ✅ Сделано" in doc.text
+    assert "Статус: 🔄 В работе" in doc.text
+    assert "Ответ: оплатил по счёту, жду подтверждения" in doc.text
+    assert "Ответ: — Ответ не получен (опрос доставлен)" in doc.text
+    # отсутствие ответа объяснено у КОНКРЕТНОГО вопроса, и причина не обвиняет человека
+    assert "Ответ: — Не опрашивался (тестовый режим)" in doc.text
+    assert "Ответ: — Ответственный не зарегистрирован — опрос не доставлялся" in doc.text
+    # задача -> общее решение попала в «ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ» с текущим типом
+    decisions_zone = doc.text.split("ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ", 1)[1].split("ОБСУЖДЕНИЯ", 1)[0]
+    assert _short_heading(q_nt.source_text) in decisions_zone
+    assert "Статус: 🗳️ Нужно решение собрания" in decisions_zone
+    assert "Не опрашивались (тестовый режим" in doc.text
+    assert "ОТВЕТСТВЕННЫЕ НЕ ЗАРЕГИСТРИРОВАНЫ" in doc.text
+    assert "Лёха" in doc.text
+
+    # 8. Сохранность: исходник дословен, каждый блок/вопрос — ровно один раз
+    ok, missing = preserve_check(snap)
+    assert ok is True, missing
+
+    # 9. Что ФАКТИЧЕСКИ ушло в Telegram: сводка + архив сводки + дословный исходник
+    rich = api.messages(TEST_CHAT, "sendRichMessage")
+    assert rich, "сводка ушла rich-сообщениями"
+    for c in rich:
+        assert c.payload.get("message_thread_id") == TEST_THREAD
+    combined = "\n".join(flat_text_of(c.payload["rich_message"]["blocks"]) for c in rich)
+    assert "📋 Актуализированный протокол" in combined
+    assert "Статус: ✅ Сделано" in combined
+    docs = api.messages(TEST_CHAT, "sendDocument")
+    names = [c.payload["filename"] for c in docs]
+    assert any(n.startswith("protocol_13") for n in names), "архивный TXT сводки"
+    assert "protocol_source_13012026.txt" in names, "дословный недельный исходник"
+    for c in docs:
+        assert c.payload.get("message_thread_id") == TEST_THREAD
+    src = next(c for c in docs if "protocol_source_" in c.payload["filename"])
+    src_text = src.payload["document"].decode("utf-8")
+    for line in PROTOCOL_29.splitlines():
+        if line.strip():
+            assert line.strip() in src_text, f"строка корпуса потеряна: {line!r}"
+    assert "Ответственный:" not in src_text, "исходник дословный, без статусных строк"
+
+    # 10. В основной чат ничего не утекло; outbox доставил все части без потерь
+    assert not [c for c in api.calls if c.payload.get("chat_id") == CHAT]
+    rows = [
+        o
+        for o in repo.outbox_by_session(sid)
+        if o["kind"] in ("final_protocol", "final_protocol_part")
+    ]
+    assert rows and all(o["status"] == "sent" for o in rows), "ни одна часть не осталась failed"
+
+
+async def test_e2e07b_rich_modes_produce_readable_summary(tmp_path):
+    """E2E-07b: сводка читаема при use_rich=on/auto/off — в Telegram-payload'ах
+    есть статусы, и ни одна outbox-запись не осталась failed."""
+    for mode in ("on", "auto", "off"):
+        app, repo, clock, api, sid = await _seed_test_cycle_29(tmp_path / mode, use_rich=mode)
+        qs = repo.list_questions(sid)
+        mine = [q for q in qs if q.assignee_id == GOSHA and not q.not_task]
+        await press(app, repo, GOSHA, f"q{mine[0].id}:{mine[0].version}:st:d", 91001)
+        await send_cmd(app, "/test_finish", uid=GOSHA, mid=91002)
+
+        doc_text = final_doc(repo, sid)["text"]
+        assert "📋 Актуализированный протокол" in doc_text
+        assert "Статус: ✅ Сделано" in doc_text
+
+        summary_payloads: list[str] = []
+        for c in api.messages(TEST_CHAT):
+            if c.method == "sendRichMessage":
+                summary_payloads.append(flat_text_of(c.payload["rich_message"]["blocks"]))
+            elif c.method == "sendMessage" and "Актуализированный протокол" in (
+                c.payload.get("text") or ""
+            ):
+                summary_payloads.append(c.payload["text"])
+            elif c.method == "sendDocument" and "protocol_source_" not in c.payload["filename"]:
+                summary_payloads.append(c.payload["document"].decode("utf-8"))
+        joined = "\n".join(summary_payloads)
+        assert "Статус: ✅ Сделано" in joined, f"статус потерян в Telegram при use_rich={mode}"
+        assert "Ответственный:" in joined
+        rows = [
+            o
+            for o in repo.outbox_by_session(sid)
+            if o["kind"] in ("final_protocol", "final_protocol_part")
+        ]
+        assert rows and all(o["status"] == "sent" for o in rows), f"не доставлено при {mode}"

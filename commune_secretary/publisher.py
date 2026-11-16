@@ -65,14 +65,23 @@ def enqueue_final(
         "kind": "final_protocol",
         **address,
     }
+    if doc.source_text:
+        base_payload["source_text"] = doc.source_text
+        base_payload["source_filename"] = doc.source_filename or "protocol_source.txt"
     if not doc.is_long or use_rich == "off":
         return repo.enqueue_outbox(session_id, "final_protocol", base_payload)
     # длинный протокол: заранее делим на rich-части — по одной outbox-записи;
-    # полный архивный TXT кладём в payload ПОСЛЕДНЕЙ части (send_document уйдёт
-    # после доставки последней части, один раз; сбой файла не теряет публикацию)
-    from .tg.rich_adapter import build_protocol_blocks, flat_text_of, split_protocol_blocks
+    # полный архивный TXT СВОДКИ и дословный ИСХОДНИК — в payload ПОСЛЕДНЕЙ
+    # части (уйдут после доставки последней части, один раз; сбой файлов не
+    # теряет публикацию)
+    from .tg.rich_adapter import (
+        build_protocol_blocks,
+        flat_text_of,
+        split_protocol_blocks,
+        with_page_marks,
+    )
 
-    parts = split_protocol_blocks(build_protocol_blocks(doc.text))
+    parts = with_page_marks(split_protocol_blocks(build_protocol_blocks(doc.text)))
     part_rows: list[int] = []
     total = len(parts)
     for no, part in enumerate(parts, start=1):
@@ -86,7 +95,10 @@ def enqueue_final(
             **address,
         }
         if no == total:
-            payload["full_text"] = doc.text  # архивный TXT при последней части
+            payload["full_text"] = doc.text  # архивный TXT сводки при последней части
+            if doc.source_text:
+                payload["source_text"] = doc.source_text
+                payload["source_filename"] = doc.source_filename or "protocol_source.txt"
         part_rows.append(repo.enqueue_outbox(session_id, "final_protocol_part", payload))
     return part_rows[0] if part_rows else None
 
@@ -145,29 +157,61 @@ async def deliver_one(
     thread_id = payload.get("thread_id", thread_id)
     if thread_id is not None:
         thread_id = int(thread_id)
+    from .tg.rich_adapter import RichPublishError
+    from .tg.rich_adapter import fallback_publish as rich_fallback
     from .tg.rich_adapter import publish as rich_publish
 
     text = payload.get("text") or ""
-    document: bytes | None = None
+    is_part = kind == "final_protocol_part"
+    full_text = payload.get("full_text")
+    # Архивный файл ПОЛНОЙ сводки: у одиночной записи — сам текст, у последней
+    # части — full_text. На успешном rich-пути частей файл отправляется ниже;
+    # в fallback он — единственный носитель полного текста (не теряется).
+    archive_bytes: bytes | None = None
     if kind == "final_protocol" and (payload.get("is_long") or len(text) > 4096):
-        document = text.encode("utf-8")
+        archive_bytes = text.encode("utf-8")
+    elif is_part and full_text:
+        archive_bytes = full_text.encode("utf-8")
     try:
         result = await rich_publish(
             api,
             chat_id,
             thread_id,
             text,
-            document,
+            None if is_part else archive_bytes,
             use_rich,
             filename=payload.get("filename"),
             is_final_protocol=kind in ("final_protocol", "final_protocol_part"),
+            part_ready=is_part,
         )
+    except RichPublishError as exc:
+        # use_rich="on": rich-формат недоступен. НЕ теряем документ навсегда:
+        # доставляем обычным путём (sendDocument/sendMessage) с журналированием
+        # отката — иначе живой дефект 16.11.2026 (часть 1/3 -> failed) повторяется.
+        log.warning("outbox #%s rich-публикация недоступна, откат: %s", row["id"], exc)
+        repo.log("publish_rich_unavailable", f"outbox={row['id']} error={exc}")
+        fallback_doc = archive_bytes
+        try:
+            result = await rich_fallback(
+                api,
+                chat_id,
+                thread_id,
+                text,
+                fallback_doc,
+                f"rich недоступен: {exc}",
+                filename=payload.get("filename"),
+            )
+        except Exception as exc2:  # сеть/Telegram: остаётся pending для повтора
+            log.warning("outbox #%s откат тоже не удался: %s", row["id"], exc2)
+            _mark_attempt(repo, row, "pending", str(exc2))
+            return False
     except Exception as exc:  # сеть/Telegram/неизвестное: остаётся pending для повтора
         log.warning("outbox #%s доставка не удалась: %s", row["id"], exc)
         _mark_attempt(repo, row, "pending", str(exc))
         return False
-    if kind == "final_protocol_part" and payload.get("full_text"):
-        # архивный TXT при multi-part уходит один раз — при доставке последней части
+    # После успешной rich-доставки последней части прикладываем файлами:
+    # (1) архивный TXT полной СВОДКИ, (2) дословный ИСХОДНИК недельного корпуса.
+    if is_part and payload.get("full_text") and not result.fell_back:
         try:
             await api.send_document(
                 chat_id,
@@ -180,6 +224,21 @@ async def deliver_one(
             # файл не архивный критерий: rich-публикация доставлена, сбой журналируем
             log.warning("outbox #%s архивный файл не отправлен: %s", row["id"], exc)
             repo.log("publish_archive_failed", f"outbox={row['id']} error={exc!r}")
+    # Дословный ИСХОДНИК недельного корпуса — отдельным файлом при ЛЮБОМ
+    # способе доставки сводки (rich или откат): иначе живой дефект 16.11.2026
+    # (сбой rich -> файл-исходник молча теряется) воспроизводится.
+    if payload.get("source_text"):
+        try:
+            await api.send_document(
+                chat_id,
+                payload["source_text"].encode("utf-8"),
+                filename=payload.get("source_filename") or "protocol_source.txt",
+                caption="Исходный недельный протокол (дословно, без изменений)",
+                message_thread_id=thread_id,
+            )
+        except Exception as exc:
+            log.warning("outbox #%s исходник не отправлен: %s", row["id"], exc)
+            repo.log("publish_source_failed", f"outbox={row['id']} error={exc!r}")
     try:
         repo.mark_outbox(
             int(row["id"]),

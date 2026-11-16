@@ -5,10 +5,22 @@ Message: build_protocol_blocks превращает renderer-текст в бл�
 (heading/list/divider/footer/paragraph, статусные строки — bold+plain
 RichText), split_protocol_blocks делит на части по лимитам API
 (<=30000 символов, <=400 блоков), многочастность — отдельными
-sendRichMessage. Молчаливой подмены rich->text нет: в режиме use_rich="on"
-ошибка sendRichMessage кидает RichPublishError (запись остаётся pending
-в outbox); в режиме auto откат фиксируется в PublishResult
-(fell_back=True, note с причиной).
+sendRichMessage с нумерацией страниц.
+
+Ограничения формата Telegram (живой дефект 16.11.2026):
+  * RichText — это либо строка (plain), либо МАССИВ RichText, либо объект
+    RichText* («bold»/«italic»/…). Узла {"type":"plain"} НЕ существует —
+    Telegram отвечает 400 «Unsupported rich text type» и теряет всю часть.
+    Остаток строки поэтому кладётся как обычная СТРОКА, а не {"type":"plain"}.
+  * InputRichBlockListItem требует поле label (обязательное) — иначе
+    «Can't parse InputRichBlockListItem»; value при этом опционален.
+
+Молчаливой подмены rich->text нет: в режиме use_rich="on" ошибка
+sendRichMessage кидает RichPublishError, но publish при этом ОБЯЗАН
+деградировать без потери текста на уровне отправителя: deliver_one при
+RichPublishError повторяет отправку обычным путём (sendDocument/sendMessage),
+чтобы документ не терялся навсегда из-за формата; в режиме auto откат
+фиксируется в PublishResult (fell_back=True, note с причиной).
 """
 
 from __future__ import annotations
@@ -246,70 +258,63 @@ def _text_blocks(text: str) -> list[dict]:
     return [{"type": "paragraph", "text": ln} for ln in text.splitlines() if ln.strip()]
 
 
-# ==== построение rich-блоков итогового протокола ====
+# ==== построение rich-блоков итоговой СВОДКИ ====
 
 # Заголовок документа (первая строка renderer-текста).
-_PROTOCOL_HEADER_RE = re.compile(r"^📋 Актуализированный протокол\b")
+_PROTOCOL_HEADER_RE = re.compile(r"^📋 Актуализированный протокол")
 # Заголовки разделов: строка РОВНО равна одной из них (после strip).
 _PROTOCOL_SECTION_TITLES = (
-    "Задачи:",
-    "Обсуждения:",
-    "Коллективные решения:",
-    "Примечания:",
-    "📎 Дополнения к протоколу",
+    "ЗАДАЧИ",
+    "ПОВЕСТКА И ОБЩИЕ РЕШЕНИЯ",
+    "ОБСУЖДЕНИЯ",
+    "КТО НЕ ОТВЕТИЛ",
+    "ОТВЕТСТВЕННЫЕ НЕ ЗАРЕГИСТРИРОВАНЫ",
 )
-# Нумерованный пункт: «1.», «12)».
+# Нумерованный блок вопроса: «1. Заголовок».
 _NUM_ITEM_RE = re.compile(r"^(\d{1,3})[.)]\s")
-# Статусная строка задачи: эмодзи + текст до первой точки («✅ Сделано.»),
-# ответственный/остаток — plain (bold только на шапке статуса).
-_TASK_STATUS_HEAD_RE = re.compile(r"^(?:✅|🛠|💤|🧱|🗳️|🗣|⚪) [^.]+(?:\.[^.]+)*\.")
-_TASK_STATUS_RE = re.compile(r"^(?:✅|🛠|💤|🧱|🗳️|🗣|⚪) .*\.\s.*")
-# Комментарий под задачей.
-_COMMENT_RE = re.compile(r"^Комментарий:\s?")
+# Строки-ярлыки блока вопроса и шапки: «Статус: ✅ Сделано» — ярлык выделяем жирным.
+_LABEL_RE = re.compile(
+    r"^(Собрание|Актуализация|Вопросов|Статусы|Ответственный|Статус|Ответ):\s?"
+)
 # Подпись бота (последняя строка документа).
 _FOOTER_PREFIX = "Собрано «Распределённым секретарём"
 _DIVIDER = "—"
 
 
-def _bold_head_line(line: str, head_re: re.Pattern[str]) -> list[dict]:
-    """Статусная/комментарий-строка как RichText: bold на «шапке», остальное plain.
+def _label_rich(line: str) -> list[object]:
+    """RichText-строка с bold-ярлыком: [{"type":"bold","text":"Статус:"}, " …"].
 
-    Пример: «✅ Сделано. Ответственный: Ян» ->
-    [{"type": "bold", "text": "✅ Сделано"}, {"type": "plain", "text": ". Ответственный: Ян"}].
-    Конкатенация plain-частей даёт исходную строку дословно.
+    Остаток кладётся СТРОКОЙ (plain), а не {"type":"plain"}: узла «plain» в
+    Bot API НЕ существует — Telegram отвечает 400 и теряет всю часть.
+    Разделитель после ярлыка («Статус: ✅») сохраняется дословно: иначе плоский
+    текст части («Статус:✅ Сделано») перестал бы совпадать со сводкой.
     """
-    m = head_re.match(line)
+    m = _LABEL_RE.match(line)
     if not m:
-        return [{"type": "paragraph", "text": line}]
-    head, rest = m.group(0).rstrip(), line[len(m.group(0)) :]
-    rich: list[dict] = [{"type": "bold", "text": head}]
+        return [line]
+    head = m.group(0).rstrip()
+    sep = m.group(0)[len(head) :]  # пробел после двоеточия, если был
+    rest = sep + line[len(m.group(0)) :]
+    rich: list[object] = [{"type": "bold", "text": head}]
     if rest:
-        rich.append({"type": "plain", "text": rest})
-    return [{"type": "paragraph", "text": rich}]
-
-
-def _status_rich(line: str) -> list[dict]:
-    """RichText-узлы статусной строки задачи («✅ Сделано. Ответственный: Ян»):
-    bold — «✅ Сделано.», plain — « Ответственный: Ян»."""
-    return _bold_head_line(line, _TASK_STATUS_HEAD_RE)
-
-
-def _comment_rich(line: str) -> list[dict]:
-    """RichText-узлы строки комментария («Комментарий: текст»):
-    bold — «Комментарий:», plain — « текст»."""
-    return _bold_head_line(line, re.compile(r"^Комментарий:"))
+        rich.append(rest)
+    return rich
 
 
 def build_protocol_blocks(text: str) -> list[dict]:
-    """Итоговый документ (renderer-текст) -> rich-блоки, строки дословно.
+    """СВОДКА (renderer-текст) -> rich-блоки; строки дословно, порядок сохранён.
 
-    Инвариант: конкатенация text-полей всех блоков (рекурсивно, с "\\n"
-    на элемент списка) содержит каждую непустую строку исходника ровно
-    один раз. Пустые строки — разметка, в блоки не попадают.
+    Инвариант flat_text_of: конкатенация текстовых узлов всех блоков
+    (рекурсивно, с "\\n" между блоками) содержит каждую непустую строку
+    сводки ровно один раз. Пустые строки — разметка, в блоки не попадают.
+
+    Каждый блок вопроса («N. заголовок» + строки ярлыков) — ОДИН элемент
+    списка (list item с обязательным label), поэтому при делении на части
+    блок вопроса не рвётся посередине.
     """
     lines = text.splitlines()
     out: list[dict] = []
-    pending_list: list[dict] | None = None  # текущий открытый list-блок
+    pending_list: dict | None = None  # текущий открытый list-блок
 
     def flush_list() -> None:
         nonlocal pending_list
@@ -317,75 +322,66 @@ def build_protocol_blocks(text: str) -> list[dict]:
             out.append(pending_list)
             pending_list = None
 
-    prev_numbered = False
     for raw in lines:
         line = raw.rstrip()
         if not line.strip():
-            # пустая строка НЕ закрывает список: статусные строки идут
-            # в элементе списка только непосредственно за пунктом
-            prev_numbered = False
+            # пустая строка — визуальный разделитель групп сводки
             continue
         stripped = line.strip()
 
         if _PROTOCOL_HEADER_RE.match(stripped) and not out and pending_list is None:
             flush_list()
             out.append({"type": "heading", "text": line, "size": 2})
-            prev_numbered = False
             continue
 
-        if stripped in _PROTOCOL_SECTION_TITLES and not prev_numbered:
-            # заголовок раздела; строка вида «Задачи:» СРАЗУ после пункта —
-            # продолжение многострочного пункта (не заголовок)
+        if stripped in _PROTOCOL_SECTION_TITLES:
             flush_list()
             out.append({"type": "heading", "text": line, "size": 4})
-            prev_numbered = False
-            continue
-
-        if line == _DIVIDER and not prev_numbered:
-            flush_list()
-            out.append({"type": "divider"})
-            prev_numbered = False
-            continue
-
-        if stripped.startswith(_FOOTER_PREFIX) and not prev_numbered:
-            flush_list()
-            out.append({"type": "footer", "text": line})
-            prev_numbered = False
             continue
 
         m = _NUM_ITEM_RE.match(stripped)
         if m:
-            # нумерованный пункт: открыть/продолжить list-группу
+            # новый блок вопроса: открыть/продолжить список; label обязателен
             if pending_list is None:
                 pending_list = {"type": "list", "items": []}
             pending_list["items"].append(
                 {
-                    "blocks": [{"type": "paragraph", "text": line}],
+                    "label": m.group(1),
                     "value": int(m.group(1)),
+                    "blocks": [{"type": "paragraph", "text": line}],
                 }
             )
-            prev_numbered = True
             continue
 
-        if pending_list is not None and pending_list["items"]:
-            # многострочный пункт: продолжение без числового маркера (а также
-            # статусная строка/комментарий) — В ТОМ ЖЕ элементе списка, дословно
-            if _TASK_STATUS_RE.match(stripped):
-                pending_list["items"][-1]["blocks"].extend(_status_rich(line))
-                continue
-            if _COMMENT_RE.match(stripped):
-                pending_list["items"][-1]["blocks"].extend(_comment_rich(line))
-                continue
-            # обычная строка: продолжение пункта (перенос), не новый блок
-            pending_list["items"][-1]["blocks"].append({"type": "paragraph", "text": line})
+        # строки-ярлыки блока вопроса продолжают ТОТ ЖЕ элемент списка
+        if pending_list is not None and pending_list["items"] and _LABEL_RE.match(stripped):
+            pending_list["items"][-1]["blocks"].append(
+                {"type": "paragraph", "text": _label_rich(line)}
+            )
             continue
 
         flush_list()
-        out.append({"type": "paragraph", "text": line})
-        prev_numbered = False
+        out.append({"type": "paragraph", "text": _label_rich(line)})
 
     flush_list()
     return out
+
+
+def with_page_marks(parts: list[list[dict]]) -> list[list[dict]]:
+    """Добавить нумерацию страниц: у каждой части при n>1 — заголовок «часть i/n».
+
+    Нумерация попадает и в rich-блок, и в payload (flat_text_of), поэтому
+    текст части совпадает с payload ровно. При единственной части ничего
+    не добавляется (заголовок-страница не нужен).
+    """
+    total = len(parts)
+    if total <= 1:
+        return parts
+    marked: list[list[dict]] = []
+    for i, part in enumerate(parts, start=1):
+        head = {"type": "heading", "text": f"Сводка — часть {i} из {total}", "size": 6}
+        marked.append([head, *part])
+    return marked
 
 
 def _short_caption(text: str) -> str:
@@ -413,6 +409,7 @@ async def publish(
     use_rich: str,
     filename: str | None = None,
     is_final_protocol: bool = False,
+    part_ready: bool = False,
 ) -> PublishResult:
     """Отправить сообщение: rich при on/auto, при ошибке — откат (кроме on).
 
@@ -421,6 +418,10 @@ async def publish(
     длины: build_protocol_blocks -> split_protocol_blocks -> sendRichMessage
     на каждую часть; документ (bytes) при наличии отправляется вторым
     сообщением как архив (sendDocument с filename).
+    part_ready=True: text — УЖЕ готовая часть (из outbox, с нумерацией страниц
+    от enqueue_final). Повторное деление недопустимо: вложенная нумерация
+    («часть 1 из 2» внутри «часть 2 из 5») разошлась бы с payload и разорвала
+    бы блоки. Часть отправляется ОДНИМ sendRichMessage.
     НЕ-протокольные тексты (уведомления): _text_blocks, только <= TG_TEXT_LIMIT.
     use_rich == "on": ошибка sendRichMessage КИДАЕТ RichPublishError —
     молчаливой подмены rich->text нет, публикация остаётся pending в outbox.
@@ -429,7 +430,7 @@ async def publish(
     """
     if is_final_protocol and use_rich in ("on", "auto"):
         blocks = build_protocol_blocks(text)
-        parts = split_protocol_blocks(blocks)
+        parts = [blocks] if part_ready else with_page_marks(split_protocol_blocks(blocks))
         try:
             results = await _send_rich_parts(api, chat_id, parts, thread_id)
         except TelegramError as e:
@@ -501,6 +502,27 @@ async def _send_rich(api, chat_id: int, blocks: list[dict], thread_id: int | Non
     if thread_id is not None:
         payload["message_thread_id"] = thread_id
     return await api.call("sendRichMessage", payload)
+
+
+async def fallback_publish(
+    api: _ApiLike,
+    chat_id: int,
+    thread_id: int | None,
+    text: str,
+    document: bytes | None,
+    note: str,
+    filename: str | None = None,
+) -> PublishResult:
+    """Публичная точка отката rich->обычный путь (sendDocument/sendMessage).
+
+    Используется delivery-слоем (publisher.deliver_one), когда rich-путь в
+    режиме use_rich="on" вернул RichPublishError: документ НЕ теряется
+    навсегда из-за формата (живой дефект 16.11.2026, часть 1/3 стала failed).
+    Подмена журналируется (fell_back=True, note с причиной) — не молчаливая.
+    """
+    return await _fallback(
+        api, chat_id, thread_id, text, document, note, fell_back=True, filename=filename
+    )
 
 
 async def _fallback(

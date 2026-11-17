@@ -295,20 +295,20 @@ async def test_openai_compat_ok_response():
     llm, http = _client_with(handler)
     try:
         text = "Протокол собрания\n\nНадо купить хлеб\n\nГолосуем?\n"
-        # strict: недословная цитата — отказ, а не тихое удаление
-        with pytest.raises(LLMError, match="не найдена дословно"):
-            await llm.analyze_protocol(text, _refs())
-        # нестрогий режим: legacy-поведение с warning'ом
-        llm.strict_analysis = False
+        # клиент НЕ фильтрует и НЕ отклоняет ответ: возвращает все items со схемой;
+        # проверка дословности цитат — у планировщика (analysis.verify_items)
         res = await llm.analyze_protocol(text, _refs())
         assert res.model == "test-model"  # model проставлен клиентом
-        assert [i.quote for i in res.items] == ["Надо купить хлеб", "Голосуем?"]
+        assert [i.quote for i in res.items] == [
+            "Надо купить хлеб",
+            "Голосуем?",
+            "Такого в тексте нет",
+        ], "недословная цитата не удаляется на клиенте"
         assert res.items[0].category.value == "task"
         assert res.items[0].owner == "Влад"
         assert res.items[1].category.value == "decision"
-        assert any("Такого в тексте нет" in w for w in res.warnings), "недословная цитата отброшена"
-        assert any("дословно" in w for w in res.warnings)
         assert "сырой ответ" in res.warnings
+        assert res.raw_response, "сырой ответ сохранён"
         # запрос правильной формы: ОДИН вызов, ПОЛНЫЙ текст в user-сообщении
         assert seen["url"].endswith("/v1/chat/completions")
         assert seen["auth"] == "Bearer secret-key"

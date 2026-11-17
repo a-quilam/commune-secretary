@@ -165,8 +165,72 @@ class CorpusIndex:
         """Полный склеенный исходник (совпадает с корпусом для проверки)."""
         return self.separator.join(s.text for s in self._segments)
 
+    def locate_all(self, quote: str, message_id: str | None = None) -> list[QuoteHit]:
+        """ВСЕ подтверждённые вхождения цитаты (а не только первое).
+
+        Одинаковая формулировка может встречаться в источнике несколько раз
+        (в одном сообщении или в разных). Возврат ВСЕХ кандидатов позволяет
+        вызывающему обнаружить неоднозначность, а не принять первое вхождение
+        (`.find()`) за истинное. Пустой список — цитата не подтверждена.
+
+        Порядок: сначала все точные совпадения; если их нет — все
+        нормализованные (типографика/пробелы). Возвращаемые диапазоны всегда
+        указывают на реальные позиции ИСХОДНОГО текста.
+        """
+        if not quote or not quote.strip():
+            return []
+        targets = self._targets(message_id)
+        if not targets:
+            return []
+        hits: list[QuoteHit] = []
+        # 1. точные совпадения (все вхождения во всех подходящих сегментах)
+        for seg in targets:
+            start = 0
+            while True:
+                idx = seg.text.find(quote, start)
+                if idx < 0:
+                    break
+                hits.append(
+                    QuoteHit(
+                        QuoteStatus.VERIFIED,
+                        start=seg.start + idx,
+                        end=seg.start + idx + len(quote),
+                        matched=quote,
+                        message_id=seg.message_id,
+                    )
+                )
+                start = idx + max(1, len(quote))
+        if hits:
+            return hits
+        # 2. нормализованные совпадения (типографика/пробелы)
+        nq, _ = _normalize_with_map(quote)
+        if nq.strip():
+            for seg in targets:
+                start = 0
+                while True:
+                    idx = seg.norm_text.find(nq, start)
+                    if idx < 0:
+                        break
+                    src_start = seg.norm_spans[idx][0]
+                    src_end = seg.norm_spans[idx + len(nq) - 1][1]
+                    hits.append(
+                        QuoteHit(
+                            QuoteStatus.RECOVERED,
+                            start=seg.start + src_start,
+                            end=seg.start + src_end,
+                            matched=seg.text[src_start:src_end],
+                            message_id=seg.message_id,
+                        )
+                    )
+                    start = idx + max(1, len(nq))
+        return hits
+
     def locate(self, quote: str, message_id: str | None = None) -> QuoteHit:
-        """Проверить цитату; при message_id — искать ТОЛЬКО в этом сообщении."""
+        """Проверить цитату; при message_id — искать ТОЛЬКО в этом сообщении.
+
+        Возвращает ПЕРВОЕ подтверждённое вхождение либо unverified с причиной.
+        Вызывающему, которому важна неоднозначность, нужен `locate_all`.
+        """
         if not quote or not quote.strip():
             return QuoteHit(QuoteStatus.UNVERIFIED, reason="пустая цитата")
         targets = self._targets(message_id)
@@ -176,32 +240,9 @@ class CorpusIndex:
                 reason=f"сообщение {message_id!r} не найдено в корпусе",
                 message_id=message_id,
             )
-        # 1. точное совпадение
-        for seg in targets:
-            idx = seg.text.find(quote)
-            if idx >= 0:
-                return QuoteHit(
-                    QuoteStatus.VERIFIED,
-                    start=seg.start + idx,
-                    end=seg.start + idx + len(quote),
-                    matched=quote,
-                    message_id=seg.message_id,
-                )
-        # 2. нормализованное совпадение (типографика/пробелы)
-        nq, _ = _normalize_with_map(quote)
-        if nq.strip():
-            for seg in targets:
-                idx = seg.norm_text.find(nq)
-                if idx >= 0:
-                    src_start = seg.norm_spans[idx][0]
-                    src_end = seg.norm_spans[idx + len(nq) - 1][1]
-                    return QuoteHit(
-                        QuoteStatus.RECOVERED,
-                        start=seg.start + src_start,
-                        end=seg.start + src_end,
-                        matched=seg.text[src_start:src_end],
-                        message_id=seg.message_id,
-                    )
+        hits = self.locate_all(quote, message_id)
+        if hits:
+            return hits[0]
         return QuoteHit(
             QuoteStatus.UNVERIFIED,
             reason="цитата не найдена дословно в протоколе (ни точным, ни типографическим совпадением)",

@@ -8,8 +8,8 @@
         (отметка попытки в SQLite стоит ДО сетевого вызова);
   G2-05 дедлайн при отказе анализа: диагностика, НЕ финальный протокол; исходник цел,
         личных опросов нет; состояние closed_no_protocol;
-  G2-06 структурная неполнота ответа (недословная цитата) -> LLMError, вопросов нет;
-  G2-07 дублирующиеся items -> LLMError (два item = один вопрос), атомарно;
+  G2-06 структурная неполнота ответа (недословная цитата) -> unverified, вопросов нет;
+  G2-07 полный повтор пункта отбрасывается, но ответ НЕ отклоняется целиком;
   G2-08 пустой items-список — валидная схема, но событие analysis_empty_items в журнале;
   G2-09 реальные ответы не «падают» при структурно корректном ответе (контроль);
   G2-10 тестовый режим и недельный цикл ведут себя согласованно при отказе анализа.
@@ -304,11 +304,16 @@ async def test_g2_06_nonverbatim_fails_atomically(tmp_path):
     assert repo.poll_delivery(sid, 5001) is None, "опросов нет"
 
 
-async def test_g2_07_duplicate_quotes_fail_atomically(tmp_path):
+async def test_g2_07_duplicate_quotes_do_not_break_run(tmp_path):
+    """Точный повтор пункта отбрасывается, но ответ НЕ отклоняется целиком:
+    достоверные вопросы создаются (ТЗ A6)."""
     app, repo, clock, api = await _seed_first_crash(tmp_path, DuplicateLLM())
     sid = repo.active_session().id
-    assert repo.list_questions(sid) == [], "дубль не превращается в вопрос-дубль"
-    assert repo.get_session(sid).llm_mode == "analysis_failed"
+    qs = repo.list_questions(sid)
+    assert qs, "достоверные вопросы созданы"
+    keys = {(q.source_message_id, q.quote_start, q.quote_end) for q in qs}
+    assert len(qs) == len(keys), "дубль не превращается в вопрос-дубль"
+    assert repo.get_session(sid).llm_mode != "analysis_failed"
 
 
 # ==== G2-08: пустой items — валидная схема, но журналируется ====

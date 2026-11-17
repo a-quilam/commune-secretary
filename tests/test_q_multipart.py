@@ -525,37 +525,38 @@ async def test_q4_late_message_appended_and_preserved(tmp_path):
     assert ok, f"документ потерял текст: {problems}"
 
 
-# ==== Q4b: согласованность проверки цитат клиента и планировщика ====
+# ==== Q4b: клиент отдаёт всё, планировщик — единственная точка проверки цитат ====
 
 
-def test_q4b_client_and_scheduler_quote_criteria_match():
-    """Служебные строки корпуса не проходят НИ клиент, НИ планировщик.
-
-    Клиент (strict) и планировщик проверяют дословность по исходному тексту
-    (без границ/метаданных), поэтому ответ не может пройти одну проверку и
-    упасть на другой.
-    """
+def test_q4b_scheduler_verifier_rejects_envelope_lines():
+    """Служебные строки корпуса НЕ являются исходным текстом и не становятся
+    вопросами: это проверяет планировщик (analysis.verify_items) по чистому
+    исходнику. Клиент же больше не отклоняет ответ целиком — он отдаёт items
+    дальше, а верификатор изолирует неподтверждённые (ТЗ A6)."""
+    from commune_secretary.analysis import verify_items
     from commune_secretary.llm.base import AnalysisItem, ClassificationResult
+    from commune_secretary.quotecheck import index_from_text
 
     c = build_corpus([_row(10, "Нужно купить хлеб", "2026-01-06T20:00:00+00:00")])
-    llm = OpenAICompatLLM("http://x/v1", "k", "anthropic/claude-haiku-5.5")
+    index = index_from_text(c.source_text)
     # служебная граница корпуса — не исходный текст
     with_envelope = ClassificationResult(
         items=[AnalysisItem(quote="════════ MESSAGE 10 ════════", category="task")]
     )
-    with pytest.raises(LLMError, match="не найдена дословно"):
-        llm._validate_quotes(with_envelope, c.source_text)
+    out = verify_items(with_envelope, index)
+    assert not out.verified and len(out.unverified) == 1
+    assert "не найдена дословно" in out.unverified[0].reason
     # мета-строка «Автор: …» корпуса — тоже не исходный текст
     with_meta = ClassificationResult(
         items=[AnalysisItem(quote="Автор: U5001", category="task")]
     )
-    with pytest.raises(LLMError, match="не найдена дословно"):
-        llm._validate_quotes(with_meta, c.source_text)
+    out2 = verify_items(with_meta, index)
+    assert not out2.verified and "не найдена дословно" in out2.unverified[0].reason
     # настоящая цитата принимается
     ok = ClassificationResult(
         items=[AnalysisItem(quote="Нужно купить хлеб", category="task")]
     )
-    assert len(llm._validate_quotes(ok, c.source_text).items) == 1
+    assert len(verify_items(ok, index).verified) == 1
 
 
 # ==== Q4: итоговый документ по всему корпусу ====

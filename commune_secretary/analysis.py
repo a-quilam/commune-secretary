@@ -1,15 +1,23 @@
 """Задача A: детерминированная обработка ответа модели (не семантика).
 
-Модуль — единственный источник правил «что считать принятым item» и «какое
-состояние у прогона анализа». Используется ОБОИМА сторонами (LLM-клиент и
-планировщик), поэтому критерии клиента и планировщика не могут разойтись.
+Модуль — ЕДИНСТВЕННЫЙ источник правил «что считать принятым item» и «какое
+состояние у прогона анализа». Проверка цитат выполняется здесь (планировщик),
+а не в LLM-клиенте: только у планировщика есть точный корпус с ID сообщений.
+LLM-клиент отвечает лишь за HTTP, сырой ответ и JSON/Pydantic-схему.
 
 Правила (ТЗ A4/A6):
 - цитата проверяется детерминированно (quotecheck) — точное совпадение,
   нормализация типографики либо unverified;
-- ДУБЛИКАТ цитаты (тот же вопрос дважды) отбрасывается: остаётся первый;
-- unverified items НЕ назначаются, НЕ опрашиваются и НЕ публикуются как факты:
-  они попадают в отдельный реестр (их возвращает verify_items) и в диагностику;
+- СОВПАДЕНИЕ ТЕКСТА ЦИТАТЫ НЕ ЯВЛЯЕТСЯ ОСНОВАНИЕМ ДЛЯ УДАЛЕНИЯ вопроса:
+  одинаковые формулировки в разных сообщениях — разные вопросы; несколько
+  самостоятельных пунктов из одного абзаца — разные вопросы;
+- НЕОДНОЗНАЧНОЕ сопоставление (цитата найдена в нескольких местах источника
+  либо несколько пунктов ссылаются на ОДИН И ТОТ ЖЕ фрагмент) — НЕ «первое
+  совпадение»: такой пункт не становится вопросом автоматически, а уходит в
+  реестр неподтверждённых на административную проверку;
+- unverified/неоднозначные items НЕ назначаются, НЕ опрашиваются и НЕ
+  публикуются как факты: они попадают в отдельный реестр (их возвращает
+  verify_items) и в диагностику;
 - состояние прогона: complete (все items подтверждены), partial (часть
   подтверждена, часть — нет), failed (не подтверждён НИ ОДИН item).
 
@@ -53,6 +61,9 @@ class UnverifiedItem:
     reason: str
     message_id: str | None = None
     index: int = 0  # порядковый номер в ответе модели (для диагностики)
+    # Неоднозначное сопоставление (цитата найдена в нескольких местах источника):
+    # такой пункт требует административной проверки, а не автоматического выбора.
+    ambiguous: bool = False
 
 
 @dataclass
@@ -61,6 +72,8 @@ class VerificationOutcome:
     unverified: list[UnverifiedItem] = field(default_factory=list)
     # Дубликаты: (индекс item, индекс первого item с той же подтверждённой цитатой)
     duplicates: list[tuple[int, int]] = field(default_factory=list)
+    # Неоднозначные items (подмножество unverified) — для административной проверки.
+    ambiguous: list[UnverifiedItem] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -97,32 +110,84 @@ class VerificationOutcome:
         return "; ".join(parts)
 
 
+def _item_signature(it: AnalysisItem) -> tuple[str, str, str]:
+    """Детерминированная «содержательная подпись» item (без fuzzy-матчинга).
+
+    Служит лишь для распознавания ПОЛНОГО повтора одного и того же пункта
+    (модель дважды вернула ровно тот же вопрос). Различие в категории,
+    ответственном или формулировке означает самостоятельный пункт, который
+    НЕ удаляется из-за совпадения цитаты.
+    """
+    owner = " ".join((it.owner or "").lower().split())
+    title = " ".join((it.title or "").lower().split())
+    cat = getattr(it.category, "value", it.category)
+    return (str(cat), owner, title)
+
+
 def verify_items(result: ClassificationResult, index: CorpusIndex) -> VerificationOutcome:
-    """Проверить все items ответа; дедуп по цитате; аннотировать статусы.
+    """Проверить все items ответа; аннотировать статусы (ТЗ A4/A6).
+
+    Ключевое правило (v0.1.1): СОВПАДЕНИЕ ТЕКСТА ЦИТАТЫ НЕ ЯВЛЯЕТСЯ ОСНОВАНИЕМ
+    ДЛЯ УДАЛЕНИЯ вопроса. Поэтому:
+    - одинаковые цитаты из РАЗНЫХ сообщений — разные вопросы (идентичность
+      включает id сообщения и проверенный диапазон источника);
+    - два содержательно разных действия из одного абзаца (разные категория/
+      ответственный/формулировка) — разные вопросы, даже при общей цитате;
+    - отбрасывается только ПОЛНЫЙ повтор одного и того же пункта (совпали
+      диапазон И содержательная подпись) — как дубль ответа модели.
+
+    Неоднозначность ПОИСКА (цитата найдена в источнике несколько раз) НЕ
+    разрешается выбором первого вхождения (`.find()`): такой пункт не
+    становится вопросом автоматически, а уходит в реестр неподтверждённых с
+    пометкой `ambiguous` — на административную проверку.
 
     Возвращает outcome; items в result НЕ мутируются (копии). Ни одна ошибка
     цитаты не «прощается» молча: причина каждой попадает в warnings/реестр.
     """
     out = VerificationOutcome(warnings=list(result.warnings))
-    seen: dict[str, int] = {}
+    seen: dict[str, tuple[int, tuple[str, str, str]]] = {}
     for idx, it in enumerate(result.items, start=1):
-        hit = index.locate(it.quote or "", it.source_message_id)
-        if hit.status is QuoteStatus.UNVERIFIED:
-            reason = hit.reason or "цитата не подтверждена"
+        quote = it.quote or ""
+        if not quote.strip():
+            reason = "пустая цитата"
             out.unverified.append(
-                UnverifiedItem(item=it, reason=reason, message_id=it.source_message_id, index=idx)
+                UnverifiedItem(
+                    item=it, reason=reason, message_id=it.source_message_id, index=idx
+                )
             )
             out.warnings.append(f"item #{idx}: {reason}")
             continue
-        if hit.matched and hit.matched in seen:
-            # Дубликат: два item с одной подтверждённой цитатой — один вопрос.
-            dup_of = seen[hit.matched]
-            out.duplicates.append((idx, dup_of))
-            out.warnings.append(
-                f"item #{idx}: дублирующая цитата (уже item #{dup_of}) — пропущена"
+        hits = index.locate_all(quote, it.source_message_id)
+        if not hits:
+            # причина отказа — из обычной проверки (сообщение не найдено / нет совпадений)
+            miss = index.locate(quote, it.source_message_id)
+            reason = miss.reason or "цитата не подтверждена"
+            out.unverified.append(
+                UnverifiedItem(
+                    item=it, reason=reason, message_id=it.source_message_id, index=idx
+                )
             )
+            out.warnings.append(f"item #{idx}: {reason}")
             continue
-        seen[hit.matched or ""] = idx
+        if len(hits) > 1:
+            # Цитата встречается в источнике НЕСКОЛЬКО раз: выбор первого
+            # вхождения был бы произвольным. Не угадываем — на проверку.
+            reason = (
+                "цитата найдена в нескольких местах источника "
+                f"({len(hits)} совпадений) — нужна административная проверка"
+            )
+            u = UnverifiedItem(
+                item=it,
+                reason=reason,
+                message_id=it.source_message_id,
+                index=idx,
+                ambiguous=True,
+            )
+            out.unverified.append(u)
+            out.ambiguous.append(u)
+            out.warnings.append(f"item #{idx}: {reason}")
+            continue
+        hit = hits[0]
         annotated = it.model_copy(
             update={
                 "quote_status": hit.status,
@@ -133,6 +198,37 @@ def verify_items(result: ClassificationResult, index: CorpusIndex) -> Verificati
                 "quote": hit.matched or it.quote,
             }
         )
+        # Идентичность = (id сообщения + проверенный диапазон). Совпадение
+        # ТЕКСТА без совпадения диапазона — НЕ дубль.
+        key = f"{hit.message_id}:{hit.start}:{hit.end}"
+        sig = _item_signature(it)
+        if key in seen:
+            first_idx, first_sig = seen[key]
+            if first_sig == sig:
+                # Полный повтор одного пункта — отбрасываем (дубль ответа модели).
+                out.duplicates.append((idx, first_idx))
+                out.warnings.append(
+                    f"item #{idx}: полный повтор item #{first_idx} — пропущен"
+                )
+                continue
+            # Разные пункты с общим фрагментом источника: НЕ удаляем ни один.
+            out.warnings.append(
+                f"item #{idx}: делит фрагмент источника с item #{first_idx} — "
+                "самостоятельный пункт сохранён"
+            )
+            out.verified.append(
+                VerifiedItem(
+                    item=annotated,
+                    status=hit.status,
+                    start=hit.start or 0,
+                    end=hit.end or 0,
+                    matched=hit.matched or it.quote,
+                    message_id=hit.message_id,
+                    index=idx,
+                )
+            )
+            continue
+        seen[key] = (idx, sig)
         out.verified.append(
             VerifiedItem(
                 item=annotated,

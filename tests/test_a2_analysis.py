@@ -185,12 +185,13 @@ async def test_a3_real_client_sends_full_text_single_call():
     assert "Ян" in user_msg and "Влад" in user_msg
 
 
-# ==== A4: недословная цитата — отказ анализа, не тихое удаление ====
+# ==== A4: недословная цитата — клиент отдаёт все items, верификация у планировщика ====
 
 
-async def test_a4_nonverbatim_quote_rejected_by_client():
-    """Strict-режим real-клиента: недословная цитата -> LLMError (опросы не
-    уходят); в нестрогом (тестовом) — warning и отбрасывание."""
+async def test_a4_nonverbatim_quote_client_passes_all_items_to_scheduler():
+    """Клиент отвечает только за схему: НЕ отбрасывает items и НЕ отклоняет
+    ответ целиком. Проверку цитат делает планировщик (analysis.verify_items),
+    который отделяет подтверждённые пункты от неподтверждённых (ТЗ A6)."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         content = json.dumps(
@@ -203,15 +204,20 @@ async def test_a4_nonverbatim_quote_rejected_by_client():
         )
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
+    from commune_secretary.analysis import verify_items
+    from commune_secretary.quotecheck import index_from_text
+
     llm, http = _client_with(handler)
     try:
-        with pytest.raises(LLMError, match="не найдена дословно"):
-            await llm.analyze_protocol("Нужно купить хлеб\n", _refs())
-        # нестрогий режим (legacy-поведение) доступен только для тестов клиента
-        llm.strict_analysis = False
         res = await llm.analyze_protocol("Нужно купить хлеб\n", _refs())
-        assert [i.quote for i in res.items] == ["Нужно купить хлеб"]
-        assert res.warnings, "отбрасывание зафиксировано warning'ом"
+        # клиент вернул ОБА пункта: фильтрация — не его задача
+        assert [i.quote for i in res.items] == ["Нужно купить хлеб быстрее", "Нужно купить хлеб"]
+        assert res.raw_response, "сырой ответ сохранён клиентом"
+        assert res.model == "test-model"
+        outcome = verify_items(res, index_from_text("Нужно купить хлеб\n"))
+        assert [v.item.quote for v in outcome.verified] == ["Нужно купить хлеб"]
+        assert [u.item.quote for u in outcome.unverified] == ["Нужно купить хлеб быстрее"]
+        assert outcome.state == "partial", "часть подтверждена, часть — нет"
     finally:
         await http.aclose()
 

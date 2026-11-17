@@ -133,7 +133,14 @@ CREATE TABLE IF NOT EXISTS questions (
     version INTEGER NOT NULL DEFAULT 1,
     forward_history TEXT NOT NULL DEFAULT '[]',
     name_request_id INTEGER,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    -- Идентичность при повторном анализе (ТЗ C6): id сообщения корпуса и
+    -- проверенный диапазон цитаты в источнике. Одинаковый текст в РАЗНЫХ
+    -- сообщениях — разные вопросы; без этих полей совпадение формулировки
+    -- ошибочно схлопывало бы самостоятельные пункты.
+    source_message_id TEXT,
+    quote_start INTEGER,
+    quote_end INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_questions_session ON questions (session_id);
 CREATE INDEX IF NOT EXISTS idx_questions_assignee ON questions (session_id, assignee_id);
@@ -287,25 +294,60 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {r["name"] if isinstance(r, sqlite3.Row) else r[1] for r in rows}
 
 
-def _quote_key(source_text: str | None, source_anchor: str | None) -> str:
+def _norm_sig_text(value: str | None) -> str:
+    return " ".join((value or "").lower().split())
+
+
+def _range_key(
+    source_message_id: str | None, quote_start: int | None, quote_end: int | None
+) -> str | None:
+    """Ключ ИСТОЧНИКА вопроса: id сообщения + проверенный диапазон цитаты."""
+    if source_message_id is None or quote_start is None or quote_end is None:
+        return None
+    return f"r:{source_message_id}:{quote_start}:{quote_end}"
+
+
+def _item_sig(category, owner: str | None) -> str:
+    """Содержательная подпись: категория + ответственный (без fuzzy-матчинга)."""
+    cat = getattr(category, "value", category) or ""
+    return f"{cat}|{_norm_sig_text(owner)}"
+
+
+def _quote_key(
+    source_text: str | None,
+    source_anchor: str | None,
+    source_message_id: str | None = None,
+    quote_start: int | None = None,
+    quote_end: int | None = None,
+    category=None,
+    owner: str | None = None,
+) -> str:
     """Ключ идентичности вопроса при ПОВТОРНОМ анализе (ТЗ C6).
 
-    Основа — проверенный якорь: дословная цитата (нормализованные пробелы,
-    поскольку источник неизменен и цитата уже подтверждена), иначе —
-    source_anchor. Формулировка title в идентичности НЕ участвует.
+    Совпадения ТЕКСТА цитаты НЕДОСТАТОЧНО для отождествления: одинаковый текст
+    может быть в разных сообщениях, а два самостоятельных поручения — иметь один
+    общий абзац. Поэтому ключ строится по (id сообщения + проверенный диапазон
+    цитаты в источнике) и содержательной подписи (категория + ответственный).
+    Если диапазон неизвестен (старая запись/прямая вставка без верификации),
+    ключ деградирует до нормализованного текста/якоря.
     """
-    text = " ".join((source_text or "").split())
-    if text:
-        return f"q:{text}"
+    rng = _range_key(source_message_id, quote_start, quote_end)
+    sig = _item_sig(category, owner)
+    if rng is not None:
+        return f"{rng}|{sig}"
+    norm = " ".join((source_text or "").split())
+    if norm:
+        return f"q:{norm}|{sig}"
     anchor = (source_anchor or "").strip()
-    return f"a:{anchor}" if anchor else ""
+    return f"a:{anchor}|{sig}" if anchor else ""
 
 
 # Единая вставка строки вопроса: используется и первичным анализом, и повторным.
 _INSERT_QUESTION_SQL = """INSERT INTO questions(session_id, local_no, source_anchor,
         source_text, category, assignee_id, assignee_name, owner_guess, owner_confidence,
-        llm_notes, reported_state, decision_state, due_date, status, created_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+        llm_notes, reported_state, decision_state, due_date, status, created_at,
+        source_message_id, quote_start, quote_end)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
 
 
 def _question_row_params(session_id: int, local_no: int, r: dict, created_at: str) -> tuple:
@@ -332,6 +374,9 @@ def _question_row_params(session_id: int, local_no: int, r: dict, created_at: st
         r.get("due_date"),
         str(status),
         created_at,
+        r.get("source_message_id"),
+        r.get("quote_start"),
+        r.get("quote_end"),
     )
 
 
@@ -346,6 +391,9 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("questions", "reported_state", "TEXT"),
     ("questions", "decision_state", "TEXT"),
     ("questions", "due_date", "TEXT"),
+    ("questions", "source_message_id", "TEXT"),
+    ("questions", "quote_start", "INTEGER"),
+    ("questions", "quote_end", "INTEGER"),
     ("processed_callbacks", "status", "TEXT NOT NULL DEFAULT 'pending'"),
 ]
 
@@ -1830,41 +1878,83 @@ class Repo:
     ) -> dict:
         """ПОВТОРНЫЙ анализ той же сессии: сохранить уже найденное, добавить новое.
 
-        Идентичность вопроса определяется ПРОВЕРЕННЫМ якорем в исходном
-        сообщении (ТЗ C6), а не формулировкой title: ключ — нормализованная
-        (пробелы) дословная цитата `source_text`, а при её отсутствии —
-        `source_anchor`. Поэтому:
+        Идентичность вопроса определяется ИСТОЧНИКОМ (ТЗ C6): id сообщения
+        корпуса + проверенный диапазон цитаты в исходном тексте (см. `_quote_key`).
+        Одинаковый текст в РАЗНЫХ сообщениях — разные вопросы и НЕ схлопывается.
+        Формулировка title в идентичности НЕ участвует. Поэтому:
         - совпавший вопрос НЕ переписывается: ответственный, статус, ответ,
           комментарий, история передач, version и not_task сохраняются;
         - новые самостоятельные вопросы добавляются с новым local_no;
         - прежние ответы и статусы никогда не стираются и не обнуляются.
 
-        Если якоря НЕ совпали (источник явно изменён), старый вопрос НЕ
-        переносится на новый молча: он остаётся отдельной записью, а новый
-        добавляется — случай требует административной проверки (ТЗ C6).
+        НЕОДНОЗНАЧНОЕ сопоставление при повторном анализе НЕ разрешается молча:
+        новый пункт, который ссылается на ТОТ ЖЕ источник, что и уже сохранённый
+        вопрос, но имеет иную содержательную подпись (категория/ответственный), не
+        может быть однозначно отождествлён ни со старым вопросом, ни с заведомо
+        новым. Такой пункт НЕ вставляется (прежние ответы/назначения сохранены,
+        повторных опросов нет) и возвращается в списке `ambiguous` — на
+        административную проверку.
 
-        Возвращает {"created": N, "kept": M, "new_keys": [...]}: new_keys —
-        идентификационные ключи именно ДОБАВЛЕННЫХ вопросов (нужны вызывающему,
-        чтобы разослать опросы только новым ответственным, ТЗ C6).
+        Возвращает {"created": N, "kept": M, "new_keys": [...], "ambiguous": [...]}.
         """
         with self.tx() as c:
             existing = c.execute(
-                "SELECT id, local_no, source_anchor, source_text FROM questions WHERE session_id=?",
+                "SELECT id, local_no, source_anchor, source_text, source_message_id, "
+                "quote_start, quote_end, category, assignee_name FROM questions "
+                "WHERE session_id=?",
                 (session_id,),
             ).fetchall()
             seen: dict[str, int] = {}
+            range_sigs: dict[str, set[str]] = {}
             max_no = 0
             for r in existing:
-                seen[_quote_key(r["source_text"], r["source_anchor"])] = int(r["id"])
+                key = _quote_key(
+                    r["source_text"],
+                    r["source_anchor"],
+                    r["source_message_id"],
+                    r["quote_start"],
+                    r["quote_end"],
+                    r["category"],
+                    r["assignee_name"],
+                )
+                seen[key] = int(r["id"])
+                rng = _range_key(r["source_message_id"], r["quote_start"], r["quote_end"])
+                if rng is not None:
+                    range_sigs.setdefault(rng, set()).add(_item_sig(r["category"], r["assignee_name"]))
                 max_no = max(max_no, int(r["local_no"]))
             created = 0
             kept = 0
             new_keys: list[str] = []
+            ambiguous: list[dict] = []
+            inserted_sigs: dict[str, set[str]] = {}
             for row in rows:
-                key = _quote_key(row.get("source_text"), row.get("source_anchor"))
+                key = _quote_key(
+                    row.get("source_text"),
+                    row.get("source_anchor"),
+                    row.get("source_message_id"),
+                    row.get("quote_start"),
+                    row.get("quote_end"),
+                    row.get("category"),
+                    row.get("assignee_name"),
+                )
                 if key in seen:
                     kept += 1
                     continue
+                rng = _range_key(
+                    row.get("source_message_id"), row.get("quote_start"), row.get("quote_end")
+                )
+                sig = _item_sig(row.get("category"), row.get("assignee_name"))
+                if rng is not None:
+                    known = range_sigs.get(rng) or set()
+                    done = inserted_sigs.get(rng) or set()
+                    if rng in range_sigs and sig not in known:
+                        # тот же источник, но иная суть — однозначно сопоставить
+                        # нельзя: на административную проверку, не вставляем.
+                        ambiguous.append(row)
+                        continue
+                    if sig in done:
+                        # повтор одного и того же нового пункта внутри прогона
+                        continue
                 max_no += 1
                 params = _question_row_params(
                     session_id, max_no, row, iso(at) if at is not None else utcnow_iso()
@@ -1873,12 +1963,19 @@ class Repo:
                 created += 1
                 seen[key] = int(cur.lastrowid)
                 new_keys.append(key)
+                if rng is not None:
+                    inserted_sigs.setdefault(rng, set()).add(sig)
             if session_fields:
                 cols, vals = self._session_columns(session_fields)
                 c.execute(
                     f"UPDATE sessions SET {', '.join(cols)} WHERE id=?", (*vals, session_id)
                 )
-        return {"created": created, "kept": kept, "new_keys": new_keys}
+        return {
+            "created": created,
+            "kept": kept,
+            "new_keys": new_keys,
+            "ambiguous": ambiguous,
+        }
 
     # ==== реестр неподтверждённых пунктов (ТЗ A6) ====
     def replace_unverified_items(
@@ -1991,6 +2088,9 @@ class Repo:
             forward_history=hist,
             name_request_id=r["name_request_id"],
             created_at=parse_iso(r["created_at"]),
+            source_message_id=r["source_message_id"],
+            quote_start=r["quote_start"],
+            quote_end=r["quote_end"],
         )
 
     def update_question(self, qid: int, **fields) -> int:

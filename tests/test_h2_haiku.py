@@ -99,7 +99,7 @@ async def test_h2_request_body_sampling(model, expect_temperature):
         await http.aclose()
 
 
-# ==== H3/H4: strict-контроль ответа ====
+# ==== H3/H4: контроль ответа ====
 
 
 def _handler_with(content: str):
@@ -110,27 +110,39 @@ def _handler_with(content: str):
     )
 
 
-async def test_h3_nonverbatim_quote_raises_not_silently_dropped():
-    """Недословная цитата в строгом режиме — LLMError, молчаливого удаления нет."""
+async def test_h3_nonverbatim_quote_passed_to_scheduler_verifier():
+    """Клиент НЕ отклоняет ответ из-за недословной цитаты: он отдаёт все items, а
+    дословность проверяет планировщик (analysis.verify_items, ТЗ A6) — недословный
+    пункт не становится вопросом, но остальные не теряются."""
+    from commune_secretary.analysis import verify_items
+    from commune_secretary.quotecheck import index_from_text
+
     content = json.dumps(
         {"items": [{"quote": "Нужно купить хлеб побыстрее", "category": "task"}]}
     )
     http = httpx.AsyncClient(transport=_handler_with(content))
     llm = OpenAICompatLLM("http://x/v1", "k", "z-ai/glm-5.3-flash", http=http)
     try:
-        with pytest.raises(LLMError, match="не найдена дословно"):
-            await llm.analyze_protocol("Нужно купить хлеб\n", [])
+        res = await llm.analyze_protocol("Нужно купить хлеб\n", [])
+        assert res.raw_response, "сырой ответ сохранён"
+        outcome = verify_items(res, index_from_text("Нужно купить хлеб\n"))
+        assert not outcome.verified
+        assert len(outcome.unverified) == 1
+        assert "не найдена дословно" in outcome.unverified[0].reason
     finally:
         await http.aclose()
 
 
-async def test_h4_truncated_json_raises():
-    """Усечённый/битый JSON (обрыв ответа) — LLMError."""
-    http = httpx.AsyncClient(transport=_handler_with('{"items": [{"quote": "Нуж'))
+async def test_h4_truncated_json_raises_with_raw_attached():
+    """Усечённый/битый JSON (обрыв ответа) — LLMError; сырой ответ приложен к
+    ошибке, чтобы планировщик сохранил его в analysis_runs (ТЗ A5)."""
+    raw = '{"items": [{"quote": "Нуж'
+    http = httpx.AsyncClient(transport=_handler_with(raw))
     llm = OpenAICompatLLM("http://x/v1", "k", "anthropic/claude-haiku-5.5", http=http)
     try:
-        with pytest.raises(LLMError, match="невалидный JSON|схема"):
+        with pytest.raises(LLMError, match="невалидный JSON|схема") as exc:
             await llm.analyze_protocol("Нужно купить хлеб\n", [])
+        assert exc.value.raw_response == raw, "сырой ответ сохранён даже при сбое разбора"
     finally:
         await http.aclose()
 

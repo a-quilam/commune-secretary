@@ -165,8 +165,10 @@ def test_f1_06_duplicate_quotes_collapse_to_one() -> None:
     assert outcome.total == 2
 
 
-async def test_f1_06b_duplicate_items_fail_run_atomically(tmp_path) -> None:
-    """Дубликаты — структурный дефект ответа: вопросы не создаются."""
+async def test_f1_06b_exact_repeat_dropped_but_run_succeeds(tmp_path) -> None:
+    """Полный повтор пункта отбрасывается как дубль ответа модели, НО не
+    отклоняет весь ответ: остальные достоверные пункты становятся вопросами
+    (ТЗ A6). Совпадение текста само по себе — не повод удалять вопрос."""
 
     class DuplicateLLM(MockLLM):
         async def analyze_protocol(self, text, members):
@@ -176,10 +178,13 @@ async def test_f1_06b_duplicate_items_fail_run_atomically(tmp_path) -> None:
             return res
 
     _app, repo, _clock, _api, sid = await seed_collecting(tmp_path, llm=DuplicateLLM())
-    assert repo.list_questions(sid) == [], "из дефектного ответа вопросы не создаются"
-    assert repo.get_session(sid).analysis_done is False
+    qs = repo.list_questions(sid)
+    n_unique = len({(q.source_message_id, q.quote_start, q.quote_end) for q in qs})
+    assert len(qs) == n_unique, "точный повтор не создал вопрос-дубль"
+    assert qs, "достоверные пункты всё же стали вопросами"
     run = repo.latest_analysis_run(sid)
-    assert run["state"] == RUN_FAILED and run["error_code"] == "duplicate_items"
+    assert run["state"] == RUN_COMPLETE
+    assert "analysis_duplicate_items" in [e["kind"] for e in repo.last_log(20)]
 
 
 # ==== F1-07: несколько задач в одном пункте ====

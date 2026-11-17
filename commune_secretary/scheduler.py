@@ -1035,7 +1035,7 @@ class SessionFlow:
         частичных результатов (A6), дублей, реестра неподтверждённых пунктов и
         слияния при повторном анализе (C6) не могут разойтись между путями.
         """
-        from .analysis import RUN_FAILED, RUN_PARTIAL
+        from .analysis import RUN_COMPLETE, RUN_FAILED, RUN_PARTIAL
 
         state = outcome.state
         unverified_rows = list(_unverified_rows(outcome))
@@ -1044,42 +1044,16 @@ class SessionFlow:
         self.repo.replace_unverified_items(session.id, run_id, unverified_rows)
 
         if outcome.duplicates:
-            # СТРУКТУРНЫЙ дефект ответа: два item описывают ОДИН вопрос (одна
-            # цитата). Это не ошибка отдельной цитаты, а признак ненадёжного
-            # ответа целиком: достоверность вопросов из него не гарантируется,
-            # поэтому вопросы из этого прогона не создаются (атомарно).
+            # Полный повтор одного и того же пункта (совпали диапазон И подпись
+            # item) — отброшен как дубль ответа модели. Это НЕ повод отклонять
+            # весь ответ: остальные достоверные пункты обрабатываются (ТЗ A6).
             dup_summary = "; ".join(
-                f"item #{i}: дублирует item #{j}" for i, j in outcome.duplicates[:5]
+                f"item #{i}: повтор item #{j}" for i, j in outcome.duplicates[:5]
             )
-            self.repo.finish_analysis_run(
-                run_id,
-                state=RUN_FAILED,
-                raw_response=raw_response,
-                validation_report=dup_summary,
-                error_code="duplicate_items",
-                at=now,
+            self.repo.log(
+                "analysis_duplicate_items",
+                f"session={session.id} duplicates={len(outcome.duplicates)} {dup_summary}",
             )
-            if mark_failure:
-                self._mark_analysis_failed(
-                    session,
-                    LLMError(
-                        "LLM: дублирующиеся пункты ответа (два item — один вопрос)"
-                        + (f" — {dup_summary}" if dup_summary else "")
-                    ),
-                    now,
-                )
-            return {
-                "created": 0,
-                "kept": 0,
-                "state": RUN_FAILED,
-                "unverified": len(unverified_rows),
-                "unverified_reasons": outcome.unverified_summary(),
-                "duplicates": len(outcome.duplicates),
-                "model": result.model,
-                "llm_mode": llm_mode,
-                "skipped": "duplicate_items",
-                "run_id": run_id,
-            }
 
         verified = sorted(outcome.verified, key=lambda v: v.index)
         if not verified and state == RUN_FAILED:
@@ -1156,6 +1130,12 @@ class SessionFlow:
                     "decision_state": _enum_value(item.decision_state),
                     "due_date": item.due_date,
                     "status": status,
+                    # Идентичность источника при повторном анализе (ТЗ C6):
+                    # id сообщения + проверенный диапазон. Одинаковый текст в
+                    # разных сообщениях сюда не схлопывается.
+                    "source_message_id": v.message_id,
+                    "quote_start": v.start,
+                    "quote_end": v.end,
                 }
             )
         heading_mid = self._heading_message_id(corpus)
@@ -1179,6 +1159,20 @@ class SessionFlow:
             kept = int(merged["kept"])
             new_keys = set(merged.get("new_keys") or ())
             new_rows = self._rows_with_new_keys(rows, new_keys)
+            merge_ambiguous = list(merged.get("ambiguous") or [])
+            if merge_ambiguous:
+                # НЕОДНОЗНАЧНОЕ сопоставление при повторном анализе: несколько
+                # новых пунктов претендуют на один источник. Прежние ответы и
+                # назначения сохранены, повторных опросов нет, а спорные пункты
+                # уходят в реестр неподтверждённых — на административную проверку.
+                unverified_rows.extend(_ambiguous_registry_rows(merge_ambiguous))
+                self.repo.replace_unverified_items(session.id, run_id, unverified_rows)
+                if state == RUN_COMPLETE:
+                    state = RUN_PARTIAL  # есть пункты, требующие проверки
+                self.repo.log(
+                    "analysis_ambiguous_items",
+                    f"session={session.id} ambiguous={len(merge_ambiguous)}",
+                )
         else:
             created = self.repo.commit_analysis(session.id, rows, session_fields, at=now)
             kept = 0
@@ -1242,17 +1236,45 @@ class SessionFlow:
         return row is not None
 
     @staticmethod
+    def _row_key(r: dict) -> str:
+        """Ключ идентичности СТРОКИ вопроса (после анализа) — единый с Repo."""
+        from .storage import _quote_key
+
+        return _quote_key(
+            r.get("source_text"),
+            r.get("source_anchor"),
+            r.get("source_message_id"),
+            r.get("quote_start"),
+            r.get("quote_end"),
+            r.get("category"),
+            r.get("assignee_name"),
+        )
+
+    @staticmethod
+    def _question_key(q) -> str:
+        """Ключ идентичности СОХРАНЁННОГО вопроса — единый с Repo."""
+        from .storage import _quote_key
+
+        return _quote_key(
+            q.source_text,
+            q.source_anchor,
+            q.source_message_id,
+            q.quote_start,
+            q.quote_end,
+            q.category,
+            q.assignee_name,
+        )
+
+    @staticmethod
     def _rows_with_new_keys(rows: list[dict], new_keys: set[str]) -> list[dict]:
         """Оставить только строки ДОБАВЛЕННЫХ вопросов (для рассылки новым ответственным).
 
-        Совпавшие по цитате/якорю строки в БД уже есть: прежние опросы и ответы
+        Совпавшие по источнику строки в БД уже есть: прежние опросы и ответы
         остаются в силе, неизменённые задачи повторно не рассылаются (ТЗ C6).
         """
-        from .storage import _quote_key
-
         if not new_keys:
             return []
-        return [r for r in rows if _quote_key(r["source_text"], r["source_anchor"]) in new_keys]
+        return [r for r in rows if SessionFlow._row_key(r) in new_keys]
 
     @staticmethod
     def _anchor_of(text: str, quote: str) -> int:
@@ -1579,12 +1601,8 @@ class SessionFlow:
 
         questions = self.repo.list_questions(session.id)
         if new_rows is not None:
-            from .storage import _quote_key
-
-            keys = {_quote_key(r["source_text"], r["source_anchor"]) for r in new_rows}
-            questions = [
-                q for q in questions if _quote_key(q.source_text, q.source_anchor) in keys
-            ]
+            keys = {self._row_key(r) for r in new_rows}
+            questions = [q for q in questions if self._question_key(q) in keys]
         # §28: назначение исполнителя существует только у ЗАДАЧ; упоминание
         # человека в обсуждении/решении (owner_guess) — не назначение, whois
         # по нему не открывается.
@@ -2176,6 +2194,32 @@ def _unverified_rows(outcome) -> list[dict]:
         }
         for u in outcome.unverified
     ]
+
+
+def _ambiguous_registry_rows(rows: list[dict]) -> list[dict]:
+    """Строки реестра для неоднозначных пунктов повторного анализа (ТЗ C6).
+
+    Неоднозначный пункт НЕ становится вопросом и не рассылается: он попадает в
+    отдельный реестр с причиной, где его увидит суперадмин (административная
+    проверка). Прежние ответы и назначения при этом не затрагиваются.
+    """
+    out: list[dict] = []
+    for r in rows:
+        cat = r.get("category")
+        out.append(
+            {
+                "source_message_id": r.get("source_message_id"),
+                "quote": r.get("source_text") or "",
+                "reason": (
+                    "неоднозначное сопоставление при повторном анализе: "
+                    "несколько пунктов претендуют на один фрагмент источника — "
+                    "нужна административная проверка"
+                ),
+                "category": getattr(cat, "value", cat),
+                "title": r.get("owner_guess") or None,
+            }
+        )
+    return out
 
 
 def _is_not_modified(exc: Exception) -> bool:

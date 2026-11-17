@@ -7,8 +7,9 @@ httpx.MockTransport и никогда не выходят в сеть. Люба�
 
 Задача A: ОДИН вызов получает ПОЛНЫЙ недельный корпус; модель сама определяет
 границы вопросов и возвращает дословные цитаты фрагментов. Клиент проверяет
-только схему и дословность цитат (quote in text) — никакого семантического
-пред-анализа на Python.
+ТОЛЬКО JSON/Pydantic-схему и сохраняет сырой ответ; проверка дословности цитат
+выполняется ЕДИНСТВЕННОЙ канонической точкой — analysis.verify_items() в
+планировщике, где есть точный корпус с ID сообщений (ТЗ A6).
 
 Ответ анализа запрашивается СТРОГОЙ JSON-схемой (response_format=json_schema,
 strict): реальный дефект 16.11.2026 — Claude Haiku 5.5 на free-form
@@ -244,9 +245,11 @@ class OpenAICompatLLM(LLMClient):
     # temperature передаётся как прежде (GLM: 0.0 — воспроизводимость).
     NO_TEMPERATURE_PREFIXES = ("anthropic/",)
 
-    # Контроль ответа анализа: не отбрасывать items-молча, а требовать честный
-    # полный ответ (см. analyze_protocol). Отключается только в тестах клиента.
-    strict_analysis = True
+    # Контроль ответа анализа: клиент отвечает ТОЛЬКО за HTTP, сырой ответ и
+    # JSON/Pydantic-схему. Проверка цитат живёт в analysis.verify_items()
+    # (единственная каноническая точка, у планировщика есть точный корпус с ID
+    # сообщений). Клиент не выбрасывает недословные пункты и не отклоняет ответ
+    # целиком — планировщик сам решает complete/partial/failed по ПОЛНОМУ набору.
 
     # Ограничение выхода по умолчанию. Claude Haiku 5.5 тратит основную часть
     # лимита на reasoning (реальный прогон: 10999 completion из них 6626
@@ -385,107 +388,65 @@ class OpenAICompatLLM(LLMClient):
             payload = json.loads(stripped)
         except (ValueError, TypeError) as e:
             # JSONDecodeError — подкласс ValueError. Тело не логируем (может быть
-            # большим/чувствительным) — только длину и позицию ошибки.
-            raise LLMError(
+            # большим/чувствительным) — только длину и позицию ошибки. Сырой ответ
+            # прикладываем к ошибке: даже при сбое разбора оплаченный ответ должен
+            # попасть в analysis_runs (ТЗ A5).
+            exc = LLMError(
                 f"LLM: невалидный JSON (chars={len(raw)}): {e!r} — {diag}".rstrip()
-            ) from e
+            )
+            exc.raw_response = raw
+            raise exc from e
         if payload == {} or (isinstance(payload, dict) and not payload):
             # модель вернула пустой объект «{}»: НЕ подменяем на items=[].
-            raise LLMError(
+            exc = LLMError(
                 f"LLM: модель вернула пустой JSON «{{}}» вместо схемы ({schema.__name__}) — {diag}".rstrip()
             )
+            exc.raw_response = raw
+            raise exc
         try:
             return schema.model_validate(payload)
         except ValueError as e:  # pydantic.ValidationError
-            raise LLMError(
+            exc = LLMError(
                 f"LLM: невалидная схема ({schema.__name__}): {e!r} — {diag}".rstrip()
-            ) from e
+            )
+            exc.raw_response = raw
+            raise exc from e
 
     # ---- контракт LLMClient ----
     async def analyze_protocol(self, text: str, members: list[MemberRef]) -> ClassificationResult:
-        """ОДИН вызов с ПОЛНЫМ корпусом; цитаты проверяются на дословность.
+        """ОДИН вызов с ПОЛНЫМ корпусом.
 
-        Строгий режим (по умолчанию): недословная/пустая/дублирующая цитата или
-        усечённый JSON — ошибка анализа ЦЕЛИКОМ (LLMError, собраны все проблемы),
-        а не тихое удаление отдельных вопросов. Планировщик при этом НЕ фиксирует
-        успех: корпус сохранён, ни один вопрос не создан, опросы не уходят.
-        Нестрогий режим (только для тестов клиента): проблемы становятся
-        явными warnings, а не молчаливым удалением.
+        Клиент отвечает ТОЛЬКО за HTTP-вызов, сохранение сырого ответа и
+        валидацию JSON/Pydantic-схемы. Проверка цитат НЕ входит в его
+        обязанности: это единственная каноническая точка — analysis.verify_items()
+        у планировщика (там есть точный корпус с ID сообщений). Поэтому недословные
+        цитаты НЕ отбрасываются на клиенте и ответ НЕ отклоняется целиком: все
+        разобранные items возвращаются планировщику, который сам определяет
+        complete/partial/failed по полному набору (ТЗ A6).
 
-        Дословность проверяется по ИСХОДНОМУ тексту корпуса (без служебных
-        границ/метаданных) — тем же детерминированным верификатором
-        (analysis.verify_items / quotecheck), что и планировщик, поэтому ответ
-        не может пройти клиент и упасть в scheduler (и наоборот). Сырой ответ
-        модели сохраняется в result.raw_response (вне event_log, ТЗ A5).
+        Сырой ответ прикрепляется к результату (result.raw_response) СРАЗУ после
+        успешного HTTP-вызова, ДО разбора; при ошибке JSON/схемы он прикладывается
+        к исключению (LLMError.raw_response), чтобы планировщик сохранил его в
+        analysis_runs без сети и без повторного обращения к модели.
         """
         if not text or not text.strip():
             raise LLMError("LLM: пустой текст протокола")
-        # Цитаты проверяются по ИСХОДНОМУ тексту: служебные границы/метаданные
-        # корпуса («MESSAGE <id>», «Автор: …») не являются исходником и не могут
-        # попасть в цитату. Модуль ingest не импортируется на уровне модуля,
-        # чтобы LLM-слой оставался независимым от сборки корпуса.
-        from ..ingest import strip_corpus_envelope
-
-        source = strip_corpus_envelope(text)
         user = ANALYZE_USER_TMPL.format(protocol=text, members=_members_line(members))
         # Строгая JSON-схема (json_schema, strict): провайдер обязан вернуть
         # полный контракт ClassificationResult — пустой «{}» при strict
         # структурно невозможен (реальный дефект Haiku 5.5 16.11.2026).
         raw = await self._chat(ANALYZE_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE, user)
-        result: ClassificationResult = await self._parse(raw, ClassificationResult, self._last_diag)
-        result = result.model_copy(update={"raw_response": raw})
-        return self._validate_quotes(result, source)
-
-    def _validate_quotes(self, result: ClassificationResult, source: str) -> ClassificationResult:
-        """Проверка дословности цитат по исходному тексту (3 уровня, ТЗ A4).
-
-        Возвращает результат с отфильтрованными items и проставленными
-        quote_status/quote_start/quote_end; при любой проблеме в строгом режиме
-        бросает LLMError целиком (молчаливого удаления нет). Дубликаты цитат
-        отбрасываются с warning. Критерий — ЕДИНЫЙ с планировщиком
-        (analysis.verify_items): клиент и scheduler не могут разойтись.
-        """
-        from ..analysis import verify_items
-        from ..quotecheck import index_from_text
-
-        outcome = verify_items(result, index_from_text(source))
-        warnings: list[str] = list(result.warnings)
-        problems: list[str] = []
-        # unverified items: явная причина по каждому
-        unverified_idx = {u.index for u in outcome.unverified}
-        for u in outcome.unverified:
-            snippet = (u.item.quote or "").strip().replace("\n", " ")[:60]
-            reason = f"{u.reason}: {snippet!r}" if snippet else u.reason
-            problems.append(f"item #{u.index}: {reason}")
-            warnings.append(f"item #{u.index}: {reason} — игнорирую")
-        # дубликаты: подтверждённая цитата уже встречалась (verify_items их не
-        # отдаёт ни в verified, ни в unverified)
-        verified_idx = {v.index for v in outcome.verified}
-        accounted = verified_idx | unverified_idx
-        for i in range(1, len(result.items) + 1):
-            if i not in accounted:
-                warnings.append(f"item #{i}: дублирующая цитата — игнорирую")
-        # порядок вопросов — как в ответе модели (verified отсортированы по index)
-        filtered = [v.item for v in sorted(outcome.verified, key=lambda v: v.index)]
-        unverified_items = [u.item for u in outcome.unverified]
-        if problems and self.strict_analysis:
-            # ни один item не «прощается» молча: ответ не принимается частично
-            exc = LLMError(
-                "LLM: структурно неполный ответ — "
-                + "; ".join(problems)
-                + " — ответ не принят, опросы не рассылаются"
+        try:
+            result: ClassificationResult = await self._parse(
+                raw, ClassificationResult, self._last_diag
             )
-            exc.raw_response = result.raw_response
-            raise exc
-        return result.model_copy(
-            update={
-                "items": filtered,
-                "warnings": warnings,
-                "model": self.model_name,
-                "unverified_items": unverified_items,
-                "duplicate_count": len(outcome.duplicates),
-            }
-        )
+        except LLMError as exc:
+            # Сырой ответ оплачен — фиксируем его в исключении, даже если разбор
+            # не удался (планировщик сохранит его в analysis_runs).
+            if getattr(exc, "raw_response", None) is None:
+                exc.raw_response = raw
+            raise
+        return result.model_copy(update={"raw_response": raw, "model": self.model_name})
 
 
 def _snippet(text: str, limit: int = 300) -> str:

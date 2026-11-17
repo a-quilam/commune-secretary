@@ -213,6 +213,12 @@ class Question:
     forward_history: list[ForwardEvent] = field(default_factory=list)
     name_request_id: int | None = None  # запрос распознавания имени (UI-17)
     created_at: datetime | None = None
+    # Идентичность источника при повторном анализе (ТЗ C6): id сообщения корпуса
+    # и проверенный диапазон цитаты в исходном тексте. Одинаковый текст в разных
+    # сообщениях — разные вопросы.
+    source_message_id: str | None = None
+    quote_start: int | None = None
+    quote_end: int | None = None
 
     def last_addressee(self) -> str:
         """Имя последнего адресата для протокола."""

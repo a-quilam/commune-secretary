@@ -576,7 +576,9 @@ async def test_roster_admin_list_sorted_by_username(tmp_repo: Repo):
         _active(3, "Без ника", None),
     )
     active = roster.list_for_admin(repo)
-    assert [m.username for m in active] == ["Vlad", "yan", None], (
+    # username хранится НОРМАЛИЗОВАННЫМ (ТЗ B1/B5, единый нормализатор),
+    # сортировка по lower(username), None в конец.
+    assert [m.username for m in active] == ["vlad", "yan", None], (
         "сортировка по lower(username), None в конец"
     )
     repo.set_member_state(1, MembershipState.ARCHIVED, AT)

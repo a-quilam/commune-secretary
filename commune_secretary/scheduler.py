@@ -56,6 +56,12 @@ ANALYSIS_INCOMPLETE_TEXT = (
     "протокол не публикуется. Исходный протокол сохранён без изменений. "
     "Пришлите протокол заново или повторите анализ вручную."
 )
+# Ручной анализ (ТЗ C5/C7): короткие сообщения в исходном топике.
+ANALYSIS_ALREADY_RUNNING_TEXT = "Анализ уже выполняется"
+ANALYSIS_STRUCTURE_ERROR_TEXT = "Ответ ИИ получен, но его структура не прошла проверку"
+ANALYSIS_NO_PROTOCOL_TEXT = "Протокол не найден: в целевой сессии нет сохранённого текста"
+# Ручной протокол (ТЗ D6).
+NO_QUESTIONS_TEXT = "Пока нет обработанных вопросов. Сначала запустите /analyze"
 # Личное напоминание в день дедлайна (§34): вт 18:00 = дедлайн - 3ч30м.
 PERSONAL_REMINDER_BEFORE = timedelta(hours=3, minutes=30)
 PERSONAL_REMINDER_TEXT = (
@@ -167,6 +173,44 @@ class SessionFlow:
             enqueue_notice(self.repo, session.id, text, kind="notice")
             self.repo.meta_set(key, "1")
             self.repo.log("analysis_failed_notified", f"session={session.id} kind={kind}")
+        await self._deliver_notice(session)
+
+    async def _notify_unverified(self, session: Session, unverified_rows: list[dict]) -> None:
+        """Уведомление суперадмина о неподтверждённых пунктах (ТЗ A6).
+
+        Частичный результат означает, что часть пунктов изолирована: они НЕ
+        назначены, НЕ опрошены и НЕ опубликованы как факты — но не должны
+        исчезнуть без следа. Уведомление идёт в целевой топик существующей
+        инфраструктурой (outbox/notice) и ставится один раз на КАЖДЫЙ
+        изменившийся набор проблем (повторный анализ с тем же набором
+        дубликата не создаёт).
+        """
+        import hashlib
+
+        from .publisher import enqueue_notice
+
+        n = len(unverified_rows)
+        reasons = "; ".join(
+            f"#{i}: {r.get('reason') or 'цитата не подтверждена'}"
+            for i, r in enumerate(unverified_rows, start=1)
+        )
+        digest = hashlib.sha256(reasons.encode("utf-8")).hexdigest()[:12]
+        key = f"analysis_unverified_notified:{session.id}"
+        if (self.repo.meta_get(key) or "") == digest:
+            await self._deliver_notice(session)
+            return
+        text = (
+            "⚠️ Анализ выполнен частично. Не подтверждённые пункты не опубликованы "
+            "как факты: не назначены и не разосланы в личные опросы.\n"
+            f"Неподтверждённых пунктов: {n}.\n"
+            f"Причины: {reasons}\n"
+            "Пункты сохранены в реестре для ручной проверки."
+        )
+        enqueue_notice(self.repo, session.id, text, kind="notice")
+        self.repo.meta_set(key, digest)
+        self.repo.log(
+            "analysis_unverified_notified", f"session={session.id} count={n}"
+        )
         await self._deliver_notice(session)
 
     # ==== личное напоминание (D06, §34) ====
@@ -340,76 +384,748 @@ class SessionFlow:
         return
 
     # ==== анализ недельного корпуса ====
-    async def run_analysis(self, session: Session, now: datetime, manual: bool = False) -> dict:
-        """Разбор ВСЕГО недельного корпуса -> вопросы -> личные опросы. Один раз.
+    async def run_analysis(
+        self,
+        session: Session,
+        now: datetime,
+        manual: bool = False,
+        *,
+        trigger_update_id: int | None = None,
+        run_kind: str | None = None,
+    ) -> dict:
+        """Разбор ВСЕГО недельного корпуса -> вопросы -> личные опросы.
 
-        Устойчив к частичному выполнению: если вопросы вставлены, а состояние
-        не сменилось (краш между шагами), при следующем вызове анализ
-        завершается — существующие вопросы не дублируются, недостающие
-        добавляются, состояние переводится в COLLECTING и опросы рассылаются.
+        Поведение (ТЗ A1, A4–A7, C4–C6):
+        - один автоматический вызов на сессию (в окне вт 12:00–12:05); ручной
+          запуск — явное действие суперадминистратора (`run_kind="manual"`);
+        - ответ модели сохраняется в `analysis_runs` СРАЗУ после получения, ДО
+          валидации: при сбое разбора он остаётся доступен для локальной
+          перепроверки без сети;
+        - цитата проверяется детерминированно (analysis.verify_items), и ошибка
+          ОТДЕЛЬНОЙ цитаты не уничтожает остальные достоверные вопросы:
+          подтверждённые становятся вопросами, неподтверждённые уходят в
+          отдельный реестр (unverified_items) с причиной и уведомлением
+          суперадминистратору;
+        - повторный (ручной) анализ той же сессии НЕ обнуляет прежние ответы:
+          совпавшие по якорю вопросы сохраняются (Repo.merge_analysis), новые
+          добавляются, опросы повторно не рассылаются.
 
-        Отказ анализа (LLMError: сеть, усечённый JSON, структурно неполный
-        ответ, недословные/дублирующиеся цитаты) НЕ фиксирует успех: сессия
-        остаётся AWAITING_PROTOCOL c llm_mode=analysis_failed, корпус сохранён,
-        НИ ОДИН вопрос не создан и ни один опрос не отправлен (валидация
-        выполняется ДО вставки, вставка — одной транзакцией).
-        Ровно ОДНА попытка автоматического анализа на недельную сессию: отметка
-        о потраченной попытке пишется в SQLite ДО сетевого вызова, поэтому
-        сбой/тайм-аут/SIGKILL/перезапуск НЕ приводят к повторному вызову модели.
-        Повтор возможен лишь вручную (manual=True, /test_start) либо по явному
-        событию; automatic-вызовов больше одного не бывает.
-        Схема ответа, границы вопросов и их семантика — полностью на стороне
-        модели; никакого программного разбиения текста здесь нет.
+        Возвращает словарь: created/kept/state/unverified/model/unverified_reasons/
+        skipped. При отказе (LLMError) исключение пробрасывается: успех НЕ
+        фиксируется, корпус сохранён.
         """
+        from .analysis import (
+            RUN_FAILED,
+            canonical_corpus_hash,
+            verify_items,
+        )
+        from .quotecheck import corpus_index
+
         session = self.repo.get_session(session.id) or session
-        if session.analysis_done:
-            return {"created": 0, "skipped": "already_done"}
+        trigger_kind = run_kind or ("manual" if manual else "automatic")
+        if session.analysis_done and not manual:
+            # Один автоматический анализ на сессию: повторные автотики
+            # возвращаются немедленно (ТЗ A1/A7).
+            return {"created": 0, "kept": 0, "skipped": "already_done"}
+        # ПОВТОРНЫЙ анализ (ТЗ C6) — только по явной команде поверх УСПЕШНО
+        # завершённого анализа: прежние вопросы сохраняются. Незавершённый набор
+        # (краш между вставкой и сменой состояния) заменяется целиком
+        # (commit_analysis), а не «доклеивается» к мусору.
+        reanalysis = bool(session.analysis_done) and self._has_existing_questions(session.id)
+        # Диагностику отказа пишем, когда у сессии ещё НЕТ успешного анализа:
+        # ручной повтор поверх успеха не должен подменять llm_mode на «отказ».
+        mark_failure = not reanalysis
         corpus = self._weekly_corpus(session)
         if corpus.is_empty:
-            return {"created": 0, "skipped": "no_corpus"}
+            return {"created": 0, "kept": 0, "skipped": "no_corpus"}
         text = corpus.source_text
         if not text.strip():
-            return {"created": 0, "skipped": "empty"}
-        if not manual and self._analysis_attempt_spent(session.id):
+            return {"created": 0, "kept": 0, "skipped": "empty"}
+        if not manual and not reanalysis and self._analysis_attempt_spent(session.id):
             # Автоматическая попытка уже была потрачена (в т.ч. процесс убит
             # после отправки запроса): второй раз модель НЕ вызываем.
             self.repo.log("analysis_attempt_suppressed", f"session={session.id}")
-            return {"created": 0, "skipped": "attempt_spent"}
+            return {"created": 0, "kept": 0, "skipped": "attempt_spent"}
 
+        corpus_hash = canonical_corpus_hash(corpus)
         # D02/D05: закрытый список — refs для LLM и матчинг строятся только
         # по ACTIVE-участникам (PENDING/ARCHIVED и синтетические id исключены).
         members = self.repo.list_active_members()
         refs = members_to_refs(members)
         llm_mode = self.llm.mode
-        # АТОМАРНАЯ отметка ДО сетевого вызова: после сбоя/тайм-аута/SIGKILL
-        # попытка считается потраченной и повторный автоматический вызов
-        # невозможен, даже если процесс умер до фиксации отказа.
-        self._mark_analysis_attempt(session.id, now)
+        # АТОМАРНАЯ отметка ДО сетевого вызова (ТЗ A7): повторная доставка того
+        # же события не создаёт вторую попытку, а сбой/тайм-аут/SIGKILL не
+        # приводят к автоматическому повторному вызову модели.
+        run_id = self.repo.start_analysis_run(
+            session.id,
+            trigger_kind,
+            trigger_update_id=trigger_update_id,
+            corpus_hash=corpus_hash,
+            model=self.llm.model_name,
+            at=now,
+        )
+        if not manual:
+            self._mark_analysis_attempt(session.id, now)
+        raw_response: str | None = None
         try:
-            # Модели уходит ВЕСЬ корпус одним вызовом (с границами и метаданными
-            # сообщений); цитаты проверяются на дословность по исходному тексту.
             result = await self.llm.analyze_protocol(corpus.llm_text, refs)
-            # Структурная проверка ответа ДО любых записей: битый/дублирующий
-            # item -> отказ анализа целиком (атомарно), без частичной выдачи.
-            items = self._validate_analysis_items(text, result)
+            raw_response = getattr(result, "raw_response", None)
+            if raw_response:
+                # Сырой ответ СОХРАНЯЕТСЯ ДО валидации (ТЗ A5): оплаченный
+                # результат не теряется при сбое разбора.
+                self.repo.save_analysis_raw(run_id, raw_response)
+            outcome = verify_items(result, corpus_index(corpus))
         except LLMError as exc:
-            self._mark_analysis_failed(session, exc, now)
+            raw_response = getattr(exc, "raw_response", None) or raw_response
+            self.repo.finish_analysis_run(
+                run_id,
+                state=RUN_FAILED,
+                raw_response=raw_response,
+                validation_report=str(exc),
+                error_code="llm_error",
+                at=now,
+            )
+            if mark_failure:
+                self._mark_analysis_failed(session, exc, now)
+            raise
+        except Exception as exc:  # сеть/неожиданный сбой: попытка фиксируется как failed
+            self.repo.finish_analysis_run(
+                run_id,
+                state=RUN_FAILED,
+                raw_response=raw_response,
+                validation_report=repr(exc),
+                error_code="unexpected",
+                at=now,
+            )
+            if mark_failure:
+                self._mark_analysis_failed(session, LLMError(str(exc)), now)
             raise
 
-        if not items:
-            # Структурно ответ валиден, но модель не нашла ни одного вопроса.
-            # Семантическую полноту проверить детерминированно нельзя: пустой
-            # результат — не ошибка схемы, но событие стоит зафиксировать.
+        return await self._commit_result(
+            session=session,
+            now=now,
+            corpus=corpus,
+            text=text,
+            result=result,
+            outcome=outcome,
+            raw_response=raw_response,
+            llm_mode=llm_mode,
+            run_id=run_id,
+            members=members,
+            manual=manual,
+            reanalysis=reanalysis,
+            mark_failure=mark_failure,
+        )
+
+    # ==== ручной анализ (ТЗ C1–C7) ====
+    async def manual_analysis(
+        self,
+        now: datetime,
+        *,
+        trigger_update_id: int,
+        session_id: int | None = None,
+    ) -> dict:
+        """`/analyze` | `/анализ` — ручной разбор, инициированный суперадмином.
+
+        Возвращает словарь результата для короткого уведомления (ТЗ C7):
+        {"outcome": "ok"|"already"|"running"|"no_corpus"|"failed",
+         "created":.., "kept":.., "questions":.., "tasks":.., "decisions":..,
+         "discussions":.., "polls":.., "unverified":.., "state":.., "session_id":..,
+         "reason":..}
+
+        Гарантии (ТЗ C4–C5, A7, E2):
+        - в один момент времени для сессии выполняется не более одного анализа
+          (SQLite-флаг analysis_running:<sid>); повтор -> «Анализ уже выполняется»
+          БЕЗ обращения к API;
+        - повторная доставка ТОГО ЖЕ Telegram update не создаёт вторую попытку:
+          прогон дедуплицируется по (trigger_update_id, trigger_kind='manual');
+        - тот же неизменный корпус уже успешно обработан -> ИИ НЕ вызывается;
+        - сохранённый сырой ответ прежнего неудачного анализа сначала
+          перепроверяется ЛОКАЛЬНО (без сети); только при неудаче — одна новая
+          сетевая попытка;
+        - `session_id` (форма `/analyze <id>`) — адресное восстановление:
+          только существующая сессия с корпусом; закрытая сессия НЕ открывается
+          заново (результат помечается корректирующим);
+        - без `session_id` при пустой текущей сессии восстанавливается только
+          что закрытая неудачная сессия (≤ 7 суток).
+        """
+        from .analysis import RUN_COMPLETE, canonical_corpus_hash
+
+        target = self._resolve_manual_session(now, session_id)
+        if target is None:
+            return {"outcome": "no_corpus", "session_id": session_id}
+        session = target
+        sid = session.id
+        if self.test_analysis_running(sid):
+            # Конкурентный запуск: ответ без обращения к API (ТЗ C5).
+            return {"outcome": "running", "session_id": sid}
+        corpus = self._weekly_corpus(session)
+        if corpus.is_empty or not corpus.source_text.strip():
+            return {"outcome": "no_corpus", "session_id": sid}
+        text = corpus.source_text
+        corpus_hash = canonical_corpus_hash(corpus)
+        manual_kind = "manual"
+        # Повторная доставка того же update не создаёт второй прогон (ТЗ A7/C5):
+        # запись привязана к уникальному событию команды.
+        prior = self.repo.analysis_run_for_update(trigger_update_id, manual_kind)
+        if prior is not None:
+            return self._manual_result_from_run(session, prior, outcome="already")
+        # Тот же канонический корпус уже успешно обработан -> ИИ не вызываем
+        # (ТЗ C4.5): сообщаем об имеющемся результате.
+        processed = self.repo.has_processed_corpus(sid, corpus_hash)
+        if processed is not None:
+            return self._manual_result_from_run(session, processed, outcome="already")
+
+        self._set_analysis_running(sid, True)
+        try:
+            members = self.repo.list_active_members()
+            # C4.6: сохранённый сырой ответ неудачного анализа перепроверяется
+            # ЛОКАЛЬНО (сеть не используется) — если он проходит актуальный
+            # валидатор, новая оплаченная попытка не нужна.
+            recovered = await self._try_local_recovery(
+                session, now, corpus, text, members, trigger_update_id
+            )
+            if recovered is not None:
+                return recovered
+            result = await self.run_analysis(
+                session,
+                now,
+                manual=True,
+                trigger_update_id=trigger_update_id,
+                run_kind=manual_kind,
+            )
+        except LLMError as exc:
+            return {
+                "outcome": "failed",
+                "session_id": sid,
+                "reason": _short_reason(exc),
+            }
+        finally:
+            self._set_analysis_running(sid, False)
+        if result.get("skipped") in ("no_corpus", "empty"):
+            return {"outcome": "no_corpus", "session_id": sid}
+        state = result.get("state")
+        outcome = "ok" if state in (RUN_COMPLETE, "partial") else "failed"
+        payload = self._manual_totals(session, result)
+        payload.update({"outcome": outcome, "session_id": sid})
+        if outcome == "failed":
+            payload["reason"] = ANALYSIS_STRUCTURE_ERROR_TEXT
+        return payload
+
+    def _resolve_manual_session(self, now: datetime, session_id: int | None) -> Session | None:
+        """Сессия для ручного анализа (ТЗ C3): явная либо текущая/предыдущая."""
+        if session_id is not None:
+            s = self.repo.get_session(int(session_id))
+            if s is None or s.is_test:
+                return None
+            corpus = self._weekly_corpus(s)
+            if corpus.is_empty:
+                return None  # адресное восстановление: только сессия С КОРПУСОМ
+            return s
+        current = self.repo.active_regular_session()
+        if current is not None:
+            corpus = self._weekly_corpus(current)
+            if not corpus.is_empty:
+                return current
+        # текущая сессия пуста: восстановление только что закрытой неудачной
+        return self.repo.recently_closed_failed_session(now)
+
+    async def _try_local_recovery(
+        self, session, now, corpus, text, members, trigger_update_id: int
+    ) -> dict | None:
+        """Локальная перепроверка сырого ответа неудачного анализа (ТЗ C4.6).
+
+        Возвращает результат как у обычного прогона либо None, если сохранённого
+        ответа нет/он не проходит валидатор (тогда разрешена одна новая сетевая
+        попытка). Сеть здесь НЕ используется по построению.
+        """
+        from .analysis import RUN_FAILED, canonical_corpus_hash, parse_raw_response, verify_items
+        from .llm.base import ClassificationResult
+        from .quotecheck import corpus_index
+
+        run = self.repo.last_failed_run_with_raw(session.id)
+        if run is None or not run.get("raw_response"):
+            return None
+        try:
+            result = parse_raw_response(run["raw_response"], ClassificationResult)
+        except LLMError as exc:
+            self.repo.log(
+                "analysis_local_replay_failed",
+                f"session={session.id} run={run['id']} {_short_reason(exc)}",
+            )
+            return None
+        outcome = verify_items(result, corpus_index(corpus))
+        if outcome.state == RUN_FAILED:
+            # Локально восстановить не удалось: новая явная команда разрешает
+            # одну новую сетевую попытку (см. run_analysis).
+            self.repo.log(
+                "analysis_local_replay_failed",
+                f"session={session.id} run={run['id']} no_verified_items",
+            )
+            return None
+        if self.test_analysis_running(session.id):
+            self._set_analysis_running(session.id, False)
+        # Новая запись прогона привязана к событию команды (ТЗ A7): ручная
+        # попытка учитывается отдельно, повтор update её не дублирует.
+        new_run = self.repo.start_analysis_run(
+            session.id,
+            "manual",
+            trigger_update_id=trigger_update_id,
+            corpus_hash=canonical_corpus_hash(corpus),
+            model=self.llm.model_name,
+            at=now,
+        )
+        self.repo.save_analysis_raw(new_run, run["raw_response"])
+        self.repo.log(
+            "analysis_local_recovered",
+            f"session={session.id} run={run['id']} -> {new_run} state={outcome.state}",
+        )
+        committed = await self._commit_result(
+            session=session,
+            now=now,
+            corpus=corpus,
+            text=text,
+            result=result,
+            outcome=outcome,
+            raw_response=run["raw_response"],
+            llm_mode=self.llm.mode,
+            run_id=new_run,
+            members=members,
+            manual=True,
+            reanalysis=bool(session.analysis_done) and self._has_existing_questions(session.id),
+            mark_failure=False,
+        )
+        payload = self._manual_totals(session, committed)
+        payload.update({"outcome": "ok", "session_id": session.id, "recovered": True})
+        return payload
+
+    def _manual_result_from_run(self, session: Session, run: dict, *, outcome: str) -> dict:
+        """Ответ по уже имеющемуся прогону (без нового вызова ИИ, ТЗ C4.5/C5)."""
+        questions = self.repo.list_questions(session.id)
+        payload = {
+            "outcome": outcome,
+            "session_id": session.id,
+            "created": 0,
+            "kept": len(questions),
+            "questions": len(questions),
+            "tasks": sum(1 for q in questions if q.category == Category.TASK),
+            "decisions": sum(1 for q in questions if q.category == Category.DECISION),
+            "discussions": sum(1 for q in questions if q.category == Category.DISCUSSION),
+            "polls": 0,
+            "unverified": self.repo.count_unverified_items(session.id),
+            "state": run.get("state"),
+            "run_id": run.get("id"),
+        }
+        return payload
+
+    def _manual_totals(self, session: Session, result: dict) -> dict:
+        """Итоги для короткого уведомления (ТЗ C7): вопросы по категориям + рассылки."""
+        questions = self.repo.list_questions(session.id)
+        created = int(result.get("created") or 0)
+        new_tasks = sum(
+            1 for q in questions if q.category == Category.TASK and not q.not_task
+        )
+        return {
+            "created": created,
+            "kept": int(result.get("kept") or 0),
+            "questions": len(questions),
+            "tasks": new_tasks,
+            "decisions": sum(1 for q in questions if q.category == Category.DECISION),
+            "discussions": sum(1 for q in questions if q.category == Category.DISCUSSION),
+            "polls": self._polls_sent_count(session.id),
+            "unverified": int(result.get("unverified") or 0),
+            "state": result.get("state"),
+            "run_id": result.get("run_id"),
+        }
+
+    def _polls_sent_count(self, session_id: int) -> int:
+        return sum(
+            1 for r in self.repo.list_poll_delivery(session_id) if r.get("status") == "sent"
+        )
+
+    # ==== ручной протокол (ТЗ D1–D6) ====
+    async def manual_protocol(
+        self, now: datetime, *, session_id: int | None = None
+    ) -> dict:
+        """`/protocol` | `/протокол` — опубликовать протокол по снимку на вызов.
+
+        Возвращает {"outcome": "ok"|"no_questions"|"failed", "session_id":..,
+        "version":.., "edited":bool, "delivered":bool, "reason":..}.
+        Гарантии (ТЗ D1–D6):
+        - LLM НЕ вызывается (никакого повторного чтения протокола моделью);
+        - состояние сессии НЕ меняется: не закрывается, статусы не сбрасываются,
+          публикация вторника 21:30 не отменяется;
+        - данные берутся только из выбранной сессии (смешивания корпусов нет);
+        - идентичное содержимое не создаёт новое сообщение; изменённое — правка
+          собственного сообщения (если Telegram позволяет) либо новая версия с
+          ссылкой на прежнюю;
+        - для закрытой сессии — корректирующая/дополнительная версия.
+        """
+        session = self._resolve_report_session(session_id)
+        if session is None:
+            return {"outcome": "no_questions", "session_id": session_id}
+        questions = self.repo.list_questions(session.id)
+        if not questions:
+            # D6: анализ не выполнялся / не дал вопросов — ИИ автоматически не
+            # запускаем, сообщаем прямо.
+            state = (self.repo.latest_analysis_run(session.id) or {}).get("state")
+            if state == "failed" or (session.llm_mode or "") == "analysis_failed":
+                return {
+                    "outcome": "failed",
+                    "session_id": session.id,
+                    "reason": ANALYSIS_STRUCTURE_ERROR_TEXT,
+                }
+            return {"outcome": "no_questions", "session_id": session.id}
+
+        corrected = session.state in (
+            SessionState.CLOSED,
+            SessionState.CLOSED_NO_PROTOCOL,
+        )
+        prev = self.repo.get_protocol_report(session.id)
+        # Идентичность содержимого считается по БАЗОВОМУ документу без пометок
+        # версии: повтор команды с прежними данными не должен выглядеть как
+        # «изменение» только из-за номера версии (ТЗ D5).
+        base_doc, content_hash = self._build_report_doc(session, now, corrected=corrected)
+        if prev is not None and (prev.get("content_hash") or "") == content_hash:
+            # Идентичное содержимое (D5): новое сообщение НЕ создаём.
+            return await self._deliver_report(
+                session, base_doc, content_hash, int(prev.get("version") or 1),
+                prev, None, now, corrected,
+            )
+        version = int(prev.get("version") or 0) + 1 if prev else 1
+        prev_mid = int(prev["message_id"]) if prev and prev.get("message_id") else None
+        # D5: изменённое содержимое — сначала правка СВОЕГО сообщения, если
+        # Telegram допускает; иначе новая версия с явным номером и ссылкой.
+        if (
+            prev_mid is not None
+            and not base_doc.is_long
+            and await self._try_edit_report(session, prev_mid, content_hash, base_doc, prev, now, version)
+        ):
+            return {
+                "outcome": "ok",
+                "session_id": session.id,
+                "version": version,
+                "edited": True,
+                "delivered": True,
+                "corrective": corrected,
+            }
+        doc = self._report_versioned_doc(
+            session, now, version=version, prev_mid=prev_mid, corrected=corrected
+        )
+        return await self._deliver_report(
+            session, doc, content_hash, version, prev, prev_mid, now, corrected
+        )
+
+    def _resolve_report_session(self, session_id: int | None) -> Session | None:
+        """Сессия для ручного протокола (ТЗ D2): явная, текущая либо последняя с вопросами."""
+        if session_id is not None:
+            s = self.repo.get_session(int(session_id))
+            if s is None or s.is_test:
+                return None
+            return s
+        current = self.repo.active_regular_session()
+        if current is not None and self.repo.list_questions(current.id):
+            return current
+        # текущая пуста/закрыта: последняя сессия с подтверждёнными вопросами —
+        # корректирующая публикация закрытой сессии, БЕЗ её повторного открытия.
+        return self.repo.latest_regular_session_with_questions()
+
+    def _report_snapshot(self, session: Session, now: datetime, questions) -> dict:
+        """Снимок РУЧНОГО протокола на момент вызова (ТЗ D5).
+
+        Никаких мутаций БД: только чтение вопросов/доставки/реестра
+        неподтверждённых и анализ-состояния. Исходный текст протокола в
+        документ не включается (C7/D4).
+        """
+        from .storage import snapshot_questions
+
+        snap = snapshot_questions(questions, session, now)
+        snap["poll_delivery"] = self._poll_delivery_snapshot(session.id)
+        snap["test_only"] = bool(session.is_test and self.settings.test_only)
+        snap["unverified_items"] = self.repo.list_unverified_items(session.id)
+        snap["analysis_state"] = self._report_analysis_state(session)
+        return snap
+
+    def _report_analysis_state(self, session: Session) -> str:
+        """Состояние анализа для явной пометки неполноты (ТЗ D4).
+
+        complete | partial | failed | absent — берётся из последнего прогона,
+        при отсутствии прогонов — по флагу analysis_done сессии.
+        """
+        run = self.repo.latest_analysis_run(session.id)
+        if run is not None:
+            state = run.get("state")
+            if state in ("complete", "partial", "failed"):
+                return state
+        if session.analysis_done:
+            # Прогон завершился без частичных: неподтверждённых нет.
+            return "partial" if self.repo.list_unverified_items(session.id) else "complete"
+        return "absent"
+
+    def _build_report_doc(
+        self, session: Session, now: datetime, *, corrected: bool
+    ) -> tuple[object, str]:
+        """БАЗОВЫЙ документ ручного протокола и его хеш (D4/D5).
+
+        Пометки версии/корректировки в базовый документ НЕ входят: хеш
+        идентичности считается по нему, иначе повтор команды с прежними данными
+        выглядел бы как «изменение» только из-за номера версии.
+        """
+        from .renderer import build_protocol_report
+
+        questions = self.repo.list_questions(session.id)
+        snap = self._report_snapshot(session, now, questions)
+        if corrected:
+            snap["report_is_corrective"] = True
+        doc = build_protocol_report(snap)
+        return doc, _report_content_hash(doc.text)
+
+    def _report_versioned_doc(
+        self,
+        session: Session,
+        now: datetime,
+        *,
+        version: int,
+        prev_mid: int | None,
+        corrected: bool,
+    ):
+        """Документ новой ВЕРСИИ: явный номер и ссылка на прежнее сообщение (D5)."""
+        from .renderer import build_protocol_report
+
+        questions = self.repo.list_questions(session.id)
+        snap = self._report_snapshot(session, now, questions)
+        snap["report_version"] = version
+        snap["report_prev_message_id"] = prev_mid
+        if corrected:
+            snap["report_is_corrective"] = True
+        return build_protocol_report(snap)
+
+    async def _try_edit_report(
+        self,
+        session: Session,
+        message_id: int,
+        content_hash: str,
+        doc,
+        prev: dict,
+        now: datetime,
+        version: int,
+    ) -> bool:
+        """Правка собственного сообщения протокола (ТЗ D5). False — публикуем версию."""
+        from .tg.api import TelegramError
+
+        try:
+            await self.api.edit_message_text(
+                self.settings.target_chat_id, message_id, doc.text
+            )
+        except TelegramError as exc:
+            log.info("правка ручного протокола (mid=%s) не удалась: %s", message_id, exc)
+            return False
+        except Exception:
+            log.exception("правка ручного протокола не удалась: публикую новую версию")
+            return False
+        self.repo.save_protocol_report(
+            session.id,
+            content_hash=content_hash,
+            document=doc.text,
+            chat_id=self.settings.target_chat_id,
+            message_id=message_id,
+            prev_message_id=int(prev["message_id"]) if prev and prev.get("message_id") else None,
+            at=now,
+            version=version,
+        )
+        self.repo.log(
+            "manual_protocol_edited", f"session={session.id} version={version} mid={message_id}"
+        )
+        return True
+
+    async def _deliver_report(
+        self,
+        session: Session,
+        doc,
+        content_hash: str,
+        version: int,
+        prev: dict | None,
+        prev_message_id: int | None,
+        now: datetime,
+        corrected: bool,
+    ) -> dict:
+        """Поставить ручной протокол в outbox и доставить (ТЗ D5/E2)."""
+        from .publisher import deliver_one, enqueue_report
+
+        outbox_id = enqueue_report(
+            self.repo,
+            session.id,
+            doc,
+            content_hash=content_hash,
+            version=version,
+            prev_message_id=prev_message_id,
+            use_rich=self.settings.use_rich,
+        )
+        delivered = False
+        if outbox_id is not None:
+            row = next(
+                (r for r in self.repo.outbox_by_session(session.id) if r["id"] == outbox_id), None
+            )
+            if row is not None and row["status"] == "pending":
+                delivered = await deliver_one(
+                    self.repo,
+                    self.api,
+                    row,
+                    self.settings.target_chat_id,
+                    self.settings.target_thread_id,
+                    self.settings.use_rich,
+                )
+        self.repo.save_protocol_report(
+            session.id,
+            content_hash=content_hash,
+            document=doc.text,
+            chat_id=self.settings.target_chat_id,
+            message_id=self._last_report_message_id(session),
+            prev_message_id=prev_message_id,
+            at=now,
+            version=version,
+        )
+        self.repo.log(
+            "manual_protocol_published",
+            f"session={session.id} version={version} delivered={delivered} "
+            f"corrective={corrected}",
+        )
+        return {
+            "outcome": "ok",
+            "session_id": session.id,
+            "version": version,
+            "edited": False,
+            "delivered": delivered,
+            "corrective": corrected,
+        }
+
+    def _last_report_message_id(self, session: Session) -> int | None:
+        """tg message_id последней доставленной части ручного протокола."""
+        rows = [
+            r
+            for r in self.repo.outbox_by_session(session.id)
+            if r["kind"] in ("manual_report", "manual_report_part")
+            and r["tg_message_id"] is not None
+        ]
+        if not rows:
+            return None
+        return int(rows[-1]["tg_message_id"])
+
+    async def _commit_result(
+        self,
+        *,
+        session: Session,
+        now: datetime,
+        corpus,
+        text: str,
+        result,
+        outcome,
+        raw_response: str | None,
+        llm_mode: str,
+        run_id: int,
+        members,
+        manual: bool,
+        reanalysis: bool,
+        mark_failure: bool,
+    ) -> dict:
+        """Зафиксировать ПРОВЕРЕННЫЙ результат ответа модели (общий путь).
+
+        Вызывается и сетевым прогоном (run_analysis), и ЛОКАЛЬНОЙ перепроверкой
+        сохранённого сырого ответа (manual_analysis, ТЗ C4.6): правила
+        частичных результатов (A6), дублей, реестра неподтверждённых пунктов и
+        слияния при повторном анализе (C6) не могут разойтись между путями.
+        """
+        from .analysis import RUN_FAILED, RUN_PARTIAL
+
+        state = outcome.state
+        unverified_rows = list(_unverified_rows(outcome))
+        # Реестр неподтверждённых пунктов (ТЗ A6): сохраняется ВСЕГДА, даже если
+        # список пуст — прежние записи не должны «залипать» после нового разбора.
+        self.repo.replace_unverified_items(session.id, run_id, unverified_rows)
+
+        if outcome.duplicates:
+            # СТРУКТУРНЫЙ дефект ответа: два item описывают ОДИН вопрос (одна
+            # цитата). Это не ошибка отдельной цитаты, а признак ненадёжного
+            # ответа целиком: достоверность вопросов из него не гарантируется,
+            # поэтому вопросы из этого прогона не создаются (атомарно).
+            dup_summary = "; ".join(
+                f"item #{i}: дублирует item #{j}" for i, j in outcome.duplicates[:5]
+            )
+            self.repo.finish_analysis_run(
+                run_id,
+                state=RUN_FAILED,
+                raw_response=raw_response,
+                validation_report=dup_summary,
+                error_code="duplicate_items",
+                at=now,
+            )
+            if mark_failure:
+                self._mark_analysis_failed(
+                    session,
+                    LLMError(
+                        "LLM: дублирующиеся пункты ответа (два item — один вопрос)"
+                        + (f" — {dup_summary}" if dup_summary else "")
+                    ),
+                    now,
+                )
+            return {
+                "created": 0,
+                "kept": 0,
+                "state": RUN_FAILED,
+                "unverified": len(unverified_rows),
+                "unverified_reasons": outcome.unverified_summary(),
+                "duplicates": len(outcome.duplicates),
+                "model": result.model,
+                "llm_mode": llm_mode,
+                "skipped": "duplicate_items",
+                "run_id": run_id,
+            }
+
+        verified = sorted(outcome.verified, key=lambda v: v.index)
+        if not verified and state == RUN_FAILED:
+            # Пункты были, но НИ ОДИН не подтверждён: ответ недостоверен целиком.
+            # Вопросы/опросы не создаются, диагностика фиксируется, статус
+            # «отказ» пишется как при обычном сбое анализа (ТЗ A6).
+            self.repo.finish_analysis_run(
+                run_id,
+                state=RUN_FAILED,
+                raw_response=raw_response,
+                validation_report=outcome.unverified_summary() or "",
+                error_code="no_verified_items",
+                at=now,
+            )
+            self.repo.log(
+                "analysis_empty_items",
+                f"session={session.id} llm={llm_mode} unverified={len(unverified_rows)}",
+            )
+            if mark_failure:
+                self._mark_analysis_failed(
+                    session,
+                    LLMError(
+                        "LLM: ни один пункт ответа не подтверждён по источнику"
+                        + (f" — {outcome.unverified_summary()}" if unverified_rows else "")
+                    ),
+                    now,
+                )
+            return {
+                "created": 0,
+                "kept": 0,
+                "state": RUN_FAILED,
+                "unverified": len(unverified_rows),
+                "unverified_reasons": outcome.unverified_summary(),
+                "model": result.model,
+                "llm_mode": llm_mode,
+                "skipped": "no_verified_items",
+                "run_id": run_id,
+            }
+        if not verified:
+            # Валидный пустой ответ: модель не нашла ни одного пункта. Это не
+            # отказ схемы — событие журналируется, сессия завершает анализ.
             self.repo.log("analysis_empty_items", f"session={session.id} llm={llm_mode}")
 
-        # Идемпотентность и атомарность: если анализ не был завершён (краш между
-        # шагами), вопросы могли остаться частичными. Повторный вызов заменяет
-        # НЕЗАВЕРШЁННЫЙ набор целиком и переводит сессию в COLLECTING в ОДНОЙ
-        # транзакции (commit_analysis): смешения двух разборов, устаревших
-        # local_no и «вопросов без analysis_done» не бывает. Опросы отправляются
-        # ПОСЛЕ коммита, поэтому частичной выдачи вопросов пользователям нет.
         rows: list[dict] = []
-        for local_no, (anchor, quote, item) in enumerate(items, start=1):
+        for local_no, v in enumerate(verified, start=1):
+            item = v.item
             category = item.category
             if category == Category.TASK:
                 status = Status.NO_ANSWER
@@ -426,14 +1142,19 @@ class SessionFlow:
             rows.append(
                 {
                     "local_no": local_no,
-                    "source_anchor": f"block:{anchor}",
-                    "source_text": quote,
+                    "source_anchor": f"block:{self._anchor_of(text, item.quote)}",
+                    "source_text": item.quote,
                     "category": category,
                     "assignee_id": assignee_id,
                     "assignee_name": assignee_name,
                     "owner_guess": item.owner,
                     "owner_confidence": item.confidence,
                     "llm_notes": item.notes,
+                    # семантические гипотезы модели (ТЗ A2): для ручного
+                    # протокола (исходное состояние — отдельно, срок — при наличии)
+                    "reported_state": _enum_value(item.reported_state),
+                    "decision_state": _enum_value(item.decision_state),
+                    "due_date": item.due_date,
                     "status": status,
                 }
             )
@@ -442,24 +1163,40 @@ class SessionFlow:
         anchor_chat = next(
             (m.chat_id for m in reversed(corpus.messages) if m.message_id == anchor_mid), None
         )
-        created = self.repo.commit_analysis(
-            session.id,
-            rows,
-            {
-                "analysis_done": True,
-                "state": SessionState.COLLECTING,
-                "llm_mode": llm_mode,
-                "protocol_message_id": anchor_mid,
-                "protocol_chat_id": anchor_chat,
-            },
-            at=now,
-        )
+        session_fields: dict = {
+            "analysis_done": True,
+            "state": SessionState.COLLECTING,
+            "llm_mode": llm_mode,
+        }
+        if anchor_mid is not None:
+            session_fields["protocol_message_id"] = anchor_mid
+            session_fields["protocol_chat_id"] = anchor_chat
+        if reanalysis:
+            # ПОВТОРНЫЙ анализ (ТЗ C6): прежние ответы/статусы сохраняются,
+            # добавляются только новые вопросы; опросы — лишь новым ответственным.
+            merged = self.repo.merge_analysis(session.id, rows, session_fields, at=now)
+            created = int(merged["created"])
+            kept = int(merged["kept"])
+            new_keys = set(merged.get("new_keys") or ())
+            new_rows = self._rows_with_new_keys(rows, new_keys)
+        else:
+            created = self.repo.commit_analysis(session.id, rows, session_fields, at=now)
+            kept = 0
+            new_rows = rows
         # Якоря вопросов (block:<i>) построены по ЭТОМУ корпусу: фиксируем его
         # в meta, чтобы публикация строила документ по тому же тексту. Иначе
         # правка/новое сообщение после анализа сдвинули бы нумерацию блоков и
         # статусы приклеились бы к чужим пунктам.
-        self.repo.meta_set(f"corpus_snapshot:{session.id}", json.dumps(corpus.to_snapshot(), ensure_ascii=False))
-        self._clear_analysis_failure(session.id)  # успех: диагностика/отметка попытки больше не нужны
+        self.repo.meta_set(
+            f"corpus_snapshot:{session.id}",
+            json.dumps(corpus.to_snapshot(), ensure_ascii=False),
+        )
+        # УСПЕХ очищает диагностику отказа, но НЕ отметку автоматической попытки
+        # при ручном запуске (ТЗ A7: ручные прогоны не восстанавливают право на
+        # второй автоматический вызов).
+        self._clear_analysis_failure(session.id)
+        if not manual:
+            self._mark_analysis_attempt(session.id, now)
         # аудит: из каких сообщений собран проанализированный текст (весь корпус)
         self.repo.log(
             "analysis_corpus",
@@ -468,15 +1205,62 @@ class SessionFlow:
         )
         self.repo.log(
             "analysis_done",
-            f"session={session.id} items={len(items)} questions={created} llm={llm_mode} model={result.model}",
+            f"session={session.id} items={len(verified)} unverified={len(unverified_rows)} "
+            f"questions={created} kept={kept} state={state} llm={llm_mode} model={result.model}",
+        )
+        self.repo.finish_analysis_run(
+            run_id,
+            state=state,
+            raw_response=raw_response,
+            validation_report=outcome.unverified_summary(),
+            usage_json=getattr(result, "usage_json", None),
+            model=result.model,
+            at=now,
         )
         fresh = self.repo.get_session(session.id) or session
-        # D15: анализ выполняется ровно один раз на сессию (analysis_done) —
-        # повторные тики/перезапуски сюда не возвращаются. При отказе LLM
-        # success не фиксируется (llm_mode=analysis_failed), а потраченная
-        # попытка записана ДО вызова: автоматического повтора нет.
-        await self._after_analysis(fresh, now)
-        return {"created": created, "model": result.model, "llm_mode": llm_mode}
+        await self._after_analysis(fresh, now, new_rows=new_rows)
+        if state == RUN_PARTIAL and unverified_rows:
+            # ТЗ A6: неподтверждённые пункты не исчезают без диагностического
+            # следа — суперадмин получает уведомление с количеством и причинами.
+            await self._notify_unverified(session, unverified_rows)
+        return {
+            "created": created,
+            "kept": kept,
+            "state": state,
+            "unverified": len(unverified_rows),
+            "unverified_reasons": outcome.unverified_summary(),
+            "duplicates": len(outcome.duplicates),
+            "model": result.model,
+            "llm_mode": llm_mode,
+            "run_id": run_id,
+        }
+
+    def _has_existing_questions(self, session_id: int) -> bool:
+        row = self.repo.conn.execute(
+            "SELECT 1 FROM questions WHERE session_id=? LIMIT 1", (session_id,)
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _rows_with_new_keys(rows: list[dict], new_keys: set[str]) -> list[dict]:
+        """Оставить только строки ДОБАВЛЕННЫХ вопросов (для рассылки новым ответственным).
+
+        Совпавшие по цитате/якорю строки в БД уже есть: прежние опросы и ответы
+        остаются в силе, неизменённые задачи повторно не рассылаются (ТЗ C6).
+        """
+        from .storage import _quote_key
+
+        if not new_keys:
+            return []
+        return [r for r in rows if _quote_key(r["source_text"], r["source_anchor"]) in new_keys]
+
+    @staticmethod
+    def _anchor_of(text: str, quote: str) -> int:
+        """Индекс блока разбиения, в котором находится подтверждённая цитата."""
+        from .parser import locate_quote
+
+        anchor = locate_quote(text, quote)
+        return int(anchor) if anchor is not None else 0
 
     def _heading_message_id(self, corpus) -> int | None:
         """message_id сообщения с шапкой протокола в корпусе (аудит), иначе None."""
@@ -486,63 +1270,6 @@ class SessionFlow:
             if starts_with_protocol_heading(m.text):
                 return m.message_id
         return None
-
-
-    def _validate_analysis_items(self, text: str, result) -> list[tuple[int, str, object]]:
-        """СТРУКТУРНАЯ полнота ответа LLM — детерминированная проверка.
-
-        Проверяем то, что можно проверить без семантики: каждый item несёт
-        непустую цитату; цитата присутствует в исходном тексте ДОСЛОВНО;
-        цитаты не дублируются (два item — один вопрос); схема/pydantic-поля
-        уже проверены клиентом. Любое нарушение — отказ анализа ЦЕЛИКОМ
-        (LLMError), а не тихое удаление отдельных item'ов: частичная выдача
-        вопросов недопустима.
-
-        Семантическую полноту (нашла ли модель ВСЕ без исключения вопросы
-        протокола) детерминированно гарантировать нельзя — по ТЗ семантику
-        определяет только модель, программных эвристик/нарезки здесь нет.
-        Поэтому полнота ответа проверяется структурно; пустой/неполный по
-        смыслу набор — ответственность модели и предмет ручного ревью.
-        """
-        from .parser import locate_quote
-
-        items: list[tuple[int, str, object]] = []
-        seen_quotes: dict[str, int] = {}
-        problems: list[str] = []
-        for idx, it in enumerate(result.items, start=1):
-            if not (it.quote or "").strip():
-                problems.append(f"item #{idx}: пустая цитата")
-                continue
-            if it.quote not in text:
-                # строгая проверка дословности: цитата обязана быть подстрокой
-                # оригинала. locate_quote умеет якорить и «сшитые» фрагменты —
-                # здесь это НЕ допускается: source_text обязан встречаться в
-                # тексте буквально.
-                problems.append(
-                    f"item #{idx}: цитата не найдена в протоколе дословно: {it.quote[:60]!r}"
-                )
-                continue
-            anchor = locate_quote(text, it.quote)
-            if anchor is None:
-                problems.append(
-                    f"item #{idx}: не удалось определить позицию цитаты: {it.quote[:60]!r}"
-                )
-                continue
-            if it.quote in seen_quotes:
-                problems.append(
-                    f"item #{idx}: дублирующая цитата (уже item #{seen_quotes[it.quote]}):"
-                    f" {it.quote[:60]!r}"
-                )
-                continue
-            seen_quotes[it.quote] = idx
-            items.append((anchor, it.quote, it))
-        if problems:
-            raise LLMError(
-                "LLM: структурно неполный ответ — "
-                + "; ".join(problems)
-                + " — ответ не принят, опросы не рассылаются"
-            )
-        return items
 
     def _analysis_attempt_spent(self, session_id: int) -> bool:
         """Автоматическая попытка анализа уже потрачена? (переживает рестарт)."""
@@ -600,10 +1327,18 @@ class SessionFlow:
             exc,
         )
 
-    async def _after_analysis(self, session: Session, now: datetime) -> None:
-        """Единый пост-анализ: опросы + запросы неизвестных имён (D03/D04)."""
-        await self._send_polls(session)
-        await self._create_name_requests(session, now)
+    async def _after_analysis(
+        self, session: Session, now: datetime, new_rows: list[dict] | None = None
+    ) -> None:
+        """Единый пост-анализ: опросы + запросы неизвестных имён (D03/D04).
+
+        `new_rows` — строки вопросов, ДОБАВЛЕННЫХ этим прогоном. При повторном
+        анализе (ТЗ C6) опросы уходят ТОЛЬКО ответственным новых задач:
+        неизменённые задачи повторно не рассылаются, прежние экраны не мигают.
+        При первом анализе `new_rows` — все вставленные вопросы (None = все).
+        """
+        await self._send_polls(session, new_rows)
+        await self._create_name_requests(session, now, new_rows)
 
     def _resolve_assignee(
         self, owner: str | None, candidates: list[str], members
@@ -643,7 +1378,7 @@ class SessionFlow:
             if q.assignee_id == user_id and q.category == Category.TASK and not q.not_task
         ]
 
-    async def _send_polls(self, session: Session) -> None:
+    async def _send_polls(self, session: Session, new_rows: list[dict] | None = None) -> None:
         """D03: каждому участнику с назначенными задачами — его ПЕРВЫЙ
         неотвеченный вопрос (UI-01), без команды и без /start (§10, E2E-01).
         Доставка — через ui_state (edit актуального сообщения, без второй
@@ -652,8 +1387,22 @@ class SessionFlow:
 
         Задачи НЕ переадресуются на инициатора теста: чужая задача остаётся
         за своим исполнителем, просто личный опрос ему не отправляется
-        (см. _test_dm_allowed)."""
+        (см. _test_dm_allowed).
+
+        `new_rows` — вопросы, добавленные ЭТИМ прогоном (ТЗ C6): при повторном
+        анализе опрос получают только ответственные НОВЫХ задач, неизменённые
+        задачи повторно не рассылаются (прежние экраны не мигают).
+        """
+        only_users: set[int] | None = None
+        if new_rows is not None:
+            only_users = {
+                int(r["assignee_id"]) for r in new_rows if r.get("assignee_id") is not None
+            }
+            if not only_users:
+                return  # новых задач с исполнителем нет — рассылать нечего
         for member in self.repo.list_active_members():
+            if only_users is not None and member.tg_user_id not in only_users:
+                continue
             mine = self._my_tasks(session.id, member.tg_user_id)
             if not mine:
                 continue  # опрос не отправляется: вопросов нет (§10)
@@ -812,16 +1561,30 @@ class SessionFlow:
                 await self._deliver_screen(session, member.tg_user_id, screen, state)
 
     # ==== запросы неизвестных имён (D04, §28–29) ====
-    async def _create_name_requests(self, session: Session, now: datetime) -> None:
+    async def _create_name_requests(
+        self, session: Session, now: datetime, new_rows: list[dict] | None = None
+    ) -> None:
         """После анализа: вопросы с именем, но без зарегистрированного
         исполнителя, порождают запросы «Кто это?» (UI-17, INV-11: дедуп по
         (session, norm_name) в Repo). Получатели — только свободные: БЕЗ
         активных неотвеченных вопросов (§22.1: не прерывать собственный опрос).
         Отправившему экран whois-запроса message_id пишется в recipient-строку.
+
+        `new_rows` — вопросы, добавленные ЭТИМ прогоном (ТЗ C6): при повторном
+        анализе запросы «Кто это?» открываются только по новым задачам, а не
+        заново по всем прежним (INV-11 дедуплицирует имена внутри Repo, но
+        повторная доставка whois-экранов прежним получателям не нужна).
         """
         from .recognize import create_request_for_name, norm_name
 
         questions = self.repo.list_questions(session.id)
+        if new_rows is not None:
+            from .storage import _quote_key
+
+            keys = {_quote_key(r["source_text"], r["source_anchor"]) for r in new_rows}
+            questions = [
+                q for q in questions if _quote_key(q.source_text, q.source_anchor) in keys
+            ]
         # §28: назначение исполнителя существует только у ЗАДАЧ; упоминание
         # человека в обсуждении/решении (owner_guess) — не назначение, whois
         # по нему не открывается.
@@ -1128,13 +1891,20 @@ class SessionFlow:
                 c.execute("DELETE FROM poll_delivery WHERE session_id=?", (sid,))
                 c.execute("DELETE FROM snapshots WHERE session_id=?", (sid,))
                 c.execute("DELETE FROM outbox WHERE session_id=?", (sid,))
+                # Прогоны анализа/реестр неподтверждённых/ручные публикации —
+                # сессионные данные: после закрытия и подтверждённой доставки
+                # они не должны переживать очистку (ТЗ A5/A6/D5, сессионность).
+                c.execute("DELETE FROM analysis_runs WHERE session_id=?", (sid,))
+                c.execute("DELETE FROM unverified_items WHERE session_id=?", (sid,))
+                c.execute("DELETE FROM protocol_reports WHERE session_id=?", (sid,))
                 c.execute(
-                    "DELETE FROM meta WHERE key IN (?,?,?,?) OR key LIKE ?",
+                    "DELETE FROM meta WHERE key IN (?,?,?,?,?) OR key LIKE ?",
                     (
                         f"corpus_snapshot:{sid}",
                         f"analysis_attempt:{sid}",
                         f"analysis_failed_at:{sid}",
                         f"analysis_running:{sid}",
+                        f"analysis_unverified_notified:{sid}",
                         f"analysis_failed_notified:{sid}:%",
                     ),
                 )
@@ -1372,6 +2142,40 @@ class SessionFlow:
 
 def _is_blocked(err: str) -> bool:
     return "blocked" in err.lower() or "403" in err or "bot was blocked" in err.lower()
+
+
+def _enum_value(value) -> str | None:
+    """StrEnum -> str для хранения в SQLite (None остаётся None)."""
+    if value is None:
+        return None
+    return getattr(value, "value", None) or str(value)
+
+
+def _report_content_hash(text: str) -> str:
+    """Стабильный хеш содержимого ручного протокола (ТЗ D5): сравнение версий."""
+    import hashlib
+
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _short_reason(exc: Exception, limit: int = 200) -> str:
+    """Короткая причина без токенов/трассировки/содержимого корпуса (ТЗ C7)."""
+    s = " ".join(str(exc).split())
+    return s[:limit] if len(s) > limit else s
+
+
+def _unverified_rows(outcome) -> list[dict]:
+    """Строки реестра неподтверждённых пунктов (ТЗ A6) из результата проверки."""
+    return [
+        {
+            "source_message_id": u.item.source_message_id,
+            "quote": u.item.quote,
+            "reason": u.reason,
+            "category": getattr(u.item.category, "value", u.item.category),
+            "title": u.item.title,
+        }
+        for u in outcome.unverified
+    ]
 
 
 def _is_not_modified(exc: Exception) -> bool:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .domain import (
@@ -44,6 +44,11 @@ CREATE TABLE IF NOT EXISTS members (
     updated_at TEXT,
     membership_state TEXT NOT NULL DEFAULT 'active'
 );
+-- Нормализованный username (lower, без @) — единый ключ поиска (ТЗ B5).
+-- Индекс ускоряет поиск при /start, добавлении админом и привязке;
+-- НЕ уникальный: разные реальные Telegram ID могут временно иметь один
+-- username (смена владельца ника), и это не должно ломать запись (ТЗ B2/B5).
+CREATE INDEX IF NOT EXISTS idx_members_username ON members (username);
 CREATE TABLE IF NOT EXISTS processed_updates (
     update_id INTEGER PRIMARY KEY,
     processed_at TEXT NOT NULL
@@ -119,6 +124,9 @@ CREATE TABLE IF NOT EXISTS questions (
     owner_guess TEXT,
     owner_confidence REAL,
     llm_notes TEXT,
+    reported_state TEXT,
+    decision_state TEXT,
+    due_date TEXT,
     not_task INTEGER NOT NULL DEFAULT 0,
     comment TEXT,
     answered_at TEXT,
@@ -203,6 +211,53 @@ CREATE TABLE IF NOT EXISTS pending_usernames (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pending_usernames_username ON pending_usernames (norm_username);
+-- Прогоны анализа (ТЗ A5): автоматический и ручной. Сырой ответ модели
+-- сохраняется ДО валидации; в event_log полный корпус/сырой ответ НЕ пишутся.
+CREATE TABLE IF NOT EXISTS analysis_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    trigger_kind TEXT NOT NULL,              -- automatic | manual
+    trigger_update_id INTEGER,               -- уникальное событие команды (manual)
+    corpus_hash TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    state TEXT NOT NULL DEFAULT 'running',   -- running | complete | partial | failed
+    model TEXT,
+    raw_response TEXT,
+    validation_report TEXT,
+    error_code TEXT,
+    usage_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_runs_session ON analysis_runs (session_id);
+-- Реестр НЕПОДТВЕРЖДЁННЫХ пунктов анализа (ТЗ A6): цитата не подтверждена
+-- дословно/однозначно. Такие пункты НЕ становятся вопросами (не назначаются,
+-- не опрашиваются, не публикуются как факты), но сохраняются как
+-- диагностический след с причиной; о них уведомляется суперадмин.
+CREATE TABLE IF NOT EXISTS unverified_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    run_id INTEGER,
+    source_message_id TEXT,
+    quote TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    title TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_unverified_session ON unverified_items (session_id);
+-- Ручные публикации протокола (ТЗ D5): одна сессия — одна запись; повтор с
+-- изменившимся содержимым обновляет прежнее сообщение (edit) либо публикует
+-- новую версию с номером и ссылкой на предыдущую.
+CREATE TABLE IF NOT EXISTS protocol_reports (
+    session_id INTEGER PRIMARY KEY,
+    version INTEGER NOT NULL DEFAULT 1,
+    content_hash TEXT NOT NULL DEFAULT '',
+    chat_id INTEGER,
+    message_id INTEGER,
+    prev_message_id INTEGER,
+    document TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -232,6 +287,54 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {r["name"] if isinstance(r, sqlite3.Row) else r[1] for r in rows}
 
 
+def _quote_key(source_text: str | None, source_anchor: str | None) -> str:
+    """Ключ идентичности вопроса при ПОВТОРНОМ анализе (ТЗ C6).
+
+    Основа — проверенный якорь: дословная цитата (нормализованные пробелы,
+    поскольку источник неизменен и цитата уже подтверждена), иначе —
+    source_anchor. Формулировка title в идентичности НЕ участвует.
+    """
+    text = " ".join((source_text or "").split())
+    if text:
+        return f"q:{text}"
+    anchor = (source_anchor or "").strip()
+    return f"a:{anchor}" if anchor else ""
+
+
+# Единая вставка строки вопроса: используется и первичным анализом, и повторным.
+_INSERT_QUESTION_SQL = """INSERT INTO questions(session_id, local_no, source_anchor,
+        source_text, category, assignee_id, assignee_name, owner_guess, owner_confidence,
+        llm_notes, reported_state, decision_state, due_date, status, created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+
+
+def _question_row_params(session_id: int, local_no: int, r: dict, created_at: str) -> tuple:
+    """Параметры INSERT строки вопроса из словаря анализа (единый путь)."""
+    category = r["category"]
+    if isinstance(category, Category):
+        category = category.value
+    status = r.get("status") or Status.NO_ANSWER
+    if isinstance(status, Status):
+        status = status.value
+    return (
+        session_id,
+        int(local_no),
+        r.get("source_anchor") or "",
+        r["source_text"],
+        str(category),
+        r.get("assignee_id"),
+        r.get("assignee_name"),
+        r.get("owner_guess"),
+        r.get("owner_confidence"),
+        r.get("llm_notes"),
+        r.get("reported_state"),
+        r.get("decision_state"),
+        r.get("due_date"),
+        str(status),
+        created_at,
+    )
+
+
 # Идемпотентные миграции для баз, созданных прежними версиями схемы.
 # Формат: (таблица, колонка, DDL-определение). Добавление колонки через
 # ALTER TABLE ... ADD COLUMN безопасно повторять под проверкой наличия.
@@ -240,6 +343,9 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("members", "membership_state", "TEXT NOT NULL DEFAULT 'active'"),
     ("sessions", "personal_reminder_sent", "INTEGER NOT NULL DEFAULT 0"),
     ("questions", "name_request_id", "INTEGER"),
+    ("questions", "reported_state", "TEXT"),
+    ("questions", "decision_state", "TEXT"),
+    ("questions", "due_date", "TEXT"),
     ("processed_callbacks", "status", "TEXT NOT NULL DEFAULT 'pending'"),
 ]
 
@@ -263,6 +369,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 # безопасна (версия вопроса/ID экрана делают повтор no-op),
                 # а риск «молча потерянного действия» исключён.
                 conn.execute("UPDATE processed_callbacks SET status='pending'")
+    # Дедупликация участников по нормализованному username (ТЗ B4/B5):
+    # идемпотентна, повторный запуск состояние не меняет.
+    try:
+        n = migrate_duplicate_members(conn)
+        if n:
+            conn.execute(
+                "INSERT INTO event_log(at, kind, detail) VALUES(?,?,?)",
+                (utcnow_iso(), "members_dedup_migrated", f"merged={n}"),
+            )
+    except sqlite3.Error:
+        # диагностика не должна ломать запуск: миграцию повторит следующий connect
+        pass
     conn.commit()
 
 
@@ -318,6 +436,96 @@ def _norm_name(s: str) -> str:
     необработанное имя, повтор того же имени в сессии не создаст дубль (§29.5).
     """
     return s.strip().lower().replace("ё", "е")
+
+
+def migrate_duplicate_members(conn: sqlite3.Connection) -> int:
+    """Автоматическая идемпотентная миграция дублей участников по username (ТЗ B4).
+
+    Правила:
+    1. Есть РЕАЛЬНЫЙ Telegram ID (tg_user_id > 0) с нормализованным username и
+       рядом синтетические отрицательные «дубли» с тем же username → реальная
+       запись главная; из отрицательных переносим только безопасные данные
+       (display_name, name_variants, can_dm=1, если у реальной он был 0) и
+       удаляем их.
+    2. Остались ТОЛЬКО отрицательные дубли с одним username → оставляем самую
+       раннюю (по registered_at/rowid), удаляем прочие, переносим безопасные
+       данные в оставшуюся.
+    3. Несколько РЕАЛЬНЫХ ID с одним username → НЕ сливаем, права не переносим:
+       оставляем как есть (конфликт — диагностируется админом, ТЗ B2/B4).
+    Разговорные данные (status ответов, назначения вопросов и т.п.) не теряются:
+    вопросы/запросы ссылаются на tg_user_id, а реальная запись не удаляется;
+    при удалении отрицательных дублей ссылки перенаправляются на оставшуюся
+    запись. Повторный вызов состояние не меняет (идемпотентность).
+    """
+    changed = 0
+    rows = conn.execute(
+        "SELECT tg_user_id, username, display_name, name_variants, can_dm, "
+        "registered_at, membership_state FROM members WHERE username IS NOT NULL AND username != ''"
+    ).fetchall()
+    groups: dict[str, list[sqlite3.Row]] = {}
+    for r in rows:
+        groups.setdefault(_norm_name(r["username"]), []).append(r)
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        real = [m for m in members if int(m["tg_user_id"]) > 0]
+        synth = [m for m in members if int(m["tg_user_id"]) < 0]
+        if len(real) >= 2:
+            continue  # конфликт реальных аккаунтов — не сливаем (ТЗ B2)
+        if len(real) == 1 and synth:
+            keeper = real[0]
+            drop = synth
+        elif not real and len(synth) > 1:
+            ordered = sorted(synth, key=lambda m: (str(m["registered_at"] or ""), int(m["tg_user_id"])))
+            keeper = ordered[0]
+            drop = ordered[1:]
+        else:
+            continue
+        for d in drop:
+            _merge_member_data(conn, keeper, d)
+            _redirect_member_refs(conn, int(d["tg_user_id"]), int(keeper["tg_user_id"]))
+            conn.execute(
+                "UPDATE members SET username=NULL WHERE tg_user_id=?", (int(d["tg_user_id"]),)
+            )
+            conn.execute("DELETE FROM members WHERE tg_user_id=?", (int(d["tg_user_id"]),))
+            changed += 1
+        # Права админа: реальная запись была PENDING, но админ уже добавил
+        # человека по username (синтетический дубль) — это и есть допуск (ТЗ B4).
+        # ARCHIVED не реактивируем (ТЗ B3/B4).
+        if real and synth and keeper["membership_state"] == MembershipState.PENDING.value:
+            conn.execute(
+                "UPDATE members SET membership_state=? WHERE tg_user_id=?",
+                (MembershipState.ACTIVE.value, int(keeper["tg_user_id"])),
+            )
+    return changed
+
+
+def _redirect_member_refs(conn: sqlite3.Connection, old_id: int, new_id: int) -> None:
+    """Перенаправить ссылки на удаляемый дубль (перед удалением, ТЗ B4)."""
+    conn.execute("UPDATE questions SET assignee_id=? WHERE assignee_id=?", (new_id, old_id))
+    conn.execute(
+        "UPDATE name_requests SET resolution_user_id=? WHERE resolution_user_id=?",
+        (new_id, old_id),
+    )
+
+
+def _merge_member_data(conn: sqlite3.Connection, keeper: sqlite3.Row, drop: sqlite3.Row) -> None:
+    """Перенести БЕЗОПАСНЫЕ данные из drop в keeper (не перетирая состояние)."""
+    kid = int(keeper["tg_user_id"])
+    # name_variants: объединяем без потерь
+    try:
+        kv = json.loads(keeper["name_variants"] or "[]")
+        dv = json.loads(drop["name_variants"] or "[]")
+    except (TypeError, ValueError):
+        kv, dv = [], []
+    merged = list(dict.fromkeys([*kv, *dv, keeper["display_name"], drop["display_name"]]))
+    merged = [v for v in merged if v]
+    # can_dm: 1 не понижаем
+    can_dm = 1 if (int(keeper["can_dm"]) or int(drop["can_dm"])) else 0
+    conn.execute(
+        "UPDATE members SET name_variants=?, can_dm=? WHERE tg_user_id=?",
+        (json.dumps(merged, ensure_ascii=False), can_dm, kid),
+    )
 
 
 class Tx:
@@ -631,6 +839,269 @@ class Repo:
         ).fetchone()
         return self._member_from_row(row) if row else None
 
+    def find_members_by_username(self, raw_username: str | None) -> list[Member]:
+        """Все записи с этим username (нормализованным) — для диагностики конфликтов.
+
+        Возвращает список (может быть >1: разные реальные ID с одним ником —
+        смена владельца, ТЗ B2). Пустой username -> [].
+        """
+        norm = normalize_username(raw_username)
+        if not norm:
+            return []
+        rows = self.conn.execute("SELECT * FROM members WHERE username=?", (norm,)).fetchall()
+        return [self._member_from_row(r) for r in rows]
+
+    # ==== прогоны анализа (ТЗ A5) ====
+    def start_analysis_run(
+        self,
+        session_id: int,
+        trigger_kind: str,
+        *,
+        trigger_update_id: int | None = None,
+        corpus_hash: str = "",
+        model: str | None = None,
+        at: datetime | None = None,
+    ) -> int:
+        """Атомарно зафиксировать НАЧАЛО прогона ДО сетевого вызова (ТЗ A7/E2).
+
+        Возвращает id прогона. Повторная доставка того же командо-события не
+        создаёт второй прогон (дедуп по trigger_update_id, если задан).
+        """
+        with self.tx() as c:
+            if trigger_update_id is not None:
+                row = c.execute(
+                    "SELECT id FROM analysis_runs WHERE trigger_update_id=? AND trigger_kind=?",
+                    (trigger_update_id, trigger_kind),
+                ).fetchone()
+                if row is not None:
+                    return int(row["id"])
+            cur = c.execute(
+                """INSERT INTO analysis_runs(session_id, trigger_kind, trigger_update_id,
+                       corpus_hash, started_at, state, model)
+                   VALUES(?,?,?,?,?, 'running', ?)""",
+                (
+                    session_id,
+                    trigger_kind,
+                    trigger_update_id,
+                    corpus_hash,
+                    iso(at) or utcnow_iso(),
+                    model,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def finish_analysis_run(
+        self,
+        run_id: int,
+        *,
+        state: str,
+        raw_response: str | None = None,
+        validation_report: str | None = None,
+        error_code: str | None = None,
+        usage_json: str | None = None,
+        model: str | None = None,
+        at: datetime | None = None,
+    ) -> None:
+        """Завершить прогон: сохранить сырой ответ/отчёт/ошибку и состояние."""
+        with self.tx() as c:
+            c.execute(
+                """UPDATE analysis_runs SET completed_at=?, state=?, raw_response=?,
+                       validation_report=?, error_code=?, usage_json=?,
+                       model=COALESCE(?, model)
+                   WHERE id=?""",
+                (
+                    iso(at) or utcnow_iso(),
+                    state,
+                    raw_response,
+                    validation_report,
+                    error_code,
+                    usage_json,
+                    model,
+                    run_id,
+                ),
+            )
+
+    def save_analysis_raw(self, run_id: int, raw_response: str) -> None:
+        """Сохранить СЫРОЙ ответ модели ДО валидации (ТЗ A5): при сбое разбора
+        ответ доступен для локального повторного разбора без сети."""
+        with self.tx() as c:
+            c.execute(
+                "UPDATE analysis_runs SET raw_response=? WHERE id=?", (raw_response, run_id)
+            )
+
+    def get_analysis_run(self, run_id: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM analysis_runs WHERE id=?", (run_id,)).fetchone()
+        return dict(row) if row else None
+
+    def latest_analysis_run(
+        self, session_id: int, state: str | None = None, trigger_kind: str | None = None
+    ) -> dict | None:
+        """Последний прогон сессии (опц. по состоянию/типу триггера)."""
+        q = "SELECT * FROM analysis_runs WHERE session_id=?"
+        args: list = [session_id]
+        if state is not None:
+            q += " AND state=?"
+            args.append(state)
+        if trigger_kind is not None:
+            q += " AND trigger_kind=?"
+            args.append(trigger_kind)
+        q += " ORDER BY id DESC LIMIT 1"
+        row = self.conn.execute(q, args).fetchone()
+        return dict(row) if row else None
+
+    def list_analysis_runs(self, session_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM analysis_runs WHERE session_id=? ORDER BY id", (session_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def analysis_run_for_update(self, trigger_update_id: int, trigger_kind: str) -> dict | None:
+        """Прогон, привязанный к конкретному событию команды (ТЗ A7/C5).
+
+        Повторная доставка того же Telegram update не должна приводить ко
+        второму сетевому вызову: если для этого события уже есть прогон, он
+        возвращается, и новый запрос не выполняется.
+        """
+        row = self.conn.execute(
+            "SELECT * FROM analysis_runs WHERE trigger_update_id=? AND trigger_kind=? "
+            "ORDER BY id DESC LIMIT 1",
+            (trigger_update_id, trigger_kind),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def has_processed_corpus(self, session_id: int, corpus_hash: str) -> dict | None:
+        """Прогон этой сессии по ТОМУ ЖЕ каноническому корпусу (ТЗ C4.5/C4.6).
+
+        Возвращает успешный (complete/partial) прогон с тем же corpus_hash либо
+        None. Используется, чтобы не платить за повторный вызов ИИ на
+        неизменённом корпусе.
+        """
+        if not corpus_hash:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM analysis_runs WHERE session_id=? AND corpus_hash=? "
+            "AND state IN ('complete','partial') ORDER BY id DESC LIMIT 1",
+            (session_id, corpus_hash),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def last_failed_run_with_raw(self, session_id: int) -> dict | None:
+        """Последний неудачный прогон с сохранённым сырым ответом (ТЗ C4.6).
+
+        Такой ответ можно перепроверить ЛОКАЛЬНО актуальным валидатором — без
+        нового сетевого вызова.
+        """
+        row = self.conn.execute(
+            "SELECT * FROM analysis_runs WHERE session_id=? AND state='failed' "
+            "AND raw_response IS NOT NULL AND raw_response != '' ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def recently_closed_failed_session(self, now: datetime, days: int = 7) -> Session | None:
+        """Неудачно закрытая сессия для восстановления по умолчанию (ТЗ C3).
+
+        «Текущая сессия пуста, но непосредственно предшествующая завершилась
+        неудачным анализом и содержит сохранённый корпус» — такая сессия может
+        быть восстановлена в течение `days` суток после завершения. Возвращается
+        последняя подходящая (closed / closed_no_protocol, анализ не удался,
+        есть сохранённый корпус), иначе None.
+        """
+        row = self.conn.execute(
+            """SELECT s.* FROM sessions s
+               WHERE s.is_test=0
+                 AND s.state IN ('closed','closed_no_protocol')
+                 AND COALESCE(s.analysis_done,0)=0
+                 AND s.closed_at IS NOT NULL
+                 AND s.closed_at >= ?
+                 AND EXISTS (SELECT 1 FROM protocol_messages p WHERE p.session_id=s.id)
+               ORDER BY s.closed_at DESC, s.id DESC LIMIT 1""",
+            (iso(now - timedelta(days=days)),),
+        ).fetchone()
+        return self._session_from_row(row) if row else None
+
+    def get_session_by_id(self, session_id: int) -> Session | None:
+        return self.get_session(session_id)
+
+    def latest_regular_session_with_questions(self) -> Session | None:
+        """Последняя обычная сессия, у которой есть подтверждённые вопросы.
+
+        Для ручного протокола (ТЗ D2/D5): если текущая сессия пуста, отчёт
+        может строиться по недавно закрытой сессии (корректирующая публикация),
+        но НИКОГДА по нескольким сессиям сразу.
+        """
+        row = self.conn.execute(
+            """SELECT s.* FROM sessions s
+               WHERE s.is_test=0
+                 AND EXISTS (SELECT 1 FROM questions q WHERE q.session_id=s.id)
+               ORDER BY s.id DESC LIMIT 1"""
+        ).fetchone()
+        return self._session_from_row(row) if row else None
+
+    # ==== ручные публикации протокола (ТЗ D5) ====
+    def get_protocol_report(self, session_id: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM protocol_reports WHERE session_id=?", (session_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def save_protocol_report(
+        self,
+        session_id: int,
+        *,
+        content_hash: str,
+        document: str,
+        chat_id: int | None,
+        message_id: int | None,
+        prev_message_id: int | None,
+        at: datetime | None = None,
+        version: int | None = None,
+    ) -> int:
+        """Записать/обновить ручную публикацию; version++ при смене содержимого.
+
+        Возвращает новую версию документа. Повторный вызов с тем же
+        content_hash версию не увеличивает (идемпотентность D5). Явный
+        `version` переопределяет автоинкремент: правка собственного сообщения
+        (edit-in-place) НЕ создаёт новую версию, а публикация нового сообщения
+        указывает номер явно.
+        """
+        with self.tx() as c:
+            row = c.execute(
+                "SELECT version, content_hash FROM protocol_reports WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if version is None:
+                if row is None:
+                    version = 1
+                elif row["content_hash"] == content_hash:
+                    version = int(row["version"])
+                else:
+                    version = int(row["version"]) + 1
+            c.execute(
+                """INSERT INTO protocol_reports(session_id, version, content_hash, chat_id,
+                       message_id, prev_message_id, document, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                       version=excluded.version,
+                       content_hash=excluded.content_hash,
+                       chat_id=excluded.chat_id,
+                       message_id=excluded.message_id,
+                       prev_message_id=COALESCE(excluded.prev_message_id, protocol_reports.message_id),
+                       document=excluded.document,
+                       updated_at=excluded.updated_at""",
+                (
+                    session_id,
+                    version,
+                    content_hash,
+                    chat_id,
+                    message_id,
+                    prev_message_id,
+                    document,
+                    iso(at) or utcnow_iso(),
+                ),
+            )
+            return version
+
     def set_member_state(self, user_id: int, state: MembershipState, at: datetime) -> None:
         """Явная смена состояния членства (единственный путь изменения)."""
         with self.tx() as c:
@@ -642,17 +1113,24 @@ class Repo:
     def create_pending_member(self, username: str, display_name: str, at: datetime) -> Member:
         """PENDING-запись с СИНТЕТИЧЕСКИМ отрицательным tg_user_id (счётчик в meta).
 
-        Повторный вызов с тем же username возвращает существующую запись (без дубля).
+        Повторный вызов с тем же username возвращает существующую запись (без
+        дубля). Поиск нормализованного username выполняется ВНУТРИ транзакции
+        (ТЗ B5): параллельные попытки добавить один username не создают две
+        PENDING-записи — INSERT ... SELECT с проверкой отсутствия при уже
+        существующей записи откатывается, и возвращается существующая.
         """
         norm = normalize_username(username)
         if not norm:
             raise ValueError("пустой username для pending-участника")
-        existing = self.get_member_by_username(norm)
-        if existing:
-            return existing
         with self.tx() as c:
-            row = c.execute("SELECT value FROM meta WHERE key='pending_member_seq'").fetchone()
-            seq = int(row["value"]) if row else 0
+            row = c.execute(
+                "SELECT * FROM members WHERE username=?", (norm,)
+            ).fetchone()
+            if row is not None:
+                existing = self._member_from_row(row)
+                return existing
+            seq_row = c.execute("SELECT value FROM meta WHERE key='pending_member_seq'").fetchone()
+            seq = int(seq_row["value"]) if seq_row else 0
             synth_id = -(seq + 1)
             c.execute(
                 "INSERT INTO meta(key,value) VALUES('pending_member_seq',?)"
@@ -1196,13 +1674,17 @@ class Repo:
         llm_notes: str | None = None,
         at: datetime | None = None,
         status: Status = Status.NO_ANSWER,
+        reported_state: str | None = None,
+        decision_state: str | None = None,
+        due_date: str | None = None,
     ) -> int:
         with self.tx() as c:
             try:
                 cur = c.execute(
                     """INSERT INTO questions(session_id, local_no, source_anchor, source_text, category,
-                           assignee_id, assignee_name, owner_guess, owner_confidence, llm_notes, status, created_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           assignee_id, assignee_name, owner_guess, owner_confidence, llm_notes,
+                           reported_state, decision_state, due_date, status, created_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         session_id,
                         local_no,
@@ -1214,6 +1696,9 @@ class Repo:
                         owner_guess,
                         owner_confidence,
                         llm_notes,
+                        reported_state,
+                        decision_state,
+                        due_date,
                         status.value,
                         iso(at or datetime.now(tz=UTC)),
                     ),
@@ -1233,30 +1718,9 @@ class Repo:
         created = 0
         created_at = iso(at) if at is not None else utcnow_iso()
         for r in rows:
-            category = r["category"]
-            status = r.get("status") or Status.NO_ANSWER
-            params = (
-                session_id,
-                int(r["local_no"]),
-                r["source_anchor"],
-                r["source_text"],
-                category.value if isinstance(category, Category) else str(category),
-                r.get("assignee_id"),
-                r.get("assignee_name"),
-                r.get("owner_guess"),
-                r.get("owner_confidence"),
-                r.get("llm_notes"),
-                status.value if isinstance(status, Status) else str(status),
-                created_at,
-            )
+            params = _question_row_params(session_id, int(r["local_no"]), r, created_at)
             try:
-                c.execute(
-                    """INSERT INTO questions(session_id, local_no, source_anchor, source_text,
-                           category, assignee_id, assignee_name, owner_guess, owner_confidence,
-                           llm_notes, status, created_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    params,
-                )
+                c.execute(_INSERT_QUESTION_SQL, params)
                 created += 1
             except sqlite3.IntegrityError:
                 # идемпотентный повтор анализа: строка уже вставлена ранее
@@ -1275,7 +1739,7 @@ class Repo:
         session_fields: dict,
         at: datetime | None = None,
     ) -> int:
-        """АТОМАРНО зафиксировать результат анализа: заменить вопросы сессии и
+        """АТОМАРНО зафиксировать ПЕРВЫЙ анализ: заменить вопросы сессии и
         перевести её в COLLECTING в ОДНОЙ транзакции.
 
         Вызывается только для сессии, ещё не помеченной analysis_done (то есть
@@ -1283,16 +1747,115 @@ class Repo:
         пользователей нет): старый, незавершённый набор вопросов удаляется
         целиком и заменяется новым — смешения двух разборов и устаревших
         local_no не бывает. Сбой между вставкой вопросов и сменой состояния
-        невозможен: оба шага — одна транзакция, «вопросы без analysis_done» не
-        остаётся. Возвращает число вставленных вопросов.
+        невозможен: оба шага — одна транзакция. Возвращает число вставленных
+        вопросов.
         """
-        created = 0
         with self.tx() as c:
             c.execute("DELETE FROM questions WHERE session_id=?", (session_id,))
             created = self._insert_question_rows(c, session_id, rows, at)
             cols, vals = self._session_columns(session_fields)
             c.execute(f"UPDATE sessions SET {', '.join(cols)} WHERE id=?", (*vals, session_id))
         return created
+
+    def merge_analysis(
+        self,
+        session_id: int,
+        rows: list[dict],
+        session_fields: dict,
+        at: datetime | None = None,
+    ) -> dict:
+        """ПОВТОРНЫЙ анализ той же сессии: сохранить уже найденное, добавить новое.
+
+        Идентичность вопроса определяется ПРОВЕРЕННЫМ якорем в исходном
+        сообщении (ТЗ C6), а не формулировкой title: ключ — нормализованная
+        (пробелы) дословная цитата `source_text`, а при её отсутствии —
+        `source_anchor`. Поэтому:
+        - совпавший вопрос НЕ переписывается: ответственный, статус, ответ,
+          комментарий, история передач, version и not_task сохраняются;
+        - новые самостоятельные вопросы добавляются с новым local_no;
+        - прежние ответы и статусы никогда не стираются и не обнуляются.
+
+        Если якоря НЕ совпали (источник явно изменён), старый вопрос НЕ
+        переносится на новый молча: он остаётся отдельной записью, а новый
+        добавляется — случай требует административной проверки (ТЗ C6).
+
+        Возвращает {"created": N, "kept": M, "new_keys": [...]}: new_keys —
+        идентификационные ключи именно ДОБАВЛЕННЫХ вопросов (нужны вызывающему,
+        чтобы разослать опросы только новым ответственным, ТЗ C6).
+        """
+        with self.tx() as c:
+            existing = c.execute(
+                "SELECT id, local_no, source_anchor, source_text FROM questions WHERE session_id=?",
+                (session_id,),
+            ).fetchall()
+            seen: dict[str, int] = {}
+            max_no = 0
+            for r in existing:
+                seen[_quote_key(r["source_text"], r["source_anchor"])] = int(r["id"])
+                max_no = max(max_no, int(r["local_no"]))
+            created = 0
+            kept = 0
+            new_keys: list[str] = []
+            for row in rows:
+                key = _quote_key(row.get("source_text"), row.get("source_anchor"))
+                if key in seen:
+                    kept += 1
+                    continue
+                max_no += 1
+                params = _question_row_params(
+                    session_id, max_no, row, iso(at) if at is not None else utcnow_iso()
+                )
+                cur = c.execute(_INSERT_QUESTION_SQL, params)
+                created += 1
+                seen[key] = int(cur.lastrowid)
+                new_keys.append(key)
+            if session_fields:
+                cols, vals = self._session_columns(session_fields)
+                c.execute(
+                    f"UPDATE sessions SET {', '.join(cols)} WHERE id=?", (*vals, session_id)
+                )
+        return {"created": created, "kept": kept, "new_keys": new_keys}
+
+    # ==== реестр неподтверждённых пунктов (ТЗ A6) ====
+    def replace_unverified_items(
+        self, session_id: int, run_id: int | None, items: list[dict]
+    ) -> int:
+        """Заменить реестр неподтверждённых пунктов сессии (атомарно).
+
+        Неподтверждённые пункты НЕ становятся вопросами: они не назначаются,
+        не опрашиваются и не публикуются как факты, но не исчезают без следа.
+        """
+        with self.tx() as c:
+            c.execute("DELETE FROM unverified_items WHERE session_id=?", (session_id,))
+            for it in items:
+                c.execute(
+                    """INSERT INTO unverified_items(session_id, run_id, source_message_id,
+                           quote, reason, category, title, created_at)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        session_id,
+                        run_id,
+                        str(it.get("source_message_id") or "") or None,
+                        it.get("quote") or "",
+                        it.get("reason") or "",
+                        str(it.get("category") or ""),
+                        it.get("title"),
+                        utcnow_iso(),
+                    ),
+                )
+            return len(items)
+
+    def list_unverified_items(self, session_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM unverified_items WHERE session_id=? ORDER BY id", (session_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_unverified_items(self, session_id: int) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM unverified_items WHERE session_id=?", (session_id,)
+        ).fetchone()
+        return int(row["n"]) if row else 0
 
     @staticmethod
     def _session_columns(fields: dict) -> tuple[list[str], list]:
@@ -1354,6 +1917,9 @@ class Repo:
             owner_guess=r["owner_guess"],
             owner_confidence=r["owner_confidence"],
             llm_notes=r["llm_notes"],
+            reported_state=r["reported_state"],
+            decision_state=r["decision_state"],
+            due_date=r["due_date"],
             not_task=bool(r["not_task"]),
             comment=r["comment"],
             answered_at=parse_iso(r["answered_at"]),
@@ -1377,6 +1943,9 @@ class Repo:
             "owner_guess",
             "owner_confidence",
             "llm_notes",
+            "reported_state",
+            "decision_state",
+            "due_date",
             "not_task",
             "comment",
             "answered_at",
@@ -1603,6 +2172,9 @@ def snapshot_questions(questions: list[Question], session: Session, now: datetim
                 "assignee_id": q.assignee_id,
                 "assignee_name": q.assignee_name,
                 "owner_guess": q.owner_guess,
+                "reported_state": q.reported_state,
+                "decision_state": q.decision_state,
+                "due_date": q.due_date,
                 "not_task": q.not_task,
                 "comment": q.comment,
                 "forward_history": [

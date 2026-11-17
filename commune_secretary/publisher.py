@@ -103,6 +103,88 @@ def enqueue_final(
     return part_rows[0] if part_rows else None
 
 
+# Виды записей ручного протокола (ТЗ D5): тот же длинный механизм, что и у
+# итоговой сводки, но отдельные kind — иначе дедуп enqueue_final и ручная
+# публикация затирали бы друг друга.
+REPORT_KIND = "manual_report"
+REPORT_PART_KIND = "manual_report_part"
+FINAL_KINDS = ("final_protocol", "final_protocol_part")
+REPORT_KINDS = (REPORT_KIND, REPORT_PART_KIND)
+PROTOCOL_KINDS = FINAL_KINDS + REPORT_KINDS
+
+
+def enqueue_report(
+    repo,
+    session_id: int,
+    doc: FinalDoc,
+    *,
+    content_hash: str,
+    version: int,
+    prev_message_id: int | None = None,
+    use_rich: str = "auto",
+    chat_id: int | None = None,
+    thread_id: int | None = None,
+) -> int | None:
+    """Поставить ручной протокол (ТЗ D4/D5) в outbox.
+
+    Идемпотентно по content_hash: повторная публикация ИДЕНТИЧНОГО содержимого
+    (в т.ч. после сбоя доставки) не создаёт второе сообщение. Изменённое
+    содержимое — новая версия (version/prev_message_id попадают в payload).
+    Длинный документ делится тем же механизмом, что и итоговая сводка.
+    """
+    for o in repo.outbox_by_session(session_id):
+        if (
+            o["kind"] in REPORT_KINDS
+            and o["status"] in ("pending", "sent")
+            and (o["payload"].get("content_hash") or "") == content_hash
+        ):
+            return int(o["id"])
+    address: dict = {}
+    if chat_id is not None:
+        address["chat_id"] = chat_id
+    if thread_id is not None:
+        address["thread_id"] = thread_id
+    base = {
+        "text": doc.text,
+        "filename": doc.filename,
+        "is_long": doc.is_long,
+        "kind": REPORT_KIND,
+        "content_hash": content_hash,
+        "version": version,
+        "prev_message_id": prev_message_id,
+        **address,
+    }
+    if not doc.is_long or use_rich == "off":
+        return repo.enqueue_outbox(session_id, REPORT_KIND, base)
+    from .tg.rich_adapter import (
+        build_protocol_blocks,
+        flat_text_of,
+        split_protocol_blocks,
+        with_page_marks,
+    )
+
+    parts = with_page_marks(split_protocol_blocks(build_protocol_blocks(doc.text)))
+    part_rows: list[int] = []
+    total = len(parts)
+    for no, part in enumerate(parts, start=1):
+        payload = {
+            "text": flat_text_of(part),
+            "filename": doc.filename,
+            "is_long": True,
+            "kind": REPORT_PART_KIND,
+            "content_hash": content_hash,
+            "version": version,
+            "prev_message_id": prev_message_id,
+            "part_no": no,
+            "total": total,
+            **address,
+        }
+        if no == total:
+            payload["full_text"] = doc.text
+        part_rows.append(repo.enqueue_outbox(session_id, REPORT_PART_KIND, payload))
+    return part_rows[0] if part_rows else None
+
+
 def enqueue_notice(
     repo,
     session_id: int,
@@ -162,13 +244,15 @@ async def deliver_one(
     from .tg.rich_adapter import publish as rich_publish
 
     text = payload.get("text") or ""
-    is_part = kind == "final_protocol_part"
+    is_part = kind in ("final_protocol_part", "manual_report_part")
     full_text = payload.get("full_text")
     # Архивный файл ПОЛНОЙ сводки: у одиночной записи — сам текст, у последней
     # части — full_text. На успешном rich-пути частей файл отправляется ниже;
     # в fallback он — единственный носитель полного текста (не теряется).
     archive_bytes: bytes | None = None
-    if kind == "final_protocol" and (payload.get("is_long") or len(text) > 4096):
+    if kind in ("final_protocol", "manual_report") and (
+        payload.get("is_long") or len(text) > 4096
+    ):
         archive_bytes = text.encode("utf-8")
     elif is_part and full_text:
         archive_bytes = full_text.encode("utf-8")
@@ -181,7 +265,7 @@ async def deliver_one(
             None if is_part else archive_bytes,
             use_rich,
             filename=payload.get("filename"),
-            is_final_protocol=kind in ("final_protocol", "final_protocol_part"),
+            is_final_protocol=kind in ("final_protocol", "final_protocol_part", "manual_report", "manual_report_part"),
             part_ready=is_part,
         )
     except RichPublishError as exc:

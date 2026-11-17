@@ -119,6 +119,41 @@ def find_owner(text: str, members: list[MemberRef]) -> tuple[str | None, list[st
     return (found[0] if found else None), found
 
 
+def _split_messages(llm_text: str) -> list[tuple[str | None, str]]:
+    """Разбить LLM-корпус на (message_id, исходный текст) по служебным границам.
+
+    Служебные строки («════════ MESSAGE <id> ════════», «Автор: …») не являются
+    исходным текстом. Если границ нет — единственный сегмент с mid=None.
+    """
+    from ..ingest import _BOUNDARY_LINE_RE, _META_LINE_RE
+
+    segments: list[tuple[str | None, str]] = []
+    cur_mid: str | None = None
+    cur_lines: list[str] = []
+    pending_boundary = False
+
+    def flush() -> None:
+        if cur_mid is not None or cur_lines:
+            segments.append((cur_mid, "\n".join(cur_lines)))
+
+    for ln in (llm_text or "").splitlines():
+        m = _BOUNDARY_LINE_RE.match(ln)
+        if m:
+            flush()
+            num = re.search(r"MESSAGE (\d+)", ln)
+            cur_mid = num.group(1) if num else None
+            cur_lines = []
+            pending_boundary = True
+            continue
+        if pending_boundary and _META_LINE_RE.match(ln):
+            pending_boundary = False
+            continue
+        pending_boundary = False
+        cur_lines.append(ln)
+    flush()
+    return [(mid, text) for mid, text in segments]
+
+
 class MockLLM(LLMClient):
     """Воспроизводимый тестовый анализ с фиксированными правилами."""
 
@@ -129,20 +164,20 @@ class MockLLM(LLMClient):
         # «Семантика» мока: те же детерминированные маркеры границ, что были у
         # parser.extract_blocks, — но применяет их САМ мок, внутри модели.
         # Python-стороне уходит только результат со ссылками-цитатами.
-        # Корпус приходит с служебными границами/метаданными сообщений: мок их
-        # снимает, чтобы цитаты оставались дословными фрагментами исходника.
-        from ..ingest import strip_corpus_envelope
-
+        # Корпус приходит с служебными границами/метаданными сообщений: мок
+        # разбивает его по границам, чтобы проставить source_message_id и
+        # оставить цитаты дословными фрагментами исходника.
         items: list[AnalysisItem] = []
-        for b in extract_blocks(strip_corpus_envelope(text)):
-            head = b.text.strip()
-            # блоки-заголовки/шапка протокола не являются вопросами
-            if len(head) < 12 or _HEADER_RE.match(head):
-                continue
-            items.append(self._item(head, members))
+        for mid, seg_text in _split_messages(text):
+            for b in extract_blocks(seg_text):
+                head = b.text.strip()
+                # блоки-заголовки/шапка протокола не являются вопросами
+                if len(head) < 12 or _HEADER_RE.match(head):
+                    continue
+                items.append(self._item(head, members, mid))
         return ClassificationResult(items=items, model=self.model_name)
 
-    def _item(self, text: str, members: list[MemberRef]) -> AnalysisItem:
+    def _item(self, text: str, members: list[MemberRef], source_message_id: str | None) -> AnalysisItem:
         cat = classify_text(text)
         owner, candidates = find_owner(text, members)
         conf = {
@@ -152,19 +187,32 @@ class MockLLM(LLMClient):
             ("discussion", False): 0.6,
         }.get((cat, bool(owner)), 0.6)
         notes = None
+        reported: str | None = None
+        decision: str | None = None
         if cat == "task":
-            if _DONE_RE.search(text) and "не" not in text[:20].lower():
-                notes = "похоже, задача уже выполнена"
             if _TRANS_RE.search(text):
                 notes = "вопрос перенесён на будущее"
+                reported = "deferred"
+            elif _DONE_RE.search(text) and "не" not in text[:20].lower():
+                notes = "похоже, задача уже выполнена"
+                reported = "reported_done"
+            else:
+                reported = "new"
             if len(candidates) > 1:
                 notes = "несколько упомянутых участников, исполнитель неоднозначен"
+        elif cat == "decision":
+            decision = "open"
+        title = re.sub(r"^\s*\d{1,3}[.)]\s*", "", text.splitlines()[0].strip())[:120] if text else None
         return AnalysisItem(
             quote=text,
             category=cat,  # type: ignore[arg-type]
+            source_message_id=source_message_id,
+            title=title,
             owner=owner,
             owner_candidates=candidates,
             confidence=conf,
+            reported_state=reported,  # type: ignore[arg-type]
+            decision_state=decision,  # type: ignore[arg-type]
             notes=notes,
         )
 

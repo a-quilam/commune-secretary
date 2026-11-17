@@ -424,6 +424,217 @@ def build_source_document(snapshot: dict) -> FinalDoc:
     )
 
 
+# ==== ручной протокол (ТЗ D4): самостоятельный документ по снимку на вызов ====
+# Разделы документа — ТОЧНЫЕ строки (D4). Заголовок «Итоги собрания — дата».
+REPORT_TITLE = "📋 Итоги собрания"
+REPORT_TASKS_TITLE = "Задачи"
+REPORT_AGENDA_TITLE = "Повестка и решения"
+REPORT_DISCUSSIONS_TITLE = "Обсуждения"
+REPORT_UNANSWERED_TITLE = "Без ответа"
+REPORT_CLARIFY_TITLE = "Требует уточнения"
+
+# Исходные состояния из протокола (ТЗ A2/D3): показываются ОТДЕЛЬНО от статуса,
+# чтобы «модель увидела слово сделано» не выдавалось за подтверждение участника.
+_REPORTED_STATE_LINE = {
+    "reported_done": "В исходном протоколе отмечено как выполненное",
+    "deferred": "В исходном протоколе отмечен перенос",
+    "in_progress": "В исходном протоколе отмечено как в работе",
+    "new": "В исходном протоколе — новая задача",
+}
+_DECISION_STATE_LINE = {
+    "adopted": "В исходном протоколе — принято",
+    "rejected": "В исходном протоколе — отклонено",
+    "deferred": "В исходном протоколе — отложено",
+    "open": "В исходном протоколе — остаётся открытым",
+}
+
+
+def _fmt_due(value: str | None) -> str:
+    """Срок из ISO YYYY-MM-DD -> дд.мм.гггг (для читаемости в Telegram)."""
+    if not value:
+        return ""
+    try:
+        y, m, d = value.split("-")
+        return f"{int(d):02d}.{int(m):02d}.{int(y):04d}"
+    except (ValueError, AttributeError):
+        return value
+
+
+def _orig_state_lines(q: dict) -> list[str]:
+    """Строки исходного состояния протокола (D3): отдельно от актуального статуса."""
+    out: list[str] = []
+    rep = q.get("reported_state")
+    dec = q.get("decision_state")
+    if rep and rep in _REPORTED_STATE_LINE:
+        out.append(_REPORTED_STATE_LINE[rep])
+    if dec and dec in _DECISION_STATE_LINE:
+        out.append(_DECISION_STATE_LINE[dec])
+    return out
+
+
+def _report_state_line(snapshot: dict) -> str | None:
+    """Явная пометка неполноты анализа (D4): partial/absent.
+
+    Без неё документ выглядел бы как полный протокол, даже если часть пунктов
+    не подтверждена или анализ не выполнялся вовсе.
+    """
+    state = (snapshot.get("analysis_state") or "").strip()
+    if state == "partial":
+        return "⚠️ Анализ выполнен частично: часть пунктов не подтверждена (см. «Требует уточнения»)."
+    if state in ("", "none", "absent"):
+        return "⚠️ Анализ протокола не выполнялся или не завершён — сведения ниже неполные."
+    return None
+
+
+def _report_task_group(q: dict, no: int, delivery: dict[int, dict], test_only: bool) -> list[str]:
+    """Блок задачи (D4): номер, действие, ответственный, статус, ответ, срок."""
+    icon, title = _status_of(q)
+    lines = [f"{no}. {_short_heading(q.get('source_text') or '')}"]
+    who = _name_of(q)
+    lines.append(f"Ответственный: {who}" if who else "Ответственный: не определён")
+    lines.append(f"Статус: {icon} {title}")
+    comment = (q.get("comment") or "").strip()
+    if comment:
+        lines.append(f"Ответ: {comment}")
+    elif (q.get("status") or Status.NO_ANSWER.value) == Status.NO_ANSWER.value:
+        lines.append(f"Ответ: — {_answer_state(q, delivery, test_only)}")
+    due = _fmt_due(q.get("due_date"))
+    if due:
+        lines.append(f"Срок: {due}")
+    lines.extend(_orig_state_lines(q))
+    return lines
+
+
+def build_protocol_report(snapshot: dict) -> FinalDoc:
+    """Собрать РУЧНОЙ протокол (ТЗ D4) из снимка на момент вызова команды.
+
+    Не вызывает LLM и не меняет состояние сессии (D5). Дословный исходник в
+    документ НЕ включается (C7: полный исходный протокол повторно не
+    публикуется). Разделы: Итоги собрания, Задачи, Повестка и решения,
+    Обсуждения, Без ответа, Требует уточнения.
+    """
+    questions = list(snapshot.get("questions") or [])
+    delivery = {
+        int(r["user_id"]): r
+        for r in (snapshot.get("poll_delivery") or [])
+        if r.get("user_id") is not None
+    }
+    test_only = bool(snapshot.get("test_only"))
+    groups: list[list[str]] = []
+
+    def group(lines: list[str]) -> None:
+        groups.append(lines)
+
+    rep = report_date(snapshot)
+    heading = REPORT_TITLE + (f" — {rep}" if rep else "")
+    head = [heading, ""]
+    head.append(f"Дата формирования: {rep} (МСК)" if rep else "Дата формирования: не определена")
+    meet = source_meeting_date(snapshot)
+    if meet:
+        head.append(f"Собрание: {meet}")
+    head.append(f"Вопросов: {len(questions)}")
+    note = _report_state_line(snapshot)
+    if note:
+        head.append(note)
+    ver = int(snapshot.get("report_version") or 1)
+    if ver > 1:
+        # D5: обновлённая версия публикуется с явным номером и ссылкой на прежнюю.
+        head.append(f"Версия документа: {ver}")
+        prev = snapshot.get("report_prev_message_id")
+        if prev:
+            link = snapshot.get("report_prev_link") or f"сообщение №{prev}"
+            head.append(f"Предыдущая версия: {link}")
+    if snapshot.get("report_is_corrective"):
+        head.append("Корректирующая публикация: сессия уже закрыта, оригинал не изменялся.")
+    group(head)
+
+    tasks = [q for q in questions if _section_of(q) == "tasks"]
+    group([REPORT_TASKS_TITLE])
+    if not tasks:
+        group(["Задач нет."])
+    else:
+        for no, q in enumerate(tasks, start=1):
+            group(_report_task_group(q, no, delivery, test_only))
+
+    decisions = [q for q in questions if _section_of(q) == "decisions"]
+    group([REPORT_AGENDA_TITLE])
+    adopted = [
+        q for q in decisions if (q.get("decision_state") or "") in ("adopted", "rejected")
+    ]
+    open_items = [q for q in decisions if q not in adopted]
+    if not decisions:
+        group(["Пунктов повестки нет."])
+    else:
+        group(["Принятые решения:"])
+        if adopted:
+            for no, q in enumerate(adopted, start=1):
+                group(_report_task_group(q, no, delivery, test_only))
+        else:
+            group(["— нет."])
+        group(["Открытые вопросы:"])
+        if open_items:
+            for no, q in enumerate(open_items, start=1):
+                group(_report_task_group(q, no, delivery, test_only))
+        else:
+            group(["— нет."])
+
+    discussions = [q for q in questions if _section_of(q) == "discussions"]
+    group([REPORT_DISCUSSIONS_TITLE])
+    if not discussions:
+        group(["Обсуждений нет."])
+    else:
+        for no, q in enumerate(discussions, start=1):
+            group(_report_task_group(q, no, delivery, test_only))
+
+    # Без ответа (D4): ответственные, от которых сведения ещё не получены.
+    silent: list[str] = []
+    for q in questions:
+        if q.get("comment"):
+            continue
+        if (q.get("status") or Status.NO_ANSWER.value) != Status.NO_ANSWER.value:
+            continue
+        nm = _name_of(q)
+        if nm and nm not in silent:
+            silent.append(nm)
+    group([REPORT_UNANSWERED_TITLE])
+    if silent:
+        group(["Не получены сведения от: " + ", ".join(silent)])
+    else:
+        group(["Все ответственные прислали сведения."])
+
+    # Требует уточнения (D4): только реальные ошибки, неопределённости и
+    # неподтверждённые пункты — не «на всякий случай».
+    clar: list[str] = []
+    for item in snapshot.get("unverified_items") or []:
+        quote = (item.get("title") or item.get("quote") or "").strip()
+        reason = (item.get("reason") or "").strip()
+        title = _short_heading(quote) if quote else "(без формулировки)"
+        clar.append(f"Не подтверждён фрагмент: {title}" + (f" — {reason}" if reason else ""))
+    for q in questions:
+        if q.get("assignee_id") is None and (q.get("assignee_name") or q.get("owner_guess")):
+            clar.append(f"Ответственный не зарегистрирован: {_name_of(q) or ''}".rstrip())
+        if q.get("assignee_id") is None and not (q.get("assignee_name") or q.get("owner_guess")):
+            clar.append(f"Ответственный не определён: {_short_heading(q.get('source_text') or '')}")
+        notes = (q.get("llm_notes") or "").lower()
+        if "неоднознач" in notes or "несколько" in notes:
+            clar.append(f"Исполнитель неоднозначен: {_short_heading(q.get('source_text') or '')}")
+    group([REPORT_CLARIFY_TITLE])
+    if clar:
+        for line in dict.fromkeys(clar):
+            group([line])
+    else:
+        group(["Пунктов, требующих уточнения, нет."])
+
+    text = "\n\n".join("\n".join(g) for g in groups).rstrip() + "\n"
+    filename = f"manual_protocol_{((rep or '').replace('.', '') or 'unknown')}.txt"
+    return FinalDoc(
+        text=text,
+        filename=filename,
+        is_long=len(text) > TG_TEXT_LIMIT,
+        groups=tuple(tuple(g) for g in groups),
+    )
+
+
 def preserve_check(snapshot: dict) -> tuple[bool, list[str]]:
     """Контроль: исходник сохраняет ВСЁ дословно, сводка покрывает вопросы.
 

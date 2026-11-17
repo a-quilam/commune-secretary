@@ -40,9 +40,11 @@ import httpx
 from ..domain import Category
 from .base import (
     ClassificationResult,
+    DecisionState,
     LLMClient,
     LLMError,
     MemberRef,
+    ReportedState,
 )
 from .prompts import (
     ANALYZE_SYSTEM_PROMPT,
@@ -66,21 +68,39 @@ def analysis_json_schema() -> dict[str, Any]:
     (Anthropic) отклоняет неизвестные ограничения; диапазоны значений
     проверяет pydantic при разборе ответа.
     """
+    # Контракт A2 (v0.1.1): item несёт якорь источника (source_message_id),
+    # краткий заголовок (title, НЕ участвует в идентичности при повторном
+    # анализе), семантические гипотезы (reported_state/decision_state/due_date) и
+    # прежние поля. ВСЕ свойства перечислены в required (strict-режим не знает
+    # умолчаний), nullable-поля — union с null.
     item_schema = {
         "type": "object",
         "additionalProperties": False,
         "required": [
+            "source_message_id",
             "quote",
+            "title",
             "category",
             "owner",
             "owner_candidates",
             "confidence",
+            "reported_state",
+            "decision_state",
+            "due_date",
             "notes",
         ],
         "properties": {
+            "source_message_id": {
+                "type": ["string", "null"],
+                "description": "id сообщения корпуса, из которого взята цитата, или null",
+            },
             "quote": {
                 "type": "string",
                 "description": "дословный фрагмент исходного протокола",
+            },
+            "title": {
+                "type": ["string", "null"],
+                "description": "короткая формулировка вопроса; не влияет на идентичность",
             },
             "category": {
                 "type": "string",
@@ -100,6 +120,20 @@ def analysis_json_schema() -> dict[str, Any]:
                 "description": "рассмотренные, но отклонённые кандидаты; не для назначения",
             },
             "confidence": {"type": ["number", "null"], "description": "0.0..1.0 или null"},
+            "reported_state": {
+                "type": ["string", "null"],
+                "enum": [*[s.value for s in ReportedState], None],
+                "description": "состояние дела по тексту исходника (гипотеза) или null",
+            },
+            "decision_state": {
+                "type": ["string", "null"],
+                "enum": [*[s.value for s in DecisionState], None],
+                "description": "состояние решения собрания или null",
+            },
+            "due_date": {
+                "type": ["string", "null"],
+                "description": "срок из текста дословно или null",
+            },
             "notes": {"type": ["string", "null"], "description": "примечание модели или null"},
         },
     }
@@ -141,6 +175,12 @@ def _strip_fences(raw: str) -> str:
     s = (raw or "").strip()
     m = _FENCE_RE.match(s)
     return m.group(1).strip() if m else s
+
+
+# Публичный алиас: локальный переразбор сохранённого сырого ответа
+# (analysis.parse_raw_response) обязан извлекать JSON по тем же правилам, что и
+# сетевой путь (ТЗ A5/C4.6) — расхождение клиента и планировщика недопустимо.
+strip_fences = _strip_fences
 
 
 def _members_line(members: list[MemberRef]) -> str:
@@ -373,8 +413,10 @@ class OpenAICompatLLM(LLMClient):
         явными warnings, а не молчаливым удалением.
 
         Дословность проверяется по ИСХОДНОМУ тексту корпуса (без служебных
-        границ/метаданных) — ровно тот же критерий, что у планировщика, поэтому
-        ответ не может пройти клиент и упасть в scheduler (и наоборот).
+        границ/метаданных) — тем же детерминированным верификатором
+        (analysis.verify_items / quotecheck), что и планировщик, поэтому ответ
+        не может пройти клиент и упасть в scheduler (и наоборот). Сырой ответ
+        модели сохраняется в result.raw_response (вне event_log, ТЗ A5).
         """
         if not text or not text.strip():
             raise LLMError("LLM: пустой текст протокола")
@@ -391,41 +433,58 @@ class OpenAICompatLLM(LLMClient):
         # структурно невозможен (реальный дефект Haiku 5.5 16.11.2026).
         raw = await self._chat(ANALYZE_SYSTEM_PROMPT + "\n\n" + STRICT_JSON_NOTE, user)
         result: ClassificationResult = await self._parse(raw, ClassificationResult, self._last_diag)
+        result = result.model_copy(update={"raw_response": raw})
         return self._validate_quotes(result, source)
 
     def _validate_quotes(self, result: ClassificationResult, source: str) -> ClassificationResult:
-        """Строгая проверка дословности цитат по ИСХОДНОМУ тексту корпуса.
+        """Проверка дословности цитат по исходному тексту (3 уровня, ТЗ A4).
 
-        Возвращает результат с отфильтрованными items; при любой проблеме в
-        строгом режиме бросает LLMError целиком (молчаливого удаления нет).
+        Возвращает результат с отфильтрованными items и проставленными
+        quote_status/quote_start/quote_end; при любой проблеме в строгом режиме
+        бросает LLMError целиком (молчаливого удаления нет). Дубликаты цитат
+        отбрасываются с warning. Критерий — ЕДИНЫЙ с планировщиком
+        (analysis.verify_items): клиент и scheduler не могут разойтись.
         """
-        kept, warnings, seen_quotes, problems = [], list(result.warnings), {}, []
-        for idx, it in enumerate(result.items, start=1):
-            problem: str | None = None
-            if not (it.quote or "").strip():
-                problem = f"item #{idx}: пустая цитата"
-            elif it.quote not in source:
-                problem = f"item #{idx}: цитата не найдена дословно в протоколе: {it.quote[:60]!r}"
-            elif it.quote in seen_quotes:
-                problem = (
-                    f"item #{idx}: дублирующая цитата (уже item #{seen_quotes[it.quote]}):"
-                    f" {it.quote[:60]!r}"
-                )
-            if problem is None:
-                seen_quotes[it.quote] = idx
-                kept.append(it)
-            else:
-                problems.append(problem)
-                warnings.append(f"{problem} — игнорирую")
+        from ..analysis import verify_items
+        from ..quotecheck import index_from_text
+
+        outcome = verify_items(result, index_from_text(source))
+        warnings: list[str] = list(result.warnings)
+        problems: list[str] = []
+        # unverified items: явная причина по каждому
+        unverified_idx = {u.index for u in outcome.unverified}
+        for u in outcome.unverified:
+            snippet = (u.item.quote or "").strip().replace("\n", " ")[:60]
+            reason = f"{u.reason}: {snippet!r}" if snippet else u.reason
+            problems.append(f"item #{u.index}: {reason}")
+            warnings.append(f"item #{u.index}: {reason} — игнорирую")
+        # дубликаты: подтверждённая цитата уже встречалась (verify_items их не
+        # отдаёт ни в verified, ни в unverified)
+        verified_idx = {v.index for v in outcome.verified}
+        accounted = verified_idx | unverified_idx
+        for i in range(1, len(result.items) + 1):
+            if i not in accounted:
+                warnings.append(f"item #{i}: дублирующая цитата — игнорирую")
+        # порядок вопросов — как в ответе модели (verified отсортированы по index)
+        filtered = [v.item for v in sorted(outcome.verified, key=lambda v: v.index)]
+        unverified_items = [u.item for u in outcome.unverified]
         if problems and self.strict_analysis:
             # ни один item не «прощается» молча: ответ не принимается частично
-            raise LLMError(
+            exc = LLMError(
                 "LLM: структурно неполный ответ — "
                 + "; ".join(problems)
                 + " — ответ не принят, опросы не рассылаются"
             )
+            exc.raw_response = result.raw_response
+            raise exc
         return result.model_copy(
-            update={"items": kept, "warnings": warnings, "model": self.model_name}
+            update={
+                "items": filtered,
+                "warnings": warnings,
+                "model": self.model_name,
+                "unverified_items": unverified_items,
+                "duplicate_count": len(outcome.duplicates),
+            }
         )
 
 

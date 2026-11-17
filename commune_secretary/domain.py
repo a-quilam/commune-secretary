@@ -200,6 +200,12 @@ class Question:
     owner_guess: str | None = None  # предположение LLM (имя из текста)
     owner_confidence: float | None = None
     llm_notes: str | None = None  # примечания модели, отделённые от исходного текста
+    # Семантические ГИПОТЕЗЫ модели (ТЗ A2). НИКОГДА не являются статусом задачи:
+    # статус берётся только из ответов участников (ТЗ D3). Нужны для ручного
+    # протокола (D4: исходное состояние показывается отдельно, срок — при наличии).
+    reported_state: str | None = None  # new|in_progress|reported_done|deferred|unknown
+    decision_state: str | None = None  # open|adopted|rejected|deferred
+    due_date: str | None = None  # ISO YYYY-MM-DD или None (только явный срок)
     not_task: bool = False  # отмечен участником как «Это не задача»
     comment: str | None = None
     answered_at: datetime | None = None

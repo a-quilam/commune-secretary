@@ -19,6 +19,46 @@ from .tg.api import BotApi, TelegramError
 
 log = logging.getLogger("secretary.app")
 
+# Ручные команды (ТЗ C1/D1): английская официальная форма и русский текстовый
+# псевдоним (кириллица недопустима в BotCommand, поэтому /анализ и /протокол
+# приходят обычным текстом без bot_command entity).
+_MANUAL_ANALYZE_NAMES = frozenset({"analyze", "анализ"})
+_MANUAL_PROTOCOL_NAMES = frozenset({"protocol", "протокол"})
+
+
+def parse_manual_command(text: str | None, bot_username: str | None = None):
+    """Разобрать ручную команду: ("analyze"|"protocol", session_id|None) | None.
+
+    Команда распознаётся ТОЛЬКО как отдельное сообщение-команда (ТЗ C1):
+    первое слово — имя команды (регистр латиницы не важен), опционально
+    `@bot_username` и опциональный числовой id сессии, без иного текста.
+    Русские псевдонимы приходят без entity — здесь это не учитывается.
+    Упоминание бота принимается, только если совпадает с его текущим username;
+    при неизвестном username упоминание НЕ подтверждается (None).
+    """
+    s = (text or "").strip()
+    if not s.startswith("/"):
+        return None
+    parts = s.split()
+    head = parts[0][1:]
+    mention = None
+    if "@" in head:
+        head, _, mention = head.partition("@")
+    name = head.lower()
+    if name not in _MANUAL_ANALYZE_NAMES and name not in _MANUAL_PROTOCOL_NAMES:
+        return None
+    if mention and (not bot_username or mention.lower() != bot_username.lower()):
+        return None
+    rest = parts[1:]
+    sid: int | None = None
+    if rest:
+        if len(rest) == 1 and rest[0].isdigit():
+            sid = int(rest[0])
+        else:
+            return None  # лишний текст: это не отдельная команда
+    return ("analyze" if name in _MANUAL_ANALYZE_NAMES else "protocol", sid)
+
+
 
 def create_llm(settings: Settings):
     """Фабрика LLM. auto: ключ есть -> реальный API, иначе mock (с громким предупреждением)."""
@@ -58,6 +98,7 @@ class App:
     controller: object | None = None
     flow: object | None = None
     bot_id: int | None = None
+    bot_username: str | None = None
     offset: int = 0
     _extra: dict = field(default_factory=dict)
     _chains: dict[int, asyncio.Task] = field(default_factory=dict)
@@ -90,6 +131,7 @@ class App:
         try:
             me = await self.api.get_me()
             self.bot_id = me["id"]
+            self.bot_username = me.get("username")
         except TelegramError as exc:
             log.error("get_me не удался: %s", exc)
         await self._restore_ui_screens()
@@ -450,11 +492,11 @@ class App:
             return  # повтор update — идемпотентно пропускаем
         kind, payload = parse_update(update)
         if kind == "message" or kind == "edited_message":
-            await self._handle_message(payload, edited=(kind == "edited_message"))
+            await self._handle_message(payload, edited=(kind == "edited_message"), update_id=update_id)
         elif kind == "callback_query":
             await self._handle_callback_query(payload)
 
-    async def _handle_message(self, msg: dict, edited: bool) -> None:
+    async def _handle_message(self, msg: dict, edited: bool, update_id: int | None = None) -> None:
         from .tg.normalize import message_to_source
 
         chat = msg.get("chat") or {}
@@ -493,6 +535,10 @@ class App:
             self.settings.target_thread_id,
         ):
             return  # чужой чат/топик: не сохраняем
+        # Ручные команды (ТЗ C1/D1) обрабатываются ДО сохранения в корпус:
+        # сами команды исключаются из корпуса (ТЗ C3).
+        if not edited and await self._handle_manual_command(msg, chat_id, user, update_id):
+            return
         session = self.repo.active_regular_session()
         if session is None:
             return  # вне сессии бот не наблюдает
@@ -515,6 +561,102 @@ class App:
             f"session={session.id} message_id={source.message_id} score={score:.2f} "
             f"edited={int(edited)} chars={len(source.combined_text() or '')}",
         )
+
+    async def _handle_manual_command(
+        self, msg: dict, chat_id: int, user: dict, update_id: int | None
+    ) -> bool:
+        """Обработать `/analyze`|`/анализ`|`/protocol`|`/протокол` (ТЗ C/D).
+
+        True — сообщение было командой (в корпус не сохраняется). Права: только
+        суперадмин по ЧИСЛОВОМУ id (ТЗ C2). Анонимные админы и сообщения от
+        имени канала отсекаются. Проверка чата/топика уже выполнена
+        вызывающим (target_filter). В тестовом режиме команда недоступна.
+        """
+        text = msg.get("text") or msg.get("caption") or ""
+        parsed = parse_manual_command(text, self.bot_username)
+        if parsed is None:
+            return False
+        if self.settings.test_only:
+            return True  # в тестовом режиме недельные команды выключены
+        cmd, sid = parsed
+        # Анонимный администратор / от имени канала: нет from.id или есть
+        # sender_chat — это не личность суперадмина (ТЗ C2).
+        sender_chat = msg.get("sender_chat")
+        is_anonymous = msg.get("is_automatic_forward") or sender_chat is not None
+        if is_anonymous or user.get("id") is None:
+            return True
+        if self.settings.admin_user_id is None or user.get("id") != self.settings.admin_user_id:
+            # Отказ без обращения к ИИ: обычный участник не получает доступа.
+            await self.api.send_message(
+                chat_id,
+                "Команда доступна только суперадминистратору.",
+                message_thread_id=msg.get("message_thread_id"),
+            )
+            return True
+        if cmd == "analyze":
+            await self._run_analyze_command(chat_id, msg, update_id, sid)
+        else:
+            await self._run_protocol_command(chat_id, msg, sid)
+        return True
+
+    async def _run_analyze_command(
+        self, chat_id: int, msg: dict, update_id: int | None, session_id: int | None
+    ) -> None:
+        """Ручной анализ (ТЗ C4–C7): короткое уведомление о результате в топик."""
+        from .scheduler import (
+            ANALYSIS_ALREADY_RUNNING_TEXT,
+            ANALYSIS_NO_PROTOCOL_TEXT,
+            ANALYSIS_STRUCTURE_ERROR_TEXT,
+        )
+
+        thread = msg.get("message_thread_id")
+        result = await self.flow.manual_analysis(
+            self.clock.now(),
+            trigger_update_id=int(update_id or 0),
+            session_id=session_id,
+        )
+        outcome = result.get("outcome")
+        if outcome == "running":
+            text = ANALYSIS_ALREADY_RUNNING_TEXT
+        elif outcome == "no_corpus":
+            text = ANALYSIS_NO_PROTOCOL_TEXT
+        elif outcome == "failed":
+            text = "Ошибка анализа: " + (result.get("reason") or ANALYSIS_STRUCTURE_ERROR_TEXT)
+        else:
+            text = self._analysis_result_text(result)
+        await self.api.send_message(chat_id, text, message_thread_id=thread)
+
+    @staticmethod
+    def _analysis_result_text(result: dict) -> str:
+        """Короткое сообщение о результате анализа (ТЗ C7)."""
+        return (
+            "Анализ завершён\n\n"
+            f"Вопросов всего: {int(result.get('questions') or 0)}.\n"
+            f"Новых задач: {int(result.get('tasks') or 0)}.\n"
+            f"Новых вопросов повестки: {int(result.get('decisions') or 0)}.\n"
+            f"Новых обсуждений: {int(result.get('discussions') or 0)}.\n"
+            f"Рассылок: {int(result.get('polls') or 0)}.\n"
+            f"Требуют проверки: {int(result.get('unverified') or 0)}."
+        )
+
+    async def _run_protocol_command(
+        self, chat_id: int, msg: dict, session_id: int | None
+    ) -> None:
+        """Ручной протокол (ТЗ D): публикация в целевой топик, без LLM."""
+        from .scheduler import ANALYSIS_STRUCTURE_ERROR_TEXT, NO_QUESTIONS_TEXT
+
+        thread = msg.get("message_thread_id")
+        result = await self.flow.manual_protocol(self.clock.now(), session_id=session_id)
+        outcome = result.get("outcome")
+        if outcome == "no_questions":
+            await self.api.send_message(chat_id, NO_QUESTIONS_TEXT, message_thread_id=thread)
+        elif outcome == "failed":
+            await self.api.send_message(
+                chat_id,
+                "Протокол не составлен: " + (result.get("reason") or ANALYSIS_STRUCTURE_ERROR_TEXT),
+                message_thread_id=thread,
+            )
+        # успешная публикация идёт самим документом — отдельное сообщение не нужно
 
     async def _handle_test_chat(self, msg: dict, chat_id: int, user: dict) -> None:
         """Сообщения в тестовом чате: приём протокола + команды инициатора.

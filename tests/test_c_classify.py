@@ -355,17 +355,27 @@ async def test_openai_compat_analysis_uses_strict_json_schema():
     assert item["type"] == "object"
     assert item["additionalProperties"] is False
     assert set(item["required"]) == {
+        "source_message_id",
         "quote",
+        "title",
         "category",
         "owner",
         "owner_candidates",
         "confidence",
+        "reported_state",
+        "decision_state",
+        "due_date",
         "notes",
     }, "умолчания AnalysisItem развёрнуты в required"
     # nullable-поля — union с null (strict требует явного null)
     assert item["properties"]["owner"]["type"] == ["string", "null"]
     assert item["properties"]["confidence"]["type"] == ["number", "null"]
     assert item["properties"]["notes"]["type"] == ["string", "null"]
+    assert item["properties"]["source_message_id"]["type"] == ["string", "null"]
+    assert item["properties"]["title"]["type"] == ["string", "null"]
+    assert item["properties"]["due_date"]["type"] == ["string", "null"]
+    assert item["properties"]["reported_state"]["type"] == ["string", "null"]
+    assert item["properties"]["decision_state"]["type"] == ["string", "null"]
     # non-nullable поля — без null
     assert item["properties"]["quote"]["type"] == "string"
     assert item["properties"]["category"]["enum"] == ["task", "decision", "discussion"]

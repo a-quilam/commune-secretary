@@ -62,8 +62,11 @@ async def add_member_by_username(
         # архивная с реальным id — не дублируем (M21, §26). Синтетические
         # PENDING-записи тоже считаются существующими (ожидание регистрации).
         return existing, "exists"
-    member = repo.create_pending_member(norm, norm, clock.now())
-    return member, "created"
+    created: list[bool] = []
+    member = repo.create_pending_member(norm, norm, clock.now(), created_flag=created)
+    # Честный результат гонки (ТЗ B5): при параллельном добавлении того же
+    # username запись могла быть создана другим вызовом — тогда это "exists".
+    return member, ("created" if (created and created[-1]) else "exists")
 
 
 async def archive_member(repo, clock, user_id: int) -> bool:

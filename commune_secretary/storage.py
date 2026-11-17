@@ -369,19 +369,22 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 # безопасна (версия вопроса/ID экрана делают повтор no-op),
                 # а риск «молча потерянного действия» исключён.
                 conn.execute("UPDATE processed_callbacks SET status='pending'")
-    # Дедупликация участников по нормализованному username (ТЗ B4/B5):
-    # идемпотентна, повторный запуск состояние не меняет.
+    # Нормализация уже сохранённых username и дедупликация участников (ТЗ
+    # B1/B4/B5) выполняются в ОДНОЙ неявной транзакции соединения: при сбое —
+    # откат целиком (иначе БД осталась бы частично нормализованной, а ошибка
+    # проглочена). Оба шага идемпотентны: повторный запуск ничего не меняет.
     try:
+        _normalize_stored_usernames(conn)
         n = migrate_duplicate_members(conn)
         if n:
             conn.execute(
                 "INSERT INTO event_log(at, kind, detail) VALUES(?,?,?)",
                 (utcnow_iso(), "members_dedup_migrated", f"merged={n}"),
             )
+        conn.commit()
     except sqlite3.Error:
         # диагностика не должна ломать запуск: миграцию повторит следующий connect
-        pass
-    conn.commit()
+        conn.rollback()
 
 
 def backup_db(path: str | Path) -> Path | None:
@@ -438,6 +441,28 @@ def _norm_name(s: str) -> str:
     return s.strip().lower().replace("ё", "е")
 
 
+def _normalize_stored_usernames(conn: sqlite3.Connection) -> int:
+    """Привести сохранённые username к единому нормализованному виду (ТЗ B1/B5).
+
+    Старая база могла хранить «@Name»/«Name». Идемпотентно: обновляются ТОЛЬКО
+    действительно изменяющиеся строки, повторный запуск ничего не меняет.
+    """
+    rows = conn.execute(
+        "SELECT tg_user_id, username FROM members WHERE username IS NOT NULL AND username != ''"
+    ).fetchall()
+    changed = 0
+    for r in rows:
+        raw = r["username"]
+        norm = normalize_username(raw)
+        if norm and norm != raw:
+            conn.execute(
+                "UPDATE members SET username=? WHERE tg_user_id=?",
+                (norm, int(r["tg_user_id"])),
+            )
+            changed += 1
+    return changed
+
+
 def migrate_duplicate_members(conn: sqlite3.Connection) -> int:
     """Автоматическая идемпотентная миграция дублей участников по username (ТЗ B4).
 
@@ -464,7 +489,12 @@ def migrate_duplicate_members(conn: sqlite3.Connection) -> int:
     ).fetchall()
     groups: dict[str, list[sqlite3.Row]] = {}
     for r in rows:
-        groups.setdefault(_norm_name(r["username"]), []).append(r)
+        # Единый нормализатор username (ТЗ B1/B5) — НЕ `_norm_name` (это
+        # нормализатор имён, с «ё»->«е»): username сравниваются канонически.
+        norm = normalize_username(r["username"])
+        if not norm:
+            continue
+        groups.setdefault(norm, []).append(r)
     for members in groups.values():
         if len(members) < 2:
             continue
@@ -780,7 +810,12 @@ class Repo:
         При ON CONFLICT обновляются display_name/username/updated_at; поле
         membership_state НЕ перетирается (меняется только явно через
         set_member_state). Значение пишется лишь при первой вставке.
+
+        username ВСЕГДА нормализуется (единый нормализатор, ТЗ B1/B5): схеме и
+        поиску не нужны «@»/регистр, привязка по username не зависит от того,
+        какой путь записал запись (/start, roster, ensure_member).
         """
+        username = normalize_username(m.username)
         with self.tx() as c:
             c.execute(
                 """INSERT INTO members(tg_user_id, display_name, username, name_variants,
@@ -793,7 +828,7 @@ class Repo:
                 (
                     m.tg_user_id,
                     m.display_name,
-                    m.username,
+                    username,
                     json.dumps(m.name_variants, ensure_ascii=False),
                     int(m.is_group_member),
                     int(m.can_dm),
@@ -833,9 +868,23 @@ class Repo:
         return [self._member_from_row(r) for r in rows]
 
     def get_member_by_username(self, norm_username: str) -> Member | None:
-        """Точный поиск по username (в БД хранится уже нормализованным), любые состояния."""
+        """Поиск по username (единый нормализатор, ТЗ B1/B5).
+
+        Аргумент нормализуется здесь, поэтому любой вызывающий (roster,
+        /start, привязка PENDING) находит запись независимо от «@», регистра и
+        лишних пробелов: пользователь `Alice` находит добавленного `@ALICE`.
+
+        Если с одним username несколько записей (конфликт разных реальных
+        Telegram ID, ТЗ B2), возвращается ДЕТЕРМИНИРОВАННО одна: сначала
+        реальный ID, из них наименьший; синтетические — лишь если реальных нет.
+        """
+        norm = normalize_username(norm_username)
+        if not norm:
+            return None
         row = self.conn.execute(
-            "SELECT * FROM members WHERE username=?", (norm_username,)
+            "SELECT * FROM members WHERE username=? "
+            "ORDER BY (tg_user_id > 0) DESC, tg_user_id ASC LIMIT 1",
+            (norm,),
         ).fetchone()
         return self._member_from_row(row) if row else None
 
@@ -1110,14 +1159,25 @@ class Repo:
                 (state.value, iso(at), user_id),
             )
 
-    def create_pending_member(self, username: str, display_name: str, at: datetime) -> Member:
+    def create_pending_member(
+        self,
+        username: str,
+        display_name: str,
+        at: datetime,
+        *,
+        created_flag: list[bool] | None = None,
+    ) -> Member:
         """PENDING-запись с СИНТЕТИЧЕСКИМ отрицательным tg_user_id (счётчик в meta).
 
         Повторный вызов с тем же username возвращает существующую запись (без
         дубля). Поиск нормализованного username выполняется ВНУТРИ транзакции
         (ТЗ B5): параллельные попытки добавить один username не создают две
-        PENDING-записи — INSERT ... SELECT с проверкой отсутствия при уже
-        существующей записи откатывается, и возвращается существующая.
+        PENDING-записи — второй вызов видит уже вставленную строку и возвращает её.
+
+        `created_flag` (необязательный): если передан список, в него добавляется
+        True при СОЗДАНИИ новой записи и False при возврате существующей — это
+        позволяет вызвающему (roster) отличить честное создание от переиспользования
+        в гонке (ТЗ B5).
         """
         norm = normalize_username(username)
         if not norm:
@@ -1128,6 +1188,8 @@ class Repo:
             ).fetchone()
             if row is not None:
                 existing = self._member_from_row(row)
+                if created_flag is not None:
+                    created_flag.append(False)
                 return existing
             seq_row = c.execute("SELECT value FROM meta WHERE key='pending_member_seq'").fetchone()
             seq = int(seq_row["value"]) if seq_row else 0
@@ -1151,6 +1213,8 @@ class Repo:
                     MembershipState.PENDING.value,
                 ),
             )
+        if created_flag is not None:
+            created_flag.append(True)
         m = self.get_member_by_username(norm)
         assert m is not None  # только что вставили
         return m

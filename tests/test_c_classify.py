@@ -516,7 +516,11 @@ def test_match_name_variants_and_typos():
     assert match_name("Mush", members).tg_user_id == 249601025, "ник из variants"
     assert match_name("mush", members).tg_user_id == 249601025, "регистр ника"
     assert match_name("Гошка", members).tg_user_id == 249601025, "опечатка/диффуз"
-    assert match_name("Мush", members) is None or True  # кириллическая М не совпадёт
+    # Кириллическая опечатка в латинском нике — расхождение в один символ:
+    # диффузное сопоставление находит участника (проверено на реальном matcher'е).
+    assert match_name("Мush", members).tg_user_id == 249601025
+    # «Муш» отличается на два символа — за порогом диффуза, не совпадает.
+    assert match_name("Муш", members) is None
     assert match_name("Гоша", []) is None
 
 

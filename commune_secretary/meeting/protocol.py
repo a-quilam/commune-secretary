@@ -24,6 +24,7 @@ from .models import (
     TimeBoundaries,
 )
 from .reconstruction import Reconstruction, ReconstructionInput
+from .rendering import SECTION_ORDER
 from .timeline import build_boundaries
 
 CORE_ALGORITHM_VERSION = "0.2.0-alpha1"
@@ -205,9 +206,17 @@ class MeetingBuilder:
             questions.append(q)
 
         # --- порядок вопросов внутри раздела (ТЗ §18.8): стабильный технический ---
+        # Разделы НЕ сортируются алфавитно: порядок задаётся каноном протокола §21
+        # (старые → перенесённые → новые) через SECTION_ORDER.
         for q in questions:
             q.order_key = _order_key(q, inp.task_histories)
-        questions.sort(key=lambda q: (q.section.value if q.section else "", q.order_key))
+        section_rank = {s.value: i for i, s in enumerate(SECTION_ORDER)}
+        questions.sort(
+            key=lambda q: (
+                section_rank.get(q.section.value, len(section_rank)) if q.section else len(section_rank),
+                q.order_key,
+            )
+        )
 
         # --- полнота (ТЗ §21.4) ---
         completeness = _assess_completeness(diags, boundaries, inp)

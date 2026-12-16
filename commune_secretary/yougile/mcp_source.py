@@ -267,15 +267,82 @@ class MCPSource(BaseSource):
 
     # ==== Реализация контракта YouGileSource ====
 
+    def _paginate_tool(
+        self, logical: str, args: dict, list_keys: tuple[str, ...], *, id_field: str = "id"
+    ) -> Result:
+        """Обход курсорной пагинации инструмента (ТЗ §10.1).
+
+        Следующая страница запрашивается по nextCursor/cursor из ответа.
+        Дубликаты на границах страниц отбрасываются по id_field. При
+        повторяющемся/повреждённом курсоре или превышении лимита страниц
+        результат помечается complete=False (частичные данные не выдаются
+        за полные), ошибки — PaginationIncompleteError через Result.errors.
+        """
+        from .errors import PaginationIncompleteError
+        from .source import MAX_PAGES
+
+        items: list = []
+        raw_pages: list[dict] = []
+        seen_ids: set[str] = set()
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        complete = True
+        page_errors: list = []
+
+        for _ in range(MAX_PAGES):
+            call_args = dict(args)
+            if cursor is not None:
+                call_args["cursor"] = cursor
+            try:
+                data = self.call_tool(logical, call_args)
+            except PaginationIncompleteError:
+                complete = False
+                break
+            raw_pages.append(data)
+            page = None
+            for key in list_keys:
+                if isinstance(data.get(key), list):
+                    page = data[key]
+                    break
+            if page is None:
+                # одиночный объект или нестандартный ответ — принимаем как одну страницу
+                page = data.get("items") or []
+            for raw in page:
+                eid = str(raw.get(id_field) or "") if isinstance(raw, dict) else ""
+                if eid and eid in seen_ids:
+                    continue
+                if eid:
+                    seen_ids.add(eid)
+                items.append(raw)
+            nxt = data.get("nextCursor") or data.get("cursor") or None
+            if nxt in ("", None):
+                return Result(items=items, complete=True, raw_pages=raw_pages)
+            if nxt in seen_cursors:
+                complete = False  # повторяющийся курсор — полнота не гарантируется
+                break
+            seen_cursors.add(str(nxt))
+            cursor = str(nxt)
+        else:
+            complete = False
+        if not complete:
+            page_errors.append(
+                PaginationIncompleteError(
+                    f"{logical}: pagination did not complete", pages_read=len(raw_pages), last_cursor=cursor
+                )
+            )
+        return Result(items=items, complete=False, errors=page_errors, raw_pages=raw_pages)
+
     def get_project_structure(self) -> dict:
         return self.call_tool(
             "get_project_tree", {"id": None, "cursor": None, "projectState": "active"}
         )
 
     def list_meeting_pages(self) -> Result:
-        data = self.call_tool("kb_list_pages", {"boardId": self.config.header_board_uuid})
+        res = self._paginate_tool(
+            "kb_list_pages", {"boardId": self.config.header_board_uuid}, ("pages",)
+        )
         pages = []
-        for raw in data.get("pages") or data.get("items") or []:
+        for raw in res.items:
             pages.append(
                 MeetingPage(
                     page_uuid=str(raw.get("id") or ""),
@@ -285,7 +352,8 @@ class MCPSource(BaseSource):
                     raw=raw,
                 )
             )
-        return Result(items=pages, raw_pages=[data])
+        res.items = pages
+        return res
 
     def get_meeting_page(self, page_uuid: str) -> MeetingPage:
         try:
@@ -314,21 +382,23 @@ class MCPSource(BaseSource):
             args["since"] = since.isoformat()
         if until is not None:
             args["until"] = until.isoformat()
-        data = self.call_tool("get_event_history", args)
-        events = data.get("events") or data.get("items") or []
-        norm = [normalize_event(e, source_name="mcp") for e in events]
-        return Result(items=norm, raw_pages=[data])
+        res = self._paginate_tool("get_event_history", args, ("events",), id_field="event_id")
+        norm = [normalize_event(e, source_name="mcp") for e in res.items]
+        res.items = norm
+        return res
 
     def get_task_history(self, task_uuid: str) -> Result:
         try:
-            data = self.call_tool("get_task_history", {"taskId": task_uuid})
+            res = self._paginate_tool(
+                "get_task_history", {"taskId": task_uuid}, ("events",), id_field="event_id"
+            )
         except SourceError as e:
             raise ItemUnavailableError(
                 f"task history {task_uuid} unavailable", item_id=task_uuid
             ) from e
-        events = data.get("events") or data.get("items") or []
-        norm = [normalize_event(e, source_name="mcp") for e in events]
-        return Result(items=norm, raw_pages=[data])
+        norm = [normalize_event(e, source_name="mcp") for e in res.items]
+        res.items = norm
+        return res
 
     def get_task(self, task_uuid: str) -> Task:
         try:
@@ -339,16 +409,16 @@ class MCPSource(BaseSource):
         return normalize_task(raw, source_name="mcp")
 
     def list_open_tasks(self) -> Result:
-        data = self.call_tool("search_tasks", {"boardId": self.config.tasks_board_uuid})
-        tasks = []
-        for raw in data.get("tasks") or data.get("items") or []:
-            tasks.append(normalize_task(raw, source_name="mcp"))
-        return Result(items=tasks, raw_pages=[data])
+        res = self._paginate_tool(
+            "search_tasks", {"boardId": self.config.tasks_board_uuid}, ("tasks",)
+        )
+        res.items = [normalize_task(raw, source_name="mcp") for raw in res.items]
+        return res
 
     def list_stickers(self) -> Result:
-        data = self.call_tool("list_stickers", {})
+        res = self._paginate_tool("list_stickers", {}, ("stickers",))
         out = []
-        for raw in data.get("stickers") or data.get("items") or []:
+        for raw in res.items:
             out.append(
                 StickerDefinition(
                     uuid=str(raw.get("id") or ""),
@@ -359,7 +429,8 @@ class MCPSource(BaseSource):
                     ),
                 )
             )
-        return Result(items=out, raw_pages=[data])
+        res.items = out
+        return res
 
 
 def _parse_ts(v: Any) -> datetime | None:

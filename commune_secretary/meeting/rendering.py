@@ -66,15 +66,27 @@ def questions_by_section(model: MeetingModel) -> dict[Section, list]:
 
 
 def _decision_lines(q) -> list[str]:
-    """Строки решения вопроса: дословный текст + честная формулировка (ТЗ §19.7)."""
+    """Строки решения вопроса: дословный текст + честная формулировка (ТЗ §19.7).
+
+    Кандидат решения НЕ помечается словом «Решение» — только честной меткой
+    (§19.5): недатированный текст карточки, созданной в собрании, не доказан
+    как коллективное решение.
+    """
     lines: list[str] = []
     if q.decision_kind.name == "CONFLICTING":
         lines.append("Противоречивые свидетельства о решении — см. исследовательский отчёт.")
+    is_candidate = q.decision_kind.value in (
+        "candidate_current_decision",
+        "decision_date_unknown",
+    )
     for d in q.decisions:
         if d.belongs_to == "historical":
             lines.append(f"Предыдущее решение ({d.recorded_date}): {d.text}")
         elif d.belongs_to == "current":
-            lines.append(f"Решение: {d.text}")
+            if is_candidate:
+                lines.append(f"Кандидат записанного решения (дословно, статус не доказан): {d.text}")
+            else:
+                lines.append(f"Решение: {d.text}")
         elif d.belongs_to == "unknown":
             lines.append(f"Записанный текст (датировка не установлена): {d.text}")
     if not q.decisions or all(d.belongs_to == "historical" for d in q.decisions):

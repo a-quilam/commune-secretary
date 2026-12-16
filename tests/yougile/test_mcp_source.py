@@ -143,6 +143,28 @@ class FakeTransport:
         return {}
 
 
+class PagedTransport(FakeTransport):
+    """Многостраничные ответы с nextCursor и дубликатом на границе страниц."""
+
+    def __init__(self):
+        super().__init__()
+        self.page_requests: list[dict] = []
+
+    def post(self, url, payload, headers, timeout):
+        if payload.get("method") == "tools/call" and payload["params"]["name"] == "search_tasks":
+            self.page_requests.append(payload["params"]["arguments"])
+            cursor = payload["params"]["arguments"].get("cursor")
+            if cursor is None:
+                body = {"tasks": [{"id": "t1", "title": "A"}], "nextCursor": "c2"}
+            else:
+                body = {
+                    "tasks": [{"id": "t1", "title": "A-dup"}, {"id": "t2", "title": "B"}],
+                    "nextCursor": None,
+                }
+            return 200, {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}}, {}, ""
+        return super().post(url, payload, headers, timeout)
+
+
 def _src(transport, token="tok"):
     return MCPSource(
         lambda: token, transport=transport, retry=RetryPolicy(max_attempts=1, sleep=lambda s: None)
@@ -319,3 +341,16 @@ def test_no_secret_in_result_objects():
     res = s.list_open_tasks()
     for item in res.items:
         assert "tok" not in json.dumps(item.raw or {}, ensure_ascii=False)
+
+
+def test_pagination_follows_cursor_and_dedupes():
+    """High-дефект ревизии: list-операции ходят по nextCursor, дубликаты границ отбрасываются."""
+    t = PagedTransport()
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    ids = [x.uuid for x in res.items]
+    assert ids == ["t1", "t2"]  # дубликат t1 со второй страницы отброшен
+    assert res.complete is True
+    # вторая страница запрошена с курсором c2
+    assert t.page_requests[1].get("cursor") == "c2"

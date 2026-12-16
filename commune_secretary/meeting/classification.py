@@ -12,7 +12,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from commune_secretary.yougile.config import COL_NEW_QUESTIONS, COL_TRANSFER
+from commune_secretary.yougile.config import (
+    COL_FREE_TASKS,
+    COL_IN_WORK,
+    COL_NEW_QUESTIONS,
+    COL_TRANSFER,
+    COL_WAITING,
+)
 from commune_secretary.yougile.models import BoardEvent, EventType
 
 from .models import Membership, QuestionOrigin, Section, TaskCard, Timeline
@@ -238,8 +244,11 @@ class Classifier:
         if post_end:
             cc.diagnostics.append("TASK_POST_MEETING_CHANGE")
 
-        # противоречие колонка/выполненность сохраняется с диагностикой (ТЗ §8.5)
-        if card.completed is True and timeline.column_at_end not in (None,):
+        # противоречие колонка/выполненность сохраняется с диагностикой (ТЗ §8.5):
+        # конфликт — только если «выполнена», но при этом в АКТИВНОЙ колонке
+        # (Готово/Обсуждено/Перенос совместимы с completed; активные — нет).
+        ACTIVE_COLUMNS = {COL_IN_WORK, COL_WAITING, COL_FREE_TASKS, COL_NEW_QUESTIONS}
+        if card.completed is True and timeline.column_at_end in ACTIVE_COLUMNS:
             cc.diagnostics.append("TASK_STATE_CONFLICT: completed flag with active column state")
 
         return cc

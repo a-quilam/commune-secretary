@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import html as html_mod
 import json
-import re
 from dataclasses import dataclass
 
 from .decisions import kind_label
@@ -157,7 +156,8 @@ def render_markdown(doc: ProtocolDoc) -> str:
 
     sections = questions_by_section(m)
     for sec, roman_n, title in zip(
-        SECTION_ORDER, ["II", "III", "IV"], ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"]
+        SECTION_ORDER, ["II", "III", "IV"], ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"],
+        strict=True,
     ):
         qs = sections[sec]
         if not qs:
@@ -255,7 +255,8 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
 
     sections = questions_by_section(m)
     for sec, roman_n, title in zip(
-        SECTION_ORDER, ["II", "III", "IV"], ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"]
+        SECTION_ORDER, ["II", "III", "IV"], ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"],
+        strict=True,
     ):
         qs = sections[sec]
         if not qs:

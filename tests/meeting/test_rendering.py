@@ -1,0 +1,159 @@
+"""Тесты протокола и рендеринга (ТЗ §31.8, §22)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from commune_secretary.meeting.models import Completeness
+from commune_secretary.meeting.protocol import BuildInput, MeetingBuilder
+from commune_secretary.meeting.rendering import (
+    RICH_LIMIT_CHARS,
+    build_rich_message,
+    render_markdown,
+    render_rich_json,
+    render_strict_text,
+)
+from commune_secretary.yougile.config import COL_NEW_QUESTIONS
+from commune_secretary.yougile.models import BoardEvent, EventType, MeetingPage, Task
+
+
+def ts(msk: str) -> datetime:
+    return datetime.fromisoformat(msk).astimezone(UTC)
+
+
+PAGE = MeetingPage(
+    page_uuid="p",
+    title="Собрание 15.12.2026",
+    content_markdown=(
+        "Ведущий собрания: Илья\n\nПрисутствуют: Влад, Яся\nОпоздавшие:\nОтсутствуют: Аля\n\n"
+        "Начало собрания: 21:52\nКонец собрания: 00:30\n\n"
+        "## Дежурные пункты\n\n- [x] Проверка дежурства\n\n| Зона | Кто |\n| --- | --- |\n| Кухня | Ден |\n"
+    ),
+)
+
+
+def _build(tasks_extra=None, events_extra=None, page=PAGE):
+    tasks = {
+        "u1": Task(uuid="u1", public_id="RNDM-100", title="Новый вопрос",
+                   description="15.12 Решение текущего собрания",
+                   column_id=COL_NEW_QUESTIONS, created_at=ts("2026-12-16T00:21:00+03:00"), url="https://yougile.com/RNDM-100"),
+    }
+    events = [
+        BoardEvent(event_id="e1", timestamp=ts("2026-12-16T00:21:00+03:00"), task_uuid="u1",
+                   event_type=EventType.TASK_CREATED),
+    ]
+    if tasks_extra:
+        tasks.update(tasks_extra)
+    if events_extra:
+        events += events_extra
+    return MeetingBuilder().build(
+        BuildInput(page=page, meeting_date="2026-12-15", board_events=events, tasks=tasks,
+                   task_histories={"u1": events}, data_origin="synthetic")
+    )
+
+
+def test_section_order_fixed():
+    out = _build()
+    text = render_strict_text(out.doc)
+    i_duty = text.index("I. Дежурные пункты")
+    i_new = text.index("Новые вопросы")
+    assert i_duty < i_new
+    # нет отдельного перечня решений, дублирующего вопросы (ТЗ §21)
+    assert "Перечень решений" not in text
+
+
+def test_header_and_duties_preserved():
+    out = _build()
+    text = render_strict_text(out.doc)
+    assert "Ведущий: Илья" in text
+    assert "Опоздавшие: —" in text
+    assert "[x] Проверка дежурства" in text
+    assert "| Кухня | Ден |" in text
+
+
+def test_solution_next_to_question_no_invented():
+    out = _build()
+    text = render_strict_text(out.doc)
+    assert "Новый вопрос" in text
+    assert "Решение текущего собрания" in text
+    assert "https://yougile.com/RNDM-100" in text
+
+
+def test_no_link_no_invented_url():
+    page = PAGE
+    tasks = {
+        "u1": Task(uuid="u1", public_id="RNDM-101", title="Без ссылки",
+                   column_id=COL_NEW_QUESTIONS, created_at=ts("2026-12-16T00:21:00+03:00")),
+    }
+    events = [BoardEvent(event_id="e1", timestamp=ts("2026-12-16T00:21:00+03:00"), task_uuid="u1",
+                         event_type=EventType.TASK_CREATED)]
+    out = MeetingBuilder().build(BuildInput(page=page, meeting_date="2026-12-15", board_events=events,
+                                            tasks=tasks, task_histories={"u1": events}, data_origin="synthetic"))
+    text = render_strict_text(out.doc)
+    assert "ссылка недоступна" in text
+    assert "yougile.com/RNDM-101" not in text  # придуманный URL отсутствует
+
+
+def test_html_escaped_in_rich():
+    tasks = {
+        "u1": Task(uuid="u1", public_id="RNDM-102", title="<script>alert(1)</script>Инъекция",
+                   column_id=COL_NEW_QUESTIONS, created_at=ts("2026-12-16T00:21:00+03:00")),
+    }
+    events = [BoardEvent(event_id="e1", timestamp=ts("2026-12-16T00:21:00+03:00"), task_uuid="u1",
+                         event_type=EventType.TASK_CREATED)]
+    out = MeetingBuilder().build(BuildInput(page=PAGE, meeting_date="2026-12-15", board_events=events,
+                                            tasks=tasks, task_histories={"u1": events}, data_origin="synthetic"))
+    rich = build_rich_message(out.doc)
+    s = str(rich.rich_message)
+    assert "<script>" not in s
+    assert "&lt;script&gt;" in s
+
+
+def test_all_formats_from_one_model():
+    out = _build()
+    txt = render_strict_text(out.doc)
+    md = render_markdown(out.doc)
+    rich = render_rich_json(out.doc)
+    # одинаковые сущности во всех форматах
+    assert "Новый вопрос" in txt and "Новый вопрос" in md
+    rich_s = str(rich)
+    assert "Новый вопрос" in rich_s
+
+
+def test_rich_payload_no_token():
+    rich = render_rich_json(_build().doc)
+    assert "method" in rich and "rich_message" in rich
+    assert "token" not in str(rich).lower()
+
+
+def test_long_protocol_not_truncated_flagged():
+    """Превышение лимита фиксируется, документ сохраняется целиком (ТЗ §22.2)."""
+    long_desc = "15.12 " + "Очень длинное решение " * 1500
+    tasks = {
+        "u1": Task(uuid="u1", public_id="RNDM-103", title="Длинный",
+                   description=long_desc, column_id=COL_NEW_QUESTIONS,
+                   created_at=ts("2026-12-16T00:21:00+03:00")),
+    }
+    events = [BoardEvent(event_id="e1", timestamp=ts("2026-12-16T00:21:00+03:00"), task_uuid="u1",
+                         event_type=EventType.TASK_CREATED)]
+    out = MeetingBuilder().build(BuildInput(page=PAGE, meeting_date="2026-12-15", board_events=events,
+                                            tasks=tasks, task_histories={"u1": events}, data_origin="synthetic"))
+    rb = build_rich_message(out.doc)
+    if rb.exceeds_limits:
+        payload = render_rich_json(out.doc)
+        assert any("RICH_PAYLOAD_LIMIT_EXCEEDED" in w for w in payload.get("warnings", []))
+        # полный текст сохранён
+        assert "Очень длинное решение" in str(payload)
+    assert len(render_strict_text(out.doc)) > 1000
+
+
+def test_completeness_partial_marked_not_complete():
+    """Неизвестный конец -> partial, не complete (ТЗ §21.4)."""
+    page = MeetingPage(page_uuid="p", title="Собрание 15.12.2026",
+                       content_markdown="Ведущий собрания: X\nПрисутствуют: Y\nНачало собрания: 21:00\n")
+    out = _build(page=page)
+    assert out.model.completeness is Completeness.PARTIAL
+
+
+def test_rich_limits_constants_match_verified_api():
+    assert RICH_LIMIT_CHARS == 32768

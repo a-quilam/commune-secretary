@@ -39,7 +39,7 @@ class SnapshotSource(BaseSource):
         self.source_kind = str(self.snapshot.get("source_kind") or "unknown")
 
     @classmethod
-    def from_file(cls, path: str | Path, **kwargs: Any) -> "SnapshotSource":
+    def from_file(cls, path: str | Path, **kwargs: Any) -> SnapshotSource:
         store = SnapshotStore(Path(path).parent)
         snap = store.load(path, supported_versions=(SNAPSHOT_SCHEMA_VERSION,))
         return cls(snap, **kwargs)
@@ -102,9 +102,7 @@ def _in_range(ts: datetime | None, since: datetime | None, until: datetime | Non
         return True  # события без времени не отбрасываются молча; классификация учтёт
     if since is not None and ts < since:
         return False
-    if until is not None and ts > until:
-        return False
-    return True
+    return not (until is not None and ts > until)
 
 
 def _event_from_snapshot(raw: dict) -> BoardEvent:
@@ -127,7 +125,6 @@ def _event_from_snapshot(raw: dict) -> BoardEvent:
 
 
 def _task_from_snapshot(uid: str, raw: dict) -> Task:
-    from datetime import UTC
 
     t = Task(uuid=uid)
     t.public_id = raw.get("public_id")
@@ -149,7 +146,6 @@ def _task_from_snapshot(uid: str, raw: dict) -> Task:
 
 
 def _page_from_snapshot(raw: dict) -> MeetingPage:
-    from datetime import UTC
 
     p = MeetingPage(page_uuid=raw.get("page_uuid") or "")
     p.title = raw.get("title")

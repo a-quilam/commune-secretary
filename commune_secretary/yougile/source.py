@@ -14,22 +14,19 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from .config import YouGileConfig
 from .errors import (
     AuthRequiredError,
-    ItemUnavailableError,
     PaginationIncompleteError,
     PermissionDeniedError,
     RateLimitedError,
-    SchemaMismatchError,
     SourceError,
     SourceTimeoutError,
     SourceUnavailableError,
 )
-from .models import BoardEvent, EventType, MeetingPage, RawEvent, StickerDefinition, Task
+from .models import BoardEvent, EventType, MeetingPage, Task
 
 MAX_PAGES = 50  # разумный предел страниц пагинации (ТЗ §10.1)
 
@@ -229,13 +226,12 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
     определяется по явным признакам, без догадок. Отсутствующие данные не
     заполняются вымышленными значениями.
     """
-    from datetime import timezone
 
     def _ts(v: Any) -> datetime | None:
         if not v:
             return None
         if isinstance(v, datetime):
-            return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+            return v if v.tzinfo else v.replace(tzinfo=UTC)
         s = str(v)
         try:
             return datetime.fromisoformat(s.replace("Z", "+00:00"))
@@ -360,13 +356,12 @@ def normalize_task(raw: dict, *, source_name: str = "", url_builder: Callable[[d
     ca = raw.get("createdAt") or raw.get("timestamp")
     ua = raw.get("updatedAt")
     # timestamps через общий парсер
-    from datetime import timezone
 
     def _ts(v):
         if not v:
             return None
         if isinstance(v, datetime):
-            return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+            return v if v.tzinfo else v.replace(tzinfo=UTC)
         try:
             return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
         except ValueError:

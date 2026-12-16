@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 
 from .models import Decision, DecisionKind, Evidence
 
@@ -40,10 +40,12 @@ class DecisionExtract:
 def _resolve_year(day: int, month: int, year: int | None, meeting_date: date) -> int | None:
     """Год для даты без года (ТЗ §19.4): контекст собрания, без автоподстановки.
 
-    Запись относится к ближайшему году, когда эта дата могла быть: сравниваем
-    с датой собрания; если месяц записи «впереди» месяца собрания более чем
-    на полгода — вероятно, прошлогодняя запись (декабрь -> январь).
-    Если однозначности нет — None (неопределённость сохраняется).
+    - год записан — берём его;
+    - дата в пределах ~полугода до собрания — текущий год;
+    - дата «в будущем» в окне перехода через Новый год (собрание в январе–
+      марте, запись в ноябре–декабре) — прошлый год;
+    - иначе год однозначно не устанавливается — None (неопределённость
+      сохраняется, ТЗ §19.4).
     """
     if year is not None:
         return year
@@ -51,13 +53,11 @@ def _resolve_year(day: int, month: int, year: int | None, meeting_date: date) ->
     candidate = date(y, month, day)
     delta = (meeting_date - candidate).days
     if delta < 0:
-        # дата «в будущем» текущего года: либо прошлогодняя (декабрь/январь),
-        # либо будущая запись. Не угадываем без перехода через Новый год.
+        # дата «в будущем» текущего года: прошлогодняя только в окне НГ
         if meeting_date.month <= 3 and month >= 11:
-            # собрание в январе-марте, запись в ноябре-декабре: прошлый год
             return y - 1
         return None
-    if delta <= 365:
+    if delta <= 183:
         return y
     return None
 
@@ -85,7 +85,6 @@ def extract_from_description(
         return out
 
     paragraphs = [p.strip() for p in description.split("\n") if p.strip()]
-    found_dated = False
     undated_chunks: list[str] = []
 
     for para in paragraphs:
@@ -97,7 +96,6 @@ def extract_from_description(
             if not (1 <= day <= 31 and 1 <= month <= 12):
                 undated_chunks.append(para)
                 continue
-            found_dated = True
             y = _resolve_year(day, month, year_raw, meeting_date)
             recorded = f"{day:02d}.{month:02d}" + (f".{year_raw}" if year_raw else "")
             belongs = "unknown"
@@ -132,7 +130,11 @@ def extract_from_description(
     if undated_chunks:
         undated_text = "\n".join(undated_chunks).strip()
         if created_during_meeting:
-            # ТЗ §19.5: кандидат текущего решения, не доказанное решение
+            # ТЗ §19.5: кандидат текущего решения (карточка создана в собрании —
+            # любой текст описания написан не раньше собрания; связь правдоподобна
+            # по структурированным обстоятельствам). Недоступная история версий
+            # не доказывает, что текст существовал к моменту сбора — фиксируется
+            # диагностикой, не меняя принадлежность кандидата.
             out.decisions.append(
                 Decision(
                     text=undated_text,
@@ -140,7 +142,7 @@ def extract_from_description(
                     task_uuid=task_uuid,
                     task_public_id=task_public_id,
                     recorded_date=None,
-                    belongs_to="unknown",
+                    belongs_to="current",
                     evidence=Evidence(
                         kind="description_text",
                         reference=f"{task_public_id or task_uuid}: undated description",
@@ -150,11 +152,11 @@ def extract_from_description(
                     historical_version_available=historical_version_available,
                 )
             )
-            out.diagnostics.append(
-                "DECISION_VERSION_UNKNOWN: undated text of card created during meeting is a candidate only"
-                if not historical_version_available
-                else "DECISION_VERSION_UNKNOWN: version history availability marked"
-            )
+            if not historical_version_available:
+                out.diagnostics.append(
+                    "DECISION_VERSION_UNKNOWN: historical version of description unavailable; "
+                    "text is a candidate, existence at collection time unproven"
+                )
         else:
             # постановка вопроса/контекст — не решение (ТЗ §19.1)
             out.diagnostics.append("DECISION_NOT_FOUND: undated description of pre-existing card is context, not decision")
@@ -166,19 +168,20 @@ def extract_from_description(
         currents = [d for d in out.decisions if d.belongs_to == "current"]
         historicals = [d for d in out.decisions if d.belongs_to == "historical"]
         unknowns = [d for d in out.decisions if d.belongs_to == "unknown"]
-        if currents and not historicals and all(
-            d.recorded_date for d in currents
-        ):
-            out.kind = DecisionKind.CONFIRMED_CURRENT
-        elif currents and any(d.recorded_date is None for d in currents):
-            out.kind = DecisionKind.CANDIDATE_CURRENT
-        elif historicals and currents:
+        if historicals and (currents or unknowns):
             out.kind = DecisionKind.CONFLICTING
             out.diagnostics.append("DECISION_CONFLICTING_EVIDENCE: dated entries of different meetings")
-        elif historicals and not currents:
-            out.kind = DecisionKind.HISTORICAL
+        elif currents and any(d.recorded_date for d in currents):
+            out.kind = DecisionKind.CONFIRMED_CURRENT
+        elif currents and not unknowns:
+            # недатированный кандидат текущего решения с доступной историей версий
+            out.kind = DecisionKind.CANDIDATE_CURRENT
         elif unknowns:
+            # неизвестно, существовал ли текст к моменту сбора (ТЗ §19.5):
+            # датировка принадлежности не установлена
             out.kind = DecisionKind.DATE_UNKNOWN
+        else:
+            out.kind = DecisionKind.HISTORICAL
     return out
 
 

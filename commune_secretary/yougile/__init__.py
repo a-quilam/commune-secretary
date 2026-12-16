@@ -5,8 +5,8 @@
 Детерминированный код без LLM; сеть — только в mcp_source.
 """
 
-from commune_secretary.yougile.config import Column, SourceDiagnostics, Sticker, YouGileConfig
 from commune_secretary.yougile.collector import MeetingCollector
+from commune_secretary.yougile.config import Column, SourceDiagnostics, Sticker, YouGileConfig
 from commune_secretary.yougile.errors import (
     AuthRequiredError,
     ItemUnavailableError,
@@ -26,14 +26,20 @@ from commune_secretary.yougile.models import BoardEvent, DataSourceKind, EventTy
 from commune_secretary.yougile.snapshot_source import SnapshotSource
 from commune_secretary.yougile.snapshots import SnapshotStore
 from commune_secretary.yougile.source import (
-    paginate,
-    normalize_event,
-    normalize_task,
     RetryPolicy,
     classify_http_error,
+    normalize_event,
+    normalize_task,
+    paginate,
 )
 
 __all__ = [
+    "paginate",
+    "normalize_task",
+    "normalize_event",
+    "classify_http_error",
+    "RetryPolicy",
+    "SourceDiagnostics",
     "AuthRequiredError",
     "BoardEvent",
     "Column",

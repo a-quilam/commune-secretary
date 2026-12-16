@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from .config import SourceDiagnostics, YouGileConfig
-from .errors import ItemUnavailableError, SourceError
-from .models import BoardEvent, DataSourceKind, EventType, MeetingPage, Task
+from .errors import SourceError
+from .models import BoardEvent, DataSourceKind, MeetingPage, Task
 
 
 def event_to_snapshot(e: BoardEvent) -> dict:

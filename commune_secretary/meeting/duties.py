@@ -23,7 +23,8 @@ def parse_duty_blocks(remaining_markdown: str) -> list[DutyBlock]:
     """Разобрать оставшийся после шапки текст в блоки дежурных пунктов.
 
     Разметка Markdown сохраняется в text; вид блока — kind. Отметка чекбокса
-    — checked (None = не чеклист). Контентные строки не отбрасываются.
+    — checked (None = не чеклист). Каждый элемент чеклиста — отдельный блок
+    со своей отметкой. Контентные строки не отбрасываются.
     """
     blocks: list[DutyBlock] = []
     text = remaining_markdown or ""
@@ -41,14 +42,11 @@ def parse_duty_blocks(remaining_markdown: str) -> list[DutyBlock]:
 
         m = CHECKBOX_RE.match(line)
         if m:
+            # каждый чекбокс — отдельный блок со своей отметкой (ТЗ §14.2:
+            # фактическая отметка каждого пункта сохраняется)
             checked = None if m.group(1) is None else m.group(1).lower() == "x"
-            chunk = [line]
+            push("checklist", [line], checked)
             i += 1
-            # продолжения чеклиста подряд
-            while i < n and CHECKBOX_RE.match(lines[i]):
-                chunk.append(lines[i])
-                i += 1
-            push("checklist", chunk, checked)
             continue
 
         if TABLE_ROW_RE.match(line):

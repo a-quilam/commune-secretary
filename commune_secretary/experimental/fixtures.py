@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-from commune_secretary.yougile.snapshots import SnapshotStore
-
 COL_TRANSFER = "b0927c01-5104-48c3-ae93-46cfb1bdfe60"
 COL_NEWQ = "04f52f1b-3569-4bf6-aaab-6b3d6cd963ed"
 COL_DONE = "d5526f90-f4ee-4f0f-ab8e-7a9d58984643"
@@ -17,7 +15,6 @@ ST_ASSIGNEE = "067b1910-403f-481f-84a5-2bcc1438ca4d"
 
 def synthetic_meeting_snapshot() -> dict:
     """Синтетический снимок собрания: полный контур данных без сети."""
-    store = SnapshotStore(":memory:") if False else None
     payload = {
         "schema_version": "1.0",
         "adapter_version": "0.2.0-alpha1",

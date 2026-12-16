@@ -79,7 +79,7 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
         if not line:
             # пустая строка: шапка продолжается, пока не встречена содержательная
             # часть после уже собранных полей (заголовок дежурных пунктов и т.п.)
-            rest = [l.strip() for l in lines[i + 1 :] if l.strip()]
+            rest = [x.strip() for x in lines[i + 1 :] if x.strip()]
             if rest and _norm_label(rest[0].split(":")[0]) not in known_labels:
                 header_ended = True
                 break
@@ -131,10 +131,7 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
 
     header.unknown_blocks = unknown
 
-    if not header_ended:
-        remaining = ""
-    else:
-        remaining = "\n".join(lines[consumed:])
+    remaining = "" if not header_ended else "\n".join(lines[consumed:])
     return header, remaining
 
 

@@ -4,18 +4,26 @@
 данные, маркировка происхождения (real/synthetic), полнота, ошибки, контрольная
 сумма содержимого. Запись атомарная; предыдущие снимки не перезаписываются.
 Секреты запрещены (тесты проверяют отсутствие токенов).
+
+Время — только через инжектируемый now_provider/SystemClock (правило clock.py),
+поэтому повторная обработка исторического снимка не зависит от текущих часов
+(ТЗ §11.3).
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from commune_secretary.clock import SystemClock
 
 SNAPSHOT_SCHEMA_VERSION = "1.0"
 ADAPTER_VERSION = "0.2.0-alpha1"
@@ -48,11 +56,18 @@ def content_sha256(payload: Any) -> str:
 
 
 class SnapshotStore:
-    """Сохранение и загрузка снимков (ТЗ §11.2–11.3)."""
+    """Сохранение и загрузка снимков (ТЗ §11.2–11.3).
 
-    def __init__(self, directory: str | Path):
+    now_provider — инжектируемое время (правило clock.py); по умолчанию
+    передаётся извне. Для записи в реальном времени вызывающий передаёт
+    SystemClock-подобный провайдер.
+    """
+
+    def __init__(self, directory: str | Path, now_provider: Callable[[], datetime] | None = None):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
+        # инжектируемое время; по умолчанию — SystemClock проекта (правило clock.py)
+        self._now = now_provider or (lambda: SystemClock().now())
 
     def build_snapshot(
         self,
@@ -76,7 +91,7 @@ class SnapshotStore:
         source_kind — обязательная маркировка происхождения (ТЗ §11.1):
         real_yougile | normalized_real | reconstructed_fixture | synthetic.
         """
-        created = created_at or datetime.now(tz=UTC)
+        created = created_at or self._now()
         content = {
             "schema_version": SNAPSHOT_SCHEMA_VERSION,
             "adapter_version": ADAPTER_VERSION,
@@ -103,14 +118,19 @@ class SnapshotStore:
 
         Имя: <дата>_<UTC-время>_<счётчик>.json. Если снимок с той же
         контрольной суммой уже существует, возвращается существующий файл
-        (повторная запись не создаёт дубликат).
+        (повторная запись не создаёт дубликат). Отсутствующая контрольная
+        сумма вычисляется при записи.
         """
-        digest = snapshot.get("content_sha256") or ""
+        if not snapshot.get("content_sha256"):
+            content = {k: v for k, v in snapshot.items() if k != "content_sha256"}
+            snapshot = dict(snapshot)
+            snapshot["content_sha256"] = content_sha256(content)
+        digest = snapshot["content_sha256"]
         existing = self.find_by_checksum(digest)
         if existing is not None:
             return existing
 
-        stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%S")
+        stamp = self._now().strftime("%Y%m%dT%H%M%S")
         base = (meeting_date or snapshot.get("meeting", {}).get("date") or "unknown").replace("-", "")
         seq = 1
         while True:
@@ -126,10 +146,8 @@ class SnapshotStore:
                 os.fsync(f.fileno())
             os.replace(tmp, path)  # атомарная замена
         except BaseException:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp)
-            except OSError:
-                pass
             raise
         os.chmod(path, 0o600)  # локальные исследовательские файлы — ограниченный доступ
         return path

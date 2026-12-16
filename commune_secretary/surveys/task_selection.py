@@ -12,11 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from commune_secretary.yougile.config import (
-    COL_DISCUSSED,
     COL_FREE_TASKS,
     COL_IN_WORK,
-    COL_NEW_QUESTIONS,
-    COL_TRANSFER,
     COL_WAITING,
     YouGileConfig,
 )
@@ -44,7 +41,6 @@ class TaskSelector:
     def select(self, tasks: list[Task]) -> SelectionResult:
         out = SelectionResult()
         for t in tasks:
-            reasons: list[str] = []
             # исходные фильтры (ТЗ §25.1)
             if t.completed is True:
                 out.excluded.append(self._ex(t, "completed=true"))
@@ -59,9 +55,7 @@ class TaskSelector:
             has_sticker_assignee = bool(t.sticker_value(STICKER_ASSIGNEE))
             has_standard = bool(t.assignee_user_ids)
 
-            if t.column_id == COL_IN_WORK:
-                ok = True
-            elif t.column_id == COL_WAITING:
+            if t.column_id == COL_IN_WORK or t.column_id == COL_WAITING:
                 ok = True
             elif t.column_id == COL_FREE_TASKS:
                 # «Свободные задачи» — только при явно указанном ответственном

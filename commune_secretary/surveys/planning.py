@@ -8,8 +8,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from commune_secretary.yougile.config import YouGileConfig
 from commune_secretary.yougile.models import Task
 
@@ -90,7 +88,6 @@ class SurveyPlanner:
     @staticmethod
     def draft_for_person(person: PersonRef, items: list[SurveyPlanItem], plan: SurveyPlan) -> str:
         """Черновик одного начального сообщения со всеми задачами."""
-        name = person.member_display_name or person.raw_name or "участник"
         lines = [
             "Подготовка к собранию",
             "",

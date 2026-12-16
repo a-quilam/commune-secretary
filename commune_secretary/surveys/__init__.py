@@ -9,13 +9,13 @@ from commune_secretary.surveys.identity import AssigneeSource, PersonRef
 from commune_secretary.surveys.models import (
     AnswerState,
     DeliveryState,
+    RecipientStatus,
     Response,
     SurveyPlan,
     SurveyPlanItem,
     SurveySummary,
 )
 from commune_secretary.surveys.planning import SurveyPlanner
-from commune_secretary.surveys.models import RecipientStatus
 from commune_secretary.surveys.summary import SummaryBuilder
 from commune_secretary.surveys.task_selection import TaskSelector
 

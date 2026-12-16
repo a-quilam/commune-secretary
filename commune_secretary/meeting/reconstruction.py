@@ -11,10 +11,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from commune_secretary.yougile.config import COL_DONE, COL_FREE_TASKS, COL_IN_WORK, COL_NEW_QUESTIONS, COL_TRANSFER, COL_WAITING, YouGileConfig
+from commune_secretary.yougile.config import (
+    COL_FREE_TASKS,
+    COL_IN_WORK,
+    COL_NEW_QUESTIONS,
+    COL_TRANSFER,
+    COL_WAITING,
+    YouGileConfig,
+)
 from commune_secretary.yougile.models import BoardEvent, EventType, Task
 
-from .models import Membership, QuestionOrigin, TaskCard, Timeline
+from .models import TaskCard, Timeline
 
 # Кандидатские колонки перед собранием (ТЗ §17.1 п.1; ТЗ §18.1)
 CANDIDATE_COLUMNS_BEFORE = {
@@ -69,21 +76,13 @@ class Reconstruction:
             return False
         if self.interval_start is not None and ts < self.interval_start:
             return False
-        if self.interval_end is not None and ts > self.interval_end:
-            return False
-        return True
+        return not (self.interval_end is not None and ts > self.interval_end)
 
     def _after_end_before_collection(self, ts: datetime | None) -> bool:
         """Поздние изменения: между окончанием и технической границей (ТЗ §15.5)."""
-        if ts is None:
+        if ts is None or self.inp.end is None or ts <= self.inp.end:
             return False
-        if self.inp.end is None:
-            return False
-        if ts <= self.inp.end:
-            return False
-        if self.inp.collection_boundary is None or ts > self.inp.collection_boundary:
-            return False
-        return True
+        return not (self.inp.collection_boundary is None or ts > self.inp.collection_boundary)
 
     # ==== История карточки ====
 
@@ -153,7 +152,12 @@ class Reconstruction:
         return None
 
     def _column_before(self, start: datetime, task_uuid: str, full_history: list[BoardEvent]) -> str | None:
-        """Колонка непосредственно перед началом собрания."""
+        """Колонка непосредственно перед началом собрания.
+
+        Прямое воспроизведение от последнего предшествующего перемещения;
+        если предшествующих перемещений нет — обратное воспроизведение от
+        первого известного последующего перемещения (ТЗ §16.4).
+        """
         prior = [
             e
             for e in full_history
@@ -162,25 +166,16 @@ class Reconstruction:
         if prior:
             prior.sort(key=BoardEvent.sort_key)
             return prior[-1].new_column_id
-        # без предшествующих перемещений: создание до собрания без истории колонок
-        created = [
+        # без предшествующих перемещений: обратное воспроизведение от первого
+        # последующего перемещения (previous_column_id = колонка до собрания)
+        later = [
             e
             for e in full_history
-            if e.event_type is EventType.TASK_CREATED and e.timestamp is not None
+            if e.timestamp is not None and e.timestamp >= start and e.previous_column_id
         ]
-        if created:
-            # создание до собрания: колонка создания неизвестна из событий;
-            # обратное воспроизведение от первого последующего перемещения
-            later = [
-                e
-                for e in full_history
-                if e.timestamp is not None
-                and e.timestamp >= start
-                and e.previous_column_id
-            ]
-            if later:
-                later.sort(key=BoardEvent.sort_key)
-                return later[0].previous_column_id
+        if later:
+            later.sort(key=BoardEvent.sort_key)
+            return later[0].previous_column_id
         return None
 
     # ==== Множество кандидатов (ТЗ §17.1) ====

@@ -20,13 +20,15 @@ MCP_FEASIBILITY_REPORT.md):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import uuid as uuid_mod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any
 
 from .config import YouGileConfig
 from .errors import (
@@ -36,7 +38,7 @@ from .errors import (
     SchemaMismatchError,
     SourceError,
 )
-from .models import BoardEvent, EventType, MeetingPage, StickerDefinition, Task
+from .models import MeetingPage, StickerDefinition, Task
 from .source import (
     BaseSource,
     Result,
@@ -148,7 +150,7 @@ class MCPSource(BaseSource):
         self.state = MCPSessionState()
 
     @classmethod
-    def from_env(cls, env: dict | None = None, **kwargs: Any) -> "MCPSource":
+    def from_env(cls, env: dict | None = None, **kwargs: Any) -> MCPSource:
         e = env if env is not None else os.environ
         return cls(lambda: e.get("YOUGILE_MCP_TOKEN"), **kwargs)
 
@@ -207,10 +209,8 @@ class MCPSource(BaseSource):
                 "clientInfo": {"name": "horsec-experimental-core", "version": "0.2.0-alpha1"},
             },
         )
-        try:
-            self._rpc("notifications/initialized")
-        except SourceError:
-            pass  # уведомление может не требовать ответа
+        with contextlib.suppress(SourceError):
+            self._rpc("notifications/initialized")  # уведомление может не требовать ответа
         self.state.initialized = True
         try:
             tools = self._rpc("tools/list", {})

@@ -22,7 +22,12 @@ from commune_secretary.meeting.models import (
     TimeBoundaries,
     Timeline,
 )
-from commune_secretary.meeting.protocol import CORE_ALGORITHM_VERSION, BuildInput, BuildOutput, MeetingBuilder
+from commune_secretary.meeting.protocol import (
+    CORE_ALGORITHM_VERSION,
+    BuildInput,
+    BuildOutput,
+    MeetingBuilder,
+)
 
 __all__ = [
     "CORE_ALGORITHM_VERSION",

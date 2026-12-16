@@ -18,16 +18,13 @@ from .duties import parse_duty_blocks
 from .header import parse_header
 from .models import (
     Completeness,
-    MeetingHeader,
     MeetingModel,
     ProtocolDoc,
     Question,
-    TaskCard,
     TimeBoundaries,
-    Timeline,
 )
 from .reconstruction import Reconstruction, ReconstructionInput
-from .timeline import build_boundaries, find_meeting_page
+from .timeline import build_boundaries
 
 CORE_ALGORITHM_VERSION = "0.2.0-alpha1"
 
@@ -136,6 +133,33 @@ class MeetingBuilder:
             tl = recon.timeline_for(uid)
             cc = classifier.classify(card, tl, reasons, inp.task_histories)
             classified_all.append(cc)
+
+            # ТЗ §17.4/§23.3–23.5: карточка, созданная и удалённая в ходе одного
+            # собрания, не включается автоматически как полноценный вопрос —
+            # сохраняется в диагностическом наборе без выдуманной причины.
+            deleted_during = any(
+                ev.event_type is EventType.TASK_DELETED
+                and recon._during_meeting(ev.timestamp)
+                for ev in tl.all_events_during
+            )
+            created_during_flag = any(
+                ev.event_type is EventType.TASK_CREATED
+                and recon._during_meeting(ev.timestamp)
+                for ev in tl.all_events_during
+            )
+            if deleted_during and created_during_flag:
+                excluded.append(
+                    {
+                        "task_uuid": uid,
+                        "public_id": card.public_id,
+                        "title": card.title,
+                        "membership": "excluded",
+                        "reasons": ["TASK_DELETED: card created and deleted during meeting interval"],
+                        "diagnostics": ["TASK_DELETED"],
+                        "classification": cc.classification_reasons,
+                    }
+                )
+                continue
 
             if cc.membership.value == "excluded" or cc.section is None:
                 # неоднозначные не исчезают: остаются в отчёте (ТЗ §18.6)
@@ -268,12 +292,19 @@ def _order_key(q: Question, histories: dict[str, list[BoardEvent]]) -> tuple:
 def _assess_completeness(
     diags: SourceDiagnostics, boundaries: TimeBoundaries, inp: BuildInput
 ) -> Completeness:
-    """Техническая полнота vs достоверность реконструкции раздельно (ТЗ §21.4)."""
+    """Техническая полнота vs достоверность реконструкции раздельно (ТЗ §21.4).
+
+    Неизвестное время окончания — значимая неопределённость реконструкции
+    (интервал опирается на техническую границу) -> partial даже при чистой
+    технической полноте получения данных.
+    """
     if not inp.board_events:
         diags.add("TASK_HISTORY_INCOMPLETE", "no board events in input", entity="reconstruction")
     has_start = boundaries.start is not None
     if not has_start:
         return Completeness.PARTIAL  # неизвестное начало — ограниченная реконструкция
+    if boundaries.end is None:
+        return Completeness.PARTIAL  # неизвестный конец — черновик полезен, полноты нет
     if diags.has_errors():
         return Completeness.PARTIAL
     return Completeness.COMPLETE

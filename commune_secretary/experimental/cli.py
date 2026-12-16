@@ -12,12 +12,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
 
-from commune_secretary.meeting.protocol import BuildInput, MeetingBuilder
-from commune_secretary.meeting.rendering import render_markdown, render_rich_json, render_strict_text
 from commune_secretary.meeting.diagnostics import build_diagnostics_json, build_diagnostics_markdown
+from commune_secretary.meeting.protocol import BuildInput, MeetingBuilder
+from commune_secretary.meeting.rendering import (
+    render_markdown,
+    render_rich_json,
+    render_strict_text,
+)
 from commune_secretary.yougile.config import YouGileConfig
 from commune_secretary.yougile.mcp_source import MCP_ENDPOINT_DEFAULT, MCPSource
 from commune_secretary.yougile.snapshot_source import SnapshotSource
@@ -263,12 +266,15 @@ def cmd_plan_surveys(args: argparse.Namespace) -> int:
         print("choose exactly one source: --mcp | --snapshot <file> | --synthetic")
         return EXIT_VALIDATION
     try:
-        from commune_secretary.surveys.planning import SurveyPlanner
-        from commune_secretary.surveys.identity import IdentityResolver
         from commune_secretary.experimental.fixtures import synthetic_roster
+        from commune_secretary.surveys.identity import IdentityResolver
+        from commune_secretary.surveys.planning import SurveyPlanner
 
         roster = synthetic_roster() if args.synthetic else []
+        from commune_secretary.clock import SystemClock
+
         planner = SurveyPlanner(resolver=IdentityResolver(roster))
+        cycle = _meeting_date(args) or SystemClock().moscow_now().date().isoformat()
         if isinstance(src, MCPSource):
             src.initialize()
             tasks = list(src.list_open_tasks().items)
@@ -276,7 +282,7 @@ def cmd_plan_surveys(args: argparse.Namespace) -> int:
         else:
             tasks = list(src.list_open_tasks().items)
             origin = getattr(src, "source_kind", "synthetic")
-        plan, sel = planner.build_plan(tasks, cycle_id=f"c-{_meeting_date(args) or datetime.now(tz=UTC).date()}")
+        plan, sel = planner.build_plan(tasks, cycle_id=f"c-{cycle}")
         outdir = Path(args.out) if args.out else Path("surveys")
         outdir.mkdir(parents=True, exist_ok=True)
         payload = {

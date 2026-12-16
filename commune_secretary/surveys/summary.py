@@ -92,7 +92,11 @@ class SummaryBuilder:
             actuals = [
                 actual
                 for pkey in person_keys
-                if (actual := self._actual_response(matched.get((pkey, item.task_uuid), []), plan.version))
+                if (
+                    actual := self._actual_response(
+                        matched.get((pkey, item.task_uuid), []), plan.version
+                    )
+                )
                 is not None
             ]
             conflict = self._conflict(actuals, item.task_uuid)
@@ -120,9 +124,7 @@ class SummaryBuilder:
         return s
 
     @staticmethod
-    def _actual_response(
-        responses: list[Response], plan_version: int | None
-    ) -> Response | None:
+    def _actual_response(responses: list[Response], plan_version: int | None) -> Response | None:
         """Актуальный ответ человека: последняя fresh-версия (§19).
 
         Superseded (заменённые) и stale (чужая plan_version) версии

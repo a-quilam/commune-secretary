@@ -55,6 +55,7 @@ def _safe_err(e: BaseException) -> str:
         text = pat.sub(lambda m: f"{m.group(1)}[REDACTED]", text)
     return text
 
+
 # Секретный файл окружения (ТЗ §6.2–6.3): разбирается как данные (KEY=VALUE),
 # без shell; переменные процесса имеют приоритет. Путь фиксируется для тестов.
 _YOUGILE_ENV_FILE = Path.home() / ".config" / "horsec" / "yougile.env"

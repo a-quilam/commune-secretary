@@ -415,9 +415,7 @@ def test_partially_answered_task_only_part_of_tasks():
         _t("u2", COL_IN_WORK, title="B", stickers={SA: "Илья"}),
     ]
     plan, _ = pl.build_plan(tasks, cycle_id="c")
-    ilja = next(
-        p for i in plan.items for p in i.assignees if p.raw_name == "Илья"
-    )
+    ilja = next(p for i in plan.items for p in i.assignees if p.raw_name == "Илья")
     # Ответ только на одну из двух задач.
     responses = [Response("u1", ilja, AnswerState.ANSWERED, "сделано")]
     s = SummaryBuilder().build(plan, responses)
@@ -493,9 +491,7 @@ def test_response_matched_by_identity_not_object():
     pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
     tasks = [_t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})]
     plan, _ = pl.build_plan(tasks, cycle_id="c")
-    same_person = PersonRef(
-        raw_name="Илья", member_tg_id=111, member_display_name="Илья"
-    )
+    same_person = PersonRef(raw_name="Илья", member_tg_id=111, member_display_name="Илья")
     s = SummaryBuilder().build(plan, [Response("u1", same_person, AnswerState.ANSWERED)])
     row = s.rows[0]
     assert row["state"] == "answered"

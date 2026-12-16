@@ -166,7 +166,12 @@ class PagedTransport(FakeTransport):
                     "tasks": [{"id": "t1", "title": "A-dup"}, {"id": "t2", "title": "B"}],
                     "nextCursor": None,
                 }
-            return 200, {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}}, {}, ""
+            return (
+                200,
+                {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}},
+                {},
+                "",
+            )
         return super().post(url, payload, headers, timeout)
 
 

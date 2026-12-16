@@ -79,12 +79,12 @@ def test_env_file_parses_quoted_values_and_ignores_bad_keys(tmp_path: Path):
     [A-Za-z_][A-Za-z0-9_]* отбрасываются; комментарии игнорируются (§6.2)."""
     p = _write_env_file(
         tmp_path,
-        '# ком\n\n'
+        "# ком\n\n"
         'YOUGILE_MCP_TOKEN="tok 123"\n'
         "SINGLE='v a'\n"
-        '1BAD=x\n'
-        'export 2ALSO_BAD=y\n'
-        'BAD-NAME=z\n',
+        "1BAD=x\n"
+        "export 2ALSO_BAD=y\n"
+        "BAD-NAME=z\n",
     )
     assert cli._parse_env_file(p) == {
         "YOUGILE_MCP_TOKEN": "tok 123",

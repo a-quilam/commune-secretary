@@ -84,7 +84,9 @@ def _decision_lines(q) -> list[str]:
             lines.append(f"Предыдущее решение ({d.recorded_date}): {d.text}")
         elif d.belongs_to == "current":
             if is_candidate:
-                lines.append(f"Кандидат записанного решения (дословно, статус не доказан): {d.text}")
+                lines.append(
+                    f"Кандидат записанного решения (дословно, статус не доказан): {d.text}"
+                )
             else:
                 lines.append(f"Решение: {d.text}")
         elif d.belongs_to == "unknown":

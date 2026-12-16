@@ -222,9 +222,7 @@ class MCPSource(BaseSource):
                 status == 404
                 or (
                     err is not None
-                    and (
-                        str(err.get("message") or "").lower().startswith("session not found")
-                    )
+                    and (str(err.get("message") or "").lower().startswith("session not found"))
                 )
             )
         )

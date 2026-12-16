@@ -213,7 +213,9 @@ class MeetingBuilder:
         section_rank = {s.value: i for i, s in enumerate(SECTION_ORDER)}
         questions.sort(
             key=lambda q: (
-                section_rank.get(q.section.value, len(section_rank)) if q.section else len(section_rank),
+                section_rank.get(q.section.value, len(section_rank))
+                if q.section
+                else len(section_rank),
                 q.order_key,
             )
         )

@@ -56,11 +56,19 @@ class IdentityResolver:
     несопоставленными, опросы формируются как черновики (ТЗ §26.4).
     """
 
-    def __init__(self, roster=None, aliases: Mapping[str, str] | None = None):
+    def __init__(
+        self,
+        roster=None,
+        aliases: Mapping[str, str] | None = None,
+        yougile_user_map: Mapping[str, int] | None = None,
+    ):
         # roster: последовательность участников либо Mapping tg_id -> member
         self.roster: list = self._flatten(roster)
         # aliases: нормализованное имя -> tg_user_id (явно настроенные)
         self.aliases = {normalize_name(k): v for k, v in (aliases or {}).items()}
+        # карта yougile_user_id -> tg_user_id (п.3 §25.3, внешние данные;
+        # заполняется из OWNER_ACTIONS.md экспорта, по умолчанию пуста)
+        self.yougile_user_map: dict[str, object] = dict(yougile_user_map or {})
 
     @staticmethod
     def _flatten(roster) -> list:
@@ -117,8 +125,12 @@ class IdentityResolver:
     def resolve_task(self, task: Task) -> AssigneeSource:
         """Собрать свидетельства назначения задачи (ТЗ §25.3).
 
-        Стикер и assignedUserIds не смешиваются: собираются раздельно;
-        конфликт — оба набора сохраняются + диагностика.
+        Стикер и assignedUserIds не смешиваются: собираются раздельно.
+        П.3 §25.3: если наборы однозначно соответствуют — объединяются
+        (конфликта нет); соответствие проверяется через карту
+        yougile_user_id -> tg_user_id (внешние данные, см. OWNER_ACTIONS.md).
+        Без карты любое совместное присутствие — конфликт с сохранением
+        обоих наборов (честная неполнота, не выдумка).
         """
         src = AssigneeSource()
         sticker = task.sticker_value(ASSIGNEE_STICKER)
@@ -127,14 +139,42 @@ class IdentityResolver:
         src.assigned_user_ids = list(task.assignee_user_ids)
 
         if src.sticker_names and src.assigned_user_ids:
-            # сопоставим ли наборы: имена через реестр к tg id? user ids YouGile
-            # не обязаны совпадать с tg id; конфликт фиксируем структурно.
-            # Совпадение подтверждается только при однозначном соответствии,
-            # которое на этом этапе не может быть установлено без карты
-            # yougile_user -> участник; поэтому фиксируем оба набора.
-            src.conflict = True
-            src.conflict_detail = "both sticker and assignedUserIds present; equivalence requires yougile-user mapping"
+            merged = self._try_merge_evidence(src)
+            if not merged:
+                src.conflict = True
+                src.conflict_detail = (
+                    "both sticker and assignedUserIds present; equivalence requires "
+                    "yougile-user mapping (OWNER_ACTIONS.md)"
+                )
         return src
+
+    def _try_merge_evidence(self, src: AssigneeSource) -> bool:
+        """П.3 §25.3: однозначное соответствие наборов — объединить.
+
+        Условия (все обязательны): карта yougile_user_id -> tg_user_id задана;
+        каждое имя стикера резолвится ровно в одного участника; каждый
+        yougile_user_id есть в карте; множества tg_user_id совпадают.
+        """
+        if not self.yougile_user_map:
+            return False
+        member_ids_from_sticker: set = set()
+        for name in src.sticker_names:
+            ref = self.resolve(name)
+            if ref.member_tg_id is None:
+                return False  # неоднозначное/нерегистрированное имя — не однозначно
+            member_ids_from_sticker.add(ref.member_tg_id)
+        member_ids_from_uids: set = set()
+        for uid in src.assigned_user_ids:
+            tid = self.yougile_user_map.get(uid)
+            if tid is None:
+                return False  # uid вне карты — соответствие не установлено
+            member_ids_from_uids.add(tid)
+        if member_ids_from_sticker == member_ids_from_uids:
+            src.conflict = False
+            src.conflict_detail = "sticker and assignedUserIds match via yougile-user map (merged)"
+            return True
+        src.conflict_detail = "sticker and assignedUserIds present and DO NOT match via yougile-user map"
+        return False
 
 
 def collect_assignees(

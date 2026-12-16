@@ -58,16 +58,14 @@ class TaskSelector:
             has_standard = bool(t.assignee_user_ids)
 
             if t.column_id == COL_IN_WORK or t.column_id == COL_WAITING:
-                ok = True
+                pass  # опрашиваемая колонка
             elif t.column_id == COL_FREE_TASKS:
                 # «Свободные задачи» — только при явно указанном ответственном
-                if has_sticker_assignee or has_standard:
-                    ok = True
-                else:
+                if not (has_sticker_assignee or has_standard):
                     out.excluded.append(self._ex(t, "free task without explicit assignee"))
                     continue
+            # «Перенос»/«Новые вопросы»/«Обсуждено»/прочие: не включаются
             else:
-                # «Перенос»/«Новые вопросы»/«Обсуждено»/прочие: не включаются
                 out.excluded.append(self._ex(t, f"column {t.column_id} not polled"))
                 if has_sticker_assignee or has_standard:
                     # явно назначенные в нетипичной колонке — диагностика (ТЗ §25.1)
@@ -81,15 +79,6 @@ class TaskSelector:
                     )
                 continue
 
-            # конфликт колонка/выполненность сохраняется с диагностикой (ТЗ §8.5)
-            if t.completed is True and ok:
-                out.diagnostics.append(
-                    {
-                        "code": "TASK_STATE_CONFLICT",
-                        "message": "completed flag with polled column",
-                        "entity_id": t.public_id or t.uuid,
-                    }
-                )
             out.selected.append(t)
         # стабильная сортировка: человекочитаемый ID, затем uuid
         out.selected.sort(key=lambda t: (t.public_id or "", t.uuid))

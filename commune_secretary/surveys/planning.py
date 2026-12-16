@@ -111,16 +111,21 @@ class SurveyPlanner:
     def build_drafts(self, plan: SurveyPlan) -> dict[str, str]:
         """Черновики по группам получателей (ТЗ §27.1).
 
-        Ключ группы: member_display_name или raw_name. Отдельно возвращаются
-        группы с неподтверждёнными получателями — они не готовы к отправке
-        (ТЗ §26.4).
+        Ключ группы — устойчивая идентичность человека (§27.3, как в
+        assignment_key): member_tg_id, затем raw_name, затем yougile-кандидаты.
+        Отображаемое имя влияет только на текст черновика, не на группировку:
+        один человек со стикером «Лёша» и display_name «Алексей» получает один
+        черновик. Отдельно возвращаются группы с неподтверждёнными
+        получателями — они не готовы к отправке (ТЗ §26.4).
         """
         drafts: dict[str, str] = {}
         by_person: dict[str, tuple[PersonRef, list[SurveyPlanItem]]] = {}
         for item in plan.items:
             for person in item.assignees:
                 key = (
-                    person.member_display_name or person.raw_name or f"yougile:{person.candidates}"
+                    str(person.member_tg_id)
+                    if person.member_tg_id
+                    else (person.raw_name or f"yougile:{sorted(person.candidates)}")
                 )
                 if key not in by_person:
                     by_person[key] = (person, [])
@@ -131,13 +136,17 @@ class SurveyPlanner:
 
     @staticmethod
     def confirmed_recipients(plan: SurveyPlan) -> dict[str, PersonRef]:
-        """Только подтверждённые получатели (ТЗ §26.1)."""
+        """Только подтверждённые получатели (ТЗ §26.1), ключ — идентичность."""
         out: dict[str, PersonRef] = {}
         for item in plan.items:
             for person in item.assignees:
                 if person.status is RecipientStatus.RESOLVED:
-                    key = person.member_display_name or person.raw_name or ""
-                    out.setdefault(str(key), person)
+                    key = (
+                        str(person.member_tg_id)
+                        if person.member_tg_id
+                        else (person.raw_name or f"yougile:{sorted(person.candidates)}")
+                    )
+                    out.setdefault(key, person)
         return out
 
     @staticmethod

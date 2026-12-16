@@ -201,6 +201,22 @@ class MeetingModel:
                 return q
         return None
 
+    def __post_init__(self) -> None:
+        """Инвариант §21: разделы в каноническом порядке (старые → перенесённые
+        → новые). Порядок — свойство модели, не рендера: любой потребитель
+        (диагностика, экспорт) получает канон. Стабильно по order_key внутри
+        раздела."""
+        from .rendering import SECTION_ORDER  # локальный импорт: избегаем цикла
+
+        rank = {s: i for i, s in enumerate(SECTION_ORDER)}
+        unknown = len(rank)
+        self.questions.sort(
+            key=lambda q: (
+                rank.get(q.section, unknown) if q.section is not None else unknown,
+                q.order_key,
+            )
+        )
+
 
 @dataclass
 class ProtocolDoc:

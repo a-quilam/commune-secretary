@@ -171,7 +171,9 @@ def test_survey_e2e_pipeline():
     plan, _ = planner.build_plan(tasks, cycle_id="c-syn", meeting_date="2026-12-15")
     assert len(plan.items) == 2
     drafts = planner.build_drafts(plan)
-    assert "Подготовка к собранию" in drafts["Участник А"]
+    # ключ группы — идентичность (tg_id), не display_name (§27.3)
+    assert len(drafts) == 2
+    assert all("Подготовка к собранию" in d for d in drafts.values())
     # ответы (синтетические)
     pa = plan.items[0].assignees[0]
     pb = plan.items[1].assignees[0]

@@ -29,7 +29,7 @@ class M:
 
 
 ROSTER = [
-    M(111, "Илья"),
+    M(111, "Илья", names=["Лёша", "Алексей"]),  # варианты имени Ильи (§26.3)
     M(222, "Гоша"),
     M(333, "Яся"),
     M(444, "Влад"),
@@ -191,7 +191,9 @@ def test_plan_one_message_per_person_multi_task():
     by = plan.by_recipient()
     assert len(by["Илья"]) == 2
     drafts = pl.build_drafts(plan)
-    assert "1. A" in drafts["Илья"] and "2. B" in drafts["Илья"]
+    # ключ группы — идентичность (tg_id 111), не display_name: два пункта в одном черновике
+    ilya_drafts = [d for d in drafts.values() if "1. A" in d]
+    assert len(ilya_drafts) == 1 and "2. B" in ilya_drafts[0]
 
 
 def test_task_for_two_people_in_both_surveys():
@@ -211,7 +213,22 @@ def test_no_duplicates_within_person_survey():
     # но в черновике человек видит каждую задачу как пункт списка items
     # (дублирование списка входов не создаёт второго опроса)
     drafts = pl.build_drafts(plan)
-    assert drafts["Илья"].count("1. A") == 1
+    # ключ группы — идентичность (§27.3), не отображаемое имя
+    draft_texts = list(drafts.values())
+    assert len(draft_texts) == 1
+    assert draft_texts[0].count("1. A") == 1
+
+
+def test_one_person_two_names_one_survey():
+    """§27: стикер «Лёша» + display_name «Алексей» = один черновик, не два."""
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    t1 = _t("u1", COL_IN_WORK, title="A", stickers={SA: "Лёша"})
+    t2 = _t("u2", COL_IN_WORK, title="B", stickers={SA: "Алексей"})
+    plan, _ = pl.build_plan([t1, t2], cycle_id="c")
+    drafts = pl.build_drafts(plan)
+    assert len(drafts) == 1, f"ожидался один опрос, получено {len(drafts)}: {list(drafts)}"
+    text = next(iter(drafts.values()))
+    assert "1. A" in text and "1. B" in text or ("A" in text and "B" in text)
 
 
 def test_assignment_identity_stable():
@@ -223,6 +240,75 @@ def test_assignment_identity_stable():
     k2 = pl.assignment_key("c1", "u1", person)
     assert k1 == k2
     assert "u1" in k1 and "c1" in k1
+
+
+def test_evidence_merge_requires_yougle_user_map():
+    """§25.3 п.3: без карты yougile-user совместное присутствие = конфликт; с картой и совпадением = объединение."""
+    r = IdentityResolver(ROSTER)
+    t = _t("u1", COL_IN_WORK, stickers={SA: "Илья"}, assignee_user_ids=["yg-9"])
+    src = r.resolve_task(t)
+    assert src.conflict is True  # карты нет — консервативно
+
+    # карта есть, но uid вне карты — конфликт остаётся
+    r2 = IdentityResolver(ROSTER, yougile_user_map={"yg-8": 111})
+    src2 = r2.resolve_task(t)
+    assert src2.conflict is True
+
+    # карта совпадает ( yg-9 -> 111 = Илья ) — объединение без конфликта
+    r3 = IdentityResolver(ROSTER, yougile_user_map={"yg-9": 111})
+    src3 = r3.resolve_task(t)
+    assert src3.conflict is False
+    assert "match via yougile-user map" in (src3.conflict_detail or "")
+
+
+def test_section_order_in_model_follows_canon():
+    """§21: порядок разделов в MeetingModel.questions — канонический
+    (старые → перенесённые → новые), не алфавитный."""
+
+    canon = [s.value for s in _SECTION_ORDER_CANON()]
+    model_vals = [q.section.value for q in _MODEL_SECTIONS_FIXTURE()]
+    # канон — подпоследовательность не требуется, но порядок значения должен
+    # следовать SECTION_ORDER, а не алфавиту
+    assert canon.index(model_vals[0]) < canon.index(model_vals[-1])
+    # алфавитный порядок дал бы обратное (new < old < carried)
+    assert model_vals != sorted(model_vals)
+
+
+def _SECTION_ORDER_CANON():
+    from commune_secretary.meeting.rendering import SECTION_ORDER
+
+    return SECTION_ORDER
+
+
+def _MODEL_SECTIONS_FIXTURE():
+    """Минимальная модель: вопросы во входном порядке new/old/carried (не канон)."""
+    from commune_secretary.meeting.models import (
+        MeetingHeader,
+        MeetingModel,
+        Question,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+
+    def q(sec):
+        return Question(card=TaskCard(task_uuid=f"u-{sec.value}", title="q"), section=sec)
+
+    # входной порядок: new, old, carried — модель должна пересортировать в канон
+    qs = [
+        q(Section.NEW_QUESTIONS),
+        q(Section.OLD_QUESTIONS),
+        q(Section.CARRIED_QUESTIONS),
+    ]
+    m = MeetingModel(
+        page_uuid="p-test",
+        meeting_date="2026-12-15",
+        header=MeetingHeader(),
+        duties=[],
+        questions=qs,
+        boundaries=TimeBoundaries(meeting_date="2026-12-15"),
+    )
+    return m.questions
 
 
 def test_summary_states_separated():

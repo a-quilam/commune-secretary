@@ -111,7 +111,7 @@ def test_sticker_plus_splitter_and_case():
     names = [p.raw_name for p in persons if p.raw_name]
     assert names == ["Илья", "ГОША"]
     statuses = {p.raw_name: p.status for p in persons if p.raw_name}
-    assert statuses["Иlya".replace("lya", "лья")] if False else statuses["Илья"].value == "resolved"
+    assert statuses["Илья"].value == "resolved"
     assert statuses["ГОША"].value == "resolved"
 
 
@@ -148,8 +148,9 @@ def test_unknown_and_ambiguous():
     # normalize_name("Саша Б") != "Саша", поэтому точного совпадения у второго нет:
     # «Саша» матчится только по первому участнику. Проверяем точное поведение.
     amb = r.resolve("Саша")
-    # только один участник имеет имя, нормализующееся в «саша»
-    assert amb.status.value == "resolved" or amb.status.value == "ambiguous_person"
+    # только один участник имеет имя, нормализующееся в «саша» — точное
+    # совпадение, статус resolved (у «Саша Б» нормализованное имя иное)
+    assert amb.status.value == "resolved"
     # двое с одинаковым display_name -> неоднозначность
     r2 = IdentityResolver([M(1, "Саша"), M(2, "Саша")])
     assert r2.resolve("Саша").status.value == "ambiguous_person"
@@ -228,7 +229,9 @@ def test_one_person_two_names_one_survey():
     drafts = pl.build_drafts(plan)
     assert len(drafts) == 1, f"ожидался один опрос, получено {len(drafts)}: {list(drafts)}"
     text = next(iter(drafts.values()))
-    assert "1. A" in text and "1. B" in text or ("A" in text and "B" in text)
+    # оба поручения попали в единственный черновик (группа по tg 111), нумерация сквозная
+    assert "1. A" in text
+    assert "2. B" in text
 
 
 def test_assignment_identity_stable():
@@ -326,9 +329,11 @@ def test_summary_states_separated():
         Response("u2", yasya, AnswerState.PARTIALLY_ANSWERED),
     ]
     s = SummaryBuilder().build(plan, responses)
-    assert "RNDM" in ",".join(s.answered) or s.answered
-    assert s.partially
-    assert s.not_polled  # Аля pending — не опрошена
+    # точные корзины: u1 ответил, u2 частично, Аля (pending) не опрошена
+    assert s.answered == ["u1"]
+    assert s.partially == ["u2"]
+    assert s.not_polled == ["u3"]
+    assert s.no_response == []
     text = render_summary_text(s)
     assert "Не удалось опросить" in text
 
@@ -512,3 +517,146 @@ def test_not_delivered_row_for_dm_unavailable():
     # причина — в строке: несопоставленное имя с not_registered
     assert s.not_polled == ["u1"] and s.no_response == []
     assert row["assignee"] == "БезТГ"
+
+
+# ==== Регрессионные тесты по независимой ревизии 16.12.2026 (S-блок) ====
+
+
+def _two_names_plan(sticker_value):
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    t = _t("u1", COL_IN_WORK, title="A", stickers={SA: sticker_value})
+    plan, _ = pl.build_plan([t], cycle_id="c")
+    return plan
+
+
+def test_same_person_two_refs_one_row_no_double_count():
+    """S1 (ревизия 16.12): стикер «Илья + Лёша» — оба имени → tg 111 (алиасы
+    одного участника, §26.3). Два PersonRef, один человек → ОДНА строка;
+    ответ учитывается один раз (ранее: answered == ['u1', 'u1'] — двойной счёт)."""
+    plan = _two_names_plan("Илья + Лёша")
+    assignees = plan.items[0].assignees
+    assert [p.raw_name for p in assignees] == ["Илья", "Лёша"]
+    assert assignees[0].member_tg_id == assignees[1].member_tg_id == 111  # предусловие S1
+    s = SummaryBuilder().build(
+        plan, [Response("u1", assignees[1], AnswerState.ANSWERED, None, plan.version)]
+    )
+    rows = [r for r in s.rows if r["task_uuid"] == "u1"]
+    assert len(rows) == 1  # один человек = одна строка (S1)
+    assert s.answered == ["u1"] and s.answered.count("u1") == 1  # без двойного счёта
+    assert rows[0]["state"] == "answered"
+
+
+def test_stranger_response_not_attributed_to_unmatched_row():
+    """S3 (ревизия 16.12): план «БезТГ» (not_registered, tg None); ответ
+    чужого PersonRef с tg None не приписывается этой строке — попадает в
+    unknown_responses (reason=unknown_person), строка остаётся без ответа."""
+    plan = _two_names_plan("БезТГ")
+    assert plan.items[0].assignees[0].status.value == "not_registered"
+    stranger = PersonRef(raw_name="СовсемДругой", member_tg_id=None)
+    s = SummaryBuilder().build(
+        plan, [Response("u1", stranger, AnswerState.ANSWERED, "чужой ответ", plan.version)]
+    )
+    row = s.rows[0]
+    assert row["state"] is None  # ревизия S3: ранее чужой ответ приписывался строке
+    assert row["comment"] is None
+    # not_registered → not_polled (семантика корзин §28; подтверждено тестом :518)
+    assert s.answered == [] and s.not_polled == ["u1"] and s.no_response == []
+    assert len(s.unknown_responses) == 1
+    assert s.unknown_responses[0]["reason"] == "unknown_person"
+    assert s.unknown_responses[0]["person"] == "СовсемДругой"
+
+
+def test_unmatched_tg_none_people_do_not_share_key():
+    """S2 (ревизия 16.12): два нерезолвленных исполнителя (tg None) —
+    отдельные идентичности: ответ одного не приписывается другому,
+    not_polled без дублей."""
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    t = _t("u1", COL_IN_WORK, title="A", stickers={SA: "Незнакомец1 + Незнакомец2"})
+    plan, _ = pl.build_plan([t], cycle_id="c")
+    n1, n2 = plan.items[0].assignees[0], plan.items[0].assignees[1]
+    assert n1.member_tg_id is None and n2.member_tg_id is None  # предусловие S2
+    assert n1.raw_name != n2.raw_name
+    s = SummaryBuilder().build(plan, [])
+    rows = [r for r in s.rows if r["task_uuid"] == "u1"]
+    assert len(rows) == 2  # два разных человека — две строки
+    assert s.not_polled.count("u1") == 1  # карточка одна; дубль «u1,u1» — дефект S2
+    # ответ «Незнакомец1» не виден «Незнакомец2» (разные name-ключи)
+    s2 = SummaryBuilder().build(
+        plan, [Response("u1", n1, AnswerState.ANSWERED, None, plan.version)]
+    )
+    by_name = {r["assignee"]: r for r in s2.rows if r["task_uuid"] == "u1"}
+    assert by_name["Незнакомец1"]["state"] == "answered"
+    assert by_name["Незнакомец2"]["state"] is None
+
+
+def test_conflict_ignores_superseded_and_stale():
+    """S4/S5 (ревизия 16.12): конфликт источников — только по актуальным
+    ответам: superseded («изменил ответ») и stale (чужая plan_version)
+    ложных противоречий не создают."""
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    t = _t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})
+    plan, _ = pl.build_plan([t], cycle_id="c")
+    ilja = plan.items[0].assignees[0]
+    # участник изменил ответ: старая версия superseded, обе без комментария
+    responses = [
+        Response("u1", ilja, AnswerState.PARTIALLY_ANSWERED, None, plan.version),
+        Response("u1", ilja, AnswerState.ANSWERED, None, plan.version),
+    ]
+    s = SummaryBuilder().build(plan, responses)
+    row = s.rows[0]
+    assert row["state"] == "answered"  # актуален последний
+    assert row["conflict"] is False  # ревизия S4/S5: superseded давал ложный конфликт
+    # stale-ответ (другая версия плана) тоже не конфликтует
+    s2 = SummaryBuilder().build(
+        plan, [Response("u1", ilja, AnswerState.PARTIALLY_ANSWERED, None, plan.version + 1)]
+    )
+    assert s2.rows[0]["conflict"] is False
+
+
+def test_conflict_real_disagreement_detected():
+    """Обратная сторона S4/S5: настоящий конфликт двух разных соисполнителей
+    (Илья tg 111, Гоша tg 222) без комментариев — обнаруживается; с
+    комментарием — не противоречие (§19/§28.2)."""
+    plan = _two_names_plan("Илья + Гоша")
+    ilja, gosha = plan.items[0].assignees[0], plan.items[0].assignees[1]
+    assert ilja.member_tg_id != gosha.member_tg_id  # два разных человека
+    s = SummaryBuilder().build(
+        plan,
+        [
+            Response("u1", ilja, AnswerState.ANSWERED, None, plan.version),
+            Response("u1", gosha, AnswerState.PARTIALLY_ANSWERED, None, plan.version),
+        ],
+    )
+    assert s.rows[0]["conflict"] is True
+    # с пояснениями — не противоречие (документированная семантика §19/§28.2)
+    s2 = SummaryBuilder().build(
+        plan,
+        [
+            Response("u1", ilja, AnswerState.ANSWERED, "готово", plan.version),
+            Response("u1", gosha, AnswerState.PARTIALLY_ANSWERED, "в работе", plan.version),
+        ],
+    )
+    assert s2.rows[0]["conflict"] is False
+
+
+def test_render_dedup_by_identity_not_name():
+    """S7 (ревизия 16.12): дедупликация текста сводки — по идентичности
+    (person_key), а не по отображаемому имени: строки одного человека на
+    разных карточках не сливаются, дубликат item не дублирует текст."""
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    t1 = _t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})
+    t2 = _t("u2", COL_WAITING, title="B", stickers={SA: "Илья"})
+    plan, _ = pl.build_plan([t1, t2], cycle_id="c")
+    ilja_u1 = plan.items[0].assignees[0]
+    ilja_u2 = plan.items[1].assignees[0]
+    assert ilja_u1.member_tg_id == ilja_u2.member_tg_id  # один человек, две карточки
+    s = SummaryBuilder().build(
+        plan,
+        [
+            Response("u1", ilja_u1, AnswerState.ANSWERED, None, plan.version),
+            Response("u2", ilja_u2, AnswerState.ANSWERED, None, plan.version),
+        ],
+    )
+    text = render_summary_text(s)
+    assert text.count("Ответственный: Илья") == 2  # обе карточки видны раздельно (S7)
+    assert s.answered == ["u1", "u2"]

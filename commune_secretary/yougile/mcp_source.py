@@ -1,0 +1,355 @@
+"""MCPSource — источник реальных данных YouGile через MCP (ТЗ §9, §10).
+
+Подтверждённый транспортный контракт (исследование 16.12.2026, см.
+MCP_FEASIBILITY_REPORT.md):
+
+- эндпоинт: https://yougile.com/data/ai/mcp (Streamable HTTP);
+- авторизация: Authorization: Bearer <token>; без токена HTTP 401,
+  JSON-RPC ошибка -32001 «Missing authorization token»;
+- OAuth: issuer https://yougile.com, authorization_endpoint
+  /data/oauth/authorize, token_endpoint /data/oauth/token, PKCE S256,
+  scopes read / read-write; Bearer-альтернатива для клиентов без OAuth:
+  токен из «My profile → AI assistants (MCP)» в YOUGILE_MCP_TOKEN;
+- вычислительный handshake MCP (initialize → tools/list → tools/call)
+  выполняется без LLM и без браузера.
+
+Токен берётся из окружения/переданного провайдера и никогда не логируется и
+не попадает в снимки. Реальные вызовы выполняются только при наличии токена
+владельцем; класс пригоден для read-only проверок (ТЗ §6.2).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import uuid as uuid_mod
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Callable
+
+from .config import YouGileConfig
+from .errors import (
+    AuthRequiredError,
+    ItemUnavailableError,
+    PermissionDeniedError,
+    SchemaMismatchError,
+    SourceError,
+)
+from .models import BoardEvent, EventType, MeetingPage, StickerDefinition, Task
+from .source import (
+    BaseSource,
+    Result,
+    RetryPolicy,
+    classify_http_error,
+    normalize_event,
+    normalize_task,
+)
+
+MCP_ENDPOINT_DEFAULT = "https://yougile.com/data/ai/mcp"
+PROTOCOL_VERSION = "2025-06-18"
+
+# HTTP-транспорт (инжектируется; по умолчанию urllib stdlib — без новых зависимостей)
+
+
+@dataclass
+class MCPSessionState:
+    """Состояние MCP-сессии (session id выдаёт сервер в заголовке)."""
+
+    session_id: str | None = None
+    initialized: bool = False
+    tools: dict[str, dict] = field(default_factory=dict)  # name -> tool schema
+
+
+def _post_json(url: str, payload: dict, headers: dict, timeout: float) -> tuple[int, dict, dict, str]:
+    """POST JSON, вернуть (status, parsed_body, response_headers, text).
+
+    Поддерживает ответы application/json и text/event-stream (MCP Streamable
+    HTTP: JSON-RPC-ответ может быть обёрнут в SSE-кадр `data: {...}`).
+    """
+    import urllib.error
+    import urllib.request
+
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    for k, v in headers.items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - URL фикс. конфигурацией
+            status = resp.status
+            rheaders = {k.lower(): v for k, v in resp.headers.items()}
+            text = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        status = e.code
+        rheaders = {k.lower(): v for k, v in e.headers.items()}
+        text = e.read().decode("utf-8", errors="replace")
+    ct = rheaders.get("content-type", "")
+    body: dict = {}
+    if "text/event-stream" in ct:
+        m = re.search(r"^data:\s*(\{.*\})\s*$", text, re.MULTILINE)
+        if m:
+            body = json.loads(m.group(1))
+    elif text.strip():
+        try:
+            body = json.loads(text)
+        except json.JSONDecodeError:
+            body = {}
+    return status, body, rheaders, text
+
+
+class _UrllibTransport:
+    """Минимальный HTTP-транспорт на stdlib (нет новых зависимостей, ТЗ §34)."""
+
+    def post(self, url: str, payload: dict, headers: dict, timeout: float) -> tuple[int, dict, dict, str]:
+        return _post_json(url, payload, headers, timeout)
+
+
+class MCPSource(BaseSource):
+    """Источник реальных данных через MCP Streamable HTTP.
+
+    Использование (вне изолированного ns, при наличии токена):
+
+        src = MCPSource.from_env()   # YOUGILE_MCP_TOKEN
+        src.initialize()
+        result = src.list_open_tasks()
+
+    Все операции read-only. Токен не логируется и не попадает в Result.
+    """
+
+    # Документированные имена инструментов могут иметь префикс сервера —
+    # обнаруживаются по фактической схеме (ТЗ §9.2).
+    TOOL_CANDIDATES = {
+        "get_project_tree": ("get_project_tree", "project_tree", "yougile_get_project_tree"),
+        "kb_list_pages": ("kb_list_pages", "list_kb_pages", "yougile_kb_list_pages"),
+        "kb_get_page": ("kb_get_page", "get_kb_page", "yougile_kb_get_page"),
+        "get_event_history": ("get_event_history", "list_events", "yougile_get_event_history"),
+        "get_task_history": ("get_task_history", "task_history", "yougile_get_task_history"),
+        "get_task_data": ("get_task_data", "get_task", "yougile_get_task_data"),
+        "search_tasks": ("search_tasks", "list_tasks", "yougile_search_tasks"),
+        "list_stickers": ("list_stickers", "string_stickers", "yougile_list_stickers"),
+    }
+
+    def __init__(
+        self,
+        token_provider: Callable[[], str | None],
+        *,
+        endpoint: str = MCP_ENDPOINT_DEFAULT,
+        config: YouGileConfig | None = None,
+        timeout: float = 30.0,
+        transport: Any = None,
+        retry: RetryPolicy | None = None,
+    ):
+        super().__init__(retry)
+        self._token_provider = token_provider
+        self.endpoint = endpoint
+        self.config = config or YouGileConfig()
+        self.timeout = timeout
+        self.transport = transport or _UrllibTransport()
+        self.state = MCPSessionState()
+
+    @classmethod
+    def from_env(cls, env: dict | None = None, **kwargs: Any) -> "MCPSource":
+        e = env if env is not None else os.environ
+        return cls(lambda: e.get("YOUGILE_MCP_TOKEN"), **kwargs)
+
+    # ==== MCP handshake ====
+
+    def _headers(self) -> dict:
+        token = self._token_provider()
+        if not token:
+            raise AuthRequiredError(
+                "YOUGILE MCP token is not available (set YOUGILE_MCP_TOKEN or authorize via OAuth)"
+            )
+        h = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {token}",
+            "MCP-Protocol-Version": PROTOCOL_VERSION,
+        }
+        if self.state.session_id:
+            h["Mcp-Session-Id"] = self.state.session_id
+        return h
+
+    def _rpc(self, method: str, params: dict | None = None) -> dict:
+        """JSON-RPC вызов; переносит JSON-RPC/HTTP ошибки в иерархию SourceError."""
+        payload = {"jsonrpc": "2.0", "id": str(uuid_mod.uuid4()), "method": method, "params": params or {}}
+        status, body, headers, _text = self.transport.post(
+            self.endpoint, payload, self._headers(), self.timeout
+        )
+        sid = headers.get("mcp-session-id")
+        if sid:
+            self.state.session_id = sid
+        if status in (401, 403, 429) or status >= 500:
+            raise classify_http_error(status, None, headers.get("retry-after"))
+        if status >= 400:
+            raise SourceError(f"MCP endpoint returned HTTP {status}")
+        err = body.get("error") if isinstance(body, dict) else None
+        if err:
+            code = err.get("code")
+            msg = str(err.get("message") or "mcp error")
+            if code == -32001 or "auth" in msg.lower() and "token" in msg.lower():
+                raise AuthRequiredError(msg)
+            if code == -32000 and "not allowed" in msg.lower():
+                raise PermissionDeniedError(msg)
+            raise SourceError(f"MCP error {code}: {msg}")
+        result = body.get("result") if isinstance(body, dict) else None
+        if result is None:
+            raise SchemaMismatchError("MCP response has no result field")
+        return result
+
+    def initialize(self) -> dict:
+        """MCP initialize + уведомление; собирает фактический список инструментов."""
+        result = self._rpc(
+            "initialize",
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "horsec-experimental-core", "version": "0.2.0-alpha1"},
+            },
+        )
+        try:
+            self._rpc("notifications/initialized")
+        except SourceError:
+            pass  # уведомление может не требовать ответа
+        self.state.initialized = True
+        try:
+            tools = self._rpc("tools/list", {})
+            for t in tools.get("tools", []):
+                self.state.tools[str(t.get("name"))] = t
+        except SourceError:
+            pass
+        return result
+
+    def _tool_name(self, logical: str) -> str:
+        """Найти фактическое имя инструмента (возможен префикс, ТЗ §9.2)."""
+        if not self.state.tools:
+            return logical
+        candidates = self.TOOL_CANDIDATES.get(logical, (logical,))
+        for cand in candidates:
+            if cand in self.state.tools:
+                return cand
+        for name in self.state.tools:
+            if name.endswith(logical):
+                return name
+        raise SourceError(f"MCP tool for {logical!r} not found in tools/list")
+
+    def call_tool(self, logical: str, arguments: dict) -> dict:
+        """Вызов инструмента с ретраями; возвращает распакованный контент."""
+        name = self._tool_name(logical)
+        result = self._with_retry(lambda: self._rpc("tools/call", {"name": name, "arguments": arguments}))
+        content = result.get("content") or []
+        texts = []
+        for c in content:
+            if isinstance(c, dict) and c.get("type") == "text":
+                texts.append(str(c.get("text") or ""))
+        joined = "\n".join(texts).strip()
+        if not joined:
+            return {"_raw": result, "structuredContent": result.get("structuredContent") or {}}
+        try:
+            parsed = json.loads(joined)
+            if isinstance(parsed, dict):
+                parsed.setdefault("structuredContent", result.get("structuredContent") or {})
+                return parsed
+            return {"value": parsed, "structuredContent": result.get("structuredContent") or {}}
+        except json.JSONDecodeError:
+            return {"text": joined, "structuredContent": result.get("structuredContent") or {}}
+
+    # ==== Реализация контракта YouGileSource ====
+
+    def get_project_structure(self) -> dict:
+        return self.call_tool("get_project_tree", {"id": None, "cursor": None, "projectState": "active"})
+
+    def list_meeting_pages(self) -> Result:
+        data = self.call_tool("kb_list_pages", {"boardId": self.config.header_board_uuid})
+        pages = []
+        for raw in data.get("pages") or data.get("items") or []:
+            pages.append(
+                MeetingPage(
+                    page_uuid=str(raw.get("id") or ""),
+                    title=raw.get("title"),
+                    created_at=_parse_ts(raw.get("createdAt")),
+                    updated_at=_parse_ts(raw.get("updatedAt")),
+                    raw=raw,
+                )
+            )
+        return Result(items=pages, raw_pages=[data])
+
+    def get_meeting_page(self, page_uuid: str) -> MeetingPage:
+        try:
+            data = self.call_tool("kb_get_page", {"pageId": page_uuid, "boardId": self.config.header_board_uuid})
+        except SourceError as e:
+            raise ItemUnavailableError(f"meeting page {page_uuid} unavailable", item_id=page_uuid) from e
+        raw = data.get("page") or data
+        return MeetingPage(
+            page_uuid=str(raw.get("id") or page_uuid),
+            title=raw.get("title"),
+            content_markdown=raw.get("content") if isinstance(raw.get("content"), str) else _md_from_blocks(raw),
+            raw=raw,
+        )
+
+    def get_board_events(
+        self, board_uuid: str, since: datetime | None = None, until: datetime | None = None
+    ) -> Result:
+        args: dict[str, Any] = {"boardId": board_uuid}
+        if since is not None:
+            args["since"] = since.isoformat()
+        if until is not None:
+            args["until"] = until.isoformat()
+        data = self.call_tool("get_event_history", args)
+        events = data.get("events") or data.get("items") or []
+        norm = [normalize_event(e, source_name="mcp") for e in events]
+        return Result(items=norm, raw_pages=[data])
+
+    def get_task_history(self, task_uuid: str) -> Result:
+        try:
+            data = self.call_tool("get_task_history", {"taskId": task_uuid})
+        except SourceError as e:
+            raise ItemUnavailableError(f"task history {task_uuid} unavailable", item_id=task_uuid) from e
+        events = data.get("events") or data.get("items") or []
+        norm = [normalize_event(e, source_name="mcp") for e in events]
+        return Result(items=norm, raw_pages=[data])
+
+    def get_task(self, task_uuid: str) -> Task:
+        try:
+            data = self.call_tool("get_task_data", {"taskId": task_uuid})
+        except SourceError as e:
+            raise ItemUnavailableError(f"task {task_uuid} unavailable", item_id=task_uuid) from e
+        raw = data.get("task") or data
+        return normalize_task(raw, source_name="mcp")
+
+    def list_open_tasks(self) -> Result:
+        data = self.call_tool("search_tasks", {"boardId": self.config.tasks_board_uuid})
+        tasks = []
+        for raw in data.get("tasks") or data.get("items") or []:
+            tasks.append(normalize_task(raw, source_name="mcp"))
+        return Result(items=tasks, raw_pages=[data])
+
+    def list_stickers(self) -> Result:
+        data = self.call_tool("list_stickers", {})
+        out = []
+        for raw in data.get("stickers") or data.get("items") or []:
+            out.append(
+                StickerDefinition(
+                    uuid=str(raw.get("id") or ""),
+                    title=str(raw.get("title") or ""),
+                    values=tuple(str(v.get("title") or v) for v in raw.get("states") or raw.get("values") or []),
+                )
+            )
+        return Result(items=out, raw_pages=[data])
+
+
+def _parse_ts(v: Any) -> datetime | None:
+    if not v:
+        return None
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _md_from_blocks(raw: dict) -> str | None:
+    """Достать markdown из страниц базы знаний YouGile (block-модель)."""
+    for key in ("contentMarkdown", "markdown", "text"):
+        if isinstance(raw.get(key), str):
+            return raw[key]
+    return None

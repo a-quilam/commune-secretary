@@ -336,7 +336,9 @@ class MCPSource(BaseSource):
         if not complete:
             page_errors.append(
                 PaginationIncompleteError(
-                    f"{logical}: pagination did not complete", pages_read=len(raw_pages), last_cursor=cursor
+                    f"{logical}: pagination did not complete",
+                    pages_read=len(raw_pages),
+                    last_cursor=cursor,
                 )
             )
         return Result(items=items, complete=False, errors=page_errors, raw_pages=raw_pages)

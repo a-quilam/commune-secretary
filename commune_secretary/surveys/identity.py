@@ -173,7 +173,9 @@ class IdentityResolver:
             src.conflict = False
             src.conflict_detail = "sticker and assignedUserIds match via yougile-user map (merged)"
             return True
-        src.conflict_detail = "sticker and assignedUserIds present and DO NOT match via yougile-user map"
+        src.conflict_detail = (
+            "sticker and assignedUserIds present and DO NOT match via yougile-user map"
+        )
         return False
 
 

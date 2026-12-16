@@ -63,9 +63,7 @@ class SummaryBuilder:
         for item in plan.items:
             # Конфликт источников: совместные исполнители дали разные ответы
             # без комментариев — противоречие не сливается (§19/§28.2).
-            task_keys = [
-                (p.member_tg_id, item.task_uuid) for p in item.assignees
-            ]
+            task_keys = [(p.member_tg_id, item.task_uuid) for p in item.assignees]
             task_responses = [r for k in task_keys for r in matched.get(k, [])]
             conflict = self._conflict(task_responses, item.task_uuid)
             for key in task_keys:
@@ -87,9 +85,7 @@ class SummaryBuilder:
                 s.unknown_responses.append(entry)
         return s
 
-    def _apply_responses(
-        self, plan: SurveyPlan, row: dict, responses: list[Response]
-    ) -> None:
+    def _apply_responses(self, plan: SurveyPlan, row: dict, responses: list[Response]) -> None:
         """Актуальный ответ — последний по порядку получения; заменённые
         версии и устаревшие plan_version фиксируются в диагностике (§19)."""
         mine = list(responses)

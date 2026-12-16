@@ -217,7 +217,9 @@ class BaseSource:
                     and e.retry_after
                     and self.retry.respect_retry_after
                 ):
-                    delay = max(delay, e.retry_after)
+                    # Retry-After уважается, но ограничен max_delay политики:
+                    # иначе сервер с Retry-After: 3600 усыпит CLI на час (§10.3).
+                    delay = min(max(delay, e.retry_after), self.retry.max_delay)
                 self.retry.sleep(delay)
             except Exception:
                 raise

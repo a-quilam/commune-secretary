@@ -12,6 +12,7 @@ from commune_secretary.yougile.errors import (
     SourceUnavailableError,
 )
 from commune_secretary.yougile.source import (
+    BaseSource,
     CursorDamaged,
     RetryPolicy,
     classify_http_error,
@@ -168,3 +169,45 @@ def test_parse_cursor_int_damaged():
         parse_cursor_int("not-a-number")
     assert parse_cursor_int(None) is None
     assert parse_cursor_int("7") == 7
+
+
+def test_retry_after_is_capped_by_max_delay():
+    """§10.3/M2: Retry-After уважается, но не может усыпить дольше max_delay.
+
+    Регрессия: раньше `delay = max(delay, e.retry_after)` без верхней границы —
+    сервер с Retry-After: 3600 усыплял CLI на час.
+    """
+    sleeps: list[float] = []
+
+    def op() -> int:
+        raise RateLimitedError("source returned 429", retry_after=3600.0)
+
+    policy = RetryPolicy(max_attempts=3, base_delay=0.5, max_delay=8.0, sleep=sleeps.append)
+    with pytest.raises(RateLimitedError):
+        policy_retry = _RetryLoop(policy)
+        policy_retry.run(op)
+    assert sleeps == [8.0, 8.0]  # кап: не 3600
+
+
+def test_retry_after_respected_below_max_delay():
+    """Retry-After меньше max_delay используется как есть."""
+    sleeps: list[float] = []
+
+    def op() -> int:
+        raise RateLimitedError("source returned 429", retry_after=3.0)
+
+    policy = RetryPolicy(max_attempts=2, base_delay=0.5, max_delay=8.0, sleep=sleeps.append)
+    loop = _RetryLoop(policy)
+    with pytest.raises(RateLimitedError):
+        loop.run(op)
+    assert sleeps == [3.0]
+
+
+class _RetryLoop:
+    """Минимальный вызов BaseSource._with_retry без подкласса источника."""
+
+    def __init__(self, policy: RetryPolicy):
+        self._src = BaseSource(retry=policy)
+
+    def run(self, op):
+        return self._src._with_retry(op)

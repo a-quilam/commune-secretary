@@ -10,6 +10,9 @@ import pytest
 
 from commune_secretary.yougile.errors import (
     AuthRequiredError,
+    RateLimitedError,
+    SchemaMismatchError,
+    SourceTimeoutError,
     SourceUnavailableError,
 )
 from commune_secretary.yougile.mcp_source import MCPSource
@@ -354,3 +357,133 @@ def test_pagination_follows_cursor_and_dedupes():
     assert res.complete is True
     # вторая страница запрошена с курсором c2
     assert t.page_requests[1].get("cursor") == "c2"
+
+
+# ---------------------------------------------------------------------------
+# §24: обработка реальных ошибок источника (не только исключение, но и
+# конечное состояние: временный сбой — ограниченный повтор, авторизация —
+# без повторов, неполный источник — без статуса полного успеха).
+# ---------------------------------------------------------------------------
+
+
+class _StaticTransport:
+    """Транспорт, возвращающий один и тот же ответ на любой вызов."""
+
+    def __init__(self, *, status=200, headers=None, text=""):
+        self.status = status
+        self.headers = headers or {}
+        self.text = text
+        self.calls = 0
+
+    def post(self, url, payload, headers, timeout):
+        self.calls += 1
+        return self.status, {}, self.headers, self.text
+
+
+class _TimeoutTransport:
+    def post(self, url, payload, headers, timeout):
+        raise TimeoutError("connection timed out")
+
+
+def test_http_429_maps_to_rate_limited_with_retry_after():
+    t = _StaticTransport(status=429, headers={"retry-after": "7"})
+    s = _src(t)
+    with pytest.raises(RateLimitedError) as ei:
+        s.initialize()
+    assert ei.value.retry_after == 7.0
+
+
+def test_http_429_retried_limited_on_tools_calls():
+    """429 — преходящая: на tools-вызовах повторяется ограниченно, с retry-after."""
+    t = _StaticTransport(status=429, headers={"retry-after": "0.0"})
+    s = MCPSource(
+        lambda: "tok",
+        transport=t,
+        retry=RetryPolicy(max_attempts=3, base_delay=0.0, sleep=lambda s: None),
+    )
+    with pytest.raises(RateLimitedError):
+        s.get_project_structure()  # tools-вызов через _with_retry
+    assert t.calls == 3  # ограниченный повтор, не бесконечный
+
+
+def test_http_500_transient_retried_then_raises_unavailable():
+    """503 — преходящая: повторяется на tools-вызовах (_with_retry)."""
+    t = _StaticTransport(status=503)
+    s = MCPSource(
+        lambda: "tok",
+        transport=t,
+        retry=RetryPolicy(max_attempts=2, base_delay=0.0, sleep=lambda s: None),
+    )
+    # initialize не ретраится (rpc-метод), поэтому сначала он падает один раз,
+    # а повторный tools-вызов (_with_retry) делает ограниченные попытки.
+    with pytest.raises(SourceUnavailableError):
+        s.initialize()
+    before = t.calls
+    with pytest.raises(SourceUnavailableError):
+        s.get_project_structure()
+    assert t.calls > before  # был выполнен повтор в _with_retry
+
+
+def test_network_timeout_maps_to_source_timeout():
+    t = _TimeoutTransport()
+    s = MCPSource(
+        lambda: "tok",
+        transport=t,
+        retry=RetryPolicy(max_attempts=1, sleep=lambda s: None),
+    )
+    with pytest.raises(SourceTimeoutError):
+        s.initialize()
+
+
+def test_auth_error_not_retried():
+    """Ошибка авторизации не вызывает бесконечные/повторные попытки (§24)."""
+    t = _StaticTransport(status=401)
+    s = MCPSource(
+        lambda: "tok",
+        transport=t,
+        retry=RetryPolicy(max_attempts=5, base_delay=0.0, sleep=lambda s: None),
+    )
+    with pytest.raises(AuthRequiredError):
+        s.initialize()
+    assert t.calls == 1  # один запрос, ни одного повтора
+
+
+def test_corrupted_json_response_maps_to_schema_error_not_empty_result():
+    """Повреждённый JSON не должен выглядеть как успешный пустой результат."""
+    t = _StaticTransport(status=200, text="{not valid json")
+    s = _src(t)
+    with pytest.raises(SchemaMismatchError):
+        s.initialize()
+
+
+def test_sse_frame_with_corrupted_json_inside_maps_to_schema_error():
+    t = _StaticTransport(
+        status=200,
+        headers={"content-type": "text/event-stream"},
+        text="data: {broken json\n",
+    )
+    s = _src(t)
+    with pytest.raises(SchemaMismatchError):
+        s.initialize()
+
+
+def test_expired_session_id_from_server_replaces_stale_one():
+    """Истечение сессии: сервер выдал новый Mcp-Session-Id — клиент его принимает."""
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    assert s.state.session_id == "s1"
+    # сервер «перевыпустил» сессию — новый sid в заголовке должен быть подхвачен
+
+    class RenewingTransport(FakeTransport):
+        def post(self, url, payload, headers, timeout):
+            status, body, rheaders, text = super().post(url, payload, headers, timeout)
+            return status, body, {**rheaders, "mcp-session-id": "s2"}, text
+
+    r = RenewingTransport()
+    r.status = t.status
+    r.auth = t.auth
+    r.tools = t.tools
+    s.transport = r
+    s.get_project_structure()
+    assert s.state.session_id == "s2"

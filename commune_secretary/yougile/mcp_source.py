@@ -37,6 +37,7 @@ from .errors import (
     PermissionDeniedError,
     SchemaMismatchError,
     SourceError,
+    SourceTimeoutError,
 )
 from .models import MeetingPage, StickerDefinition, Task
 from .source import (
@@ -87,6 +88,9 @@ def _post_json(
         status = e.code
         rheaders = {k.lower(): v for k, v in e.headers.items()}
         text = e.read().decode("utf-8", errors="replace")
+    except (TimeoutError, urllib.error.URLError) as e:
+        # §24: сетевой тайм-аут и недоступность сети — преходящая ошибка источника
+        raise SourceTimeoutError(f"source timed out or unreachable: {type(e).__name__}") from e
     ct = rheaders.get("content-type", "")
     body: dict = {}
     if "text/event-stream" in ct:
@@ -184,9 +188,14 @@ class MCPSource(BaseSource):
             "method": method,
             "params": params or {},
         }
-        status, body, headers, _text = self.transport.post(
-            self.endpoint, payload, self._headers(), self.timeout
-        )
+        try:
+            status, body, headers, _text = self.transport.post(
+                self.endpoint, payload, self._headers(), self.timeout
+            )
+        except TimeoutError as e:
+            # §24: сетевой тайм-аут у любого транспорта — преходящая ошибка источника
+            # (URLError конвертируется внутри _post_json)
+            raise SourceTimeoutError(f"source timed out: {type(e).__name__}") from e
         sid = headers.get("mcp-session-id")
         if sid:
             self.state.session_id = sid

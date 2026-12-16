@@ -116,3 +116,6 @@ class SurveySummary:
     partially: list[str] = field(default_factory=list)
     no_response: list[str] = field(default_factory=list)
     not_polled: list[str] = field(default_factory=list)  # не удалось опросить
+    # Ответы, не попавшие в строки плана: неизвестная карточка, неизвестное
+    # лицо, заменённая версия ответа (§19: ничего не теряется молча, §22).
+    unknown_responses: list[dict] = field(default_factory=list)

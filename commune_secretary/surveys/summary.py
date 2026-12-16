@@ -23,71 +23,124 @@ class SummaryBuilder:
 
     def build(self, plan: SurveyPlan, responses: list[Response]) -> SurveySummary:
         s = SurveySummary(cycle_id=plan.cycle_id, meeting_date=plan.meeting_date)
-        by_task: dict[str, list[Response]] = {}
-        for r in responses:
-            by_task.setdefault(r.task_uuid, []).append(r)
-
+        # Индекс строк по идентичности (tg_id) и карточке: два независимых
+        # PersonRef одного участника указывают на одну строку (§27.3).
+        row_index: dict[tuple[int | None, str], dict] = {}
         for item in plan.items:
             for person in item.assignees:
-                row = self._row_for(plan, item, person, by_task.get(item.task_uuid, []))
+                row = self._row_for(plan, item, person)
                 s.rows.append(row)
-                self._tally(s, item, person, row)
+                key = (person.member_tg_id, item.task_uuid)
+                row_index.setdefault(key, row)
 
-        # задачи плана без ответственных уже в excluded; здесь же фиксируем
-        # задания, у которых все исполнители несопоставлены
+        # Ответы распределяются по строкам плана; неучтённые — в диагностику.
+        matched: dict[tuple[int | None, str], list[Response]] = {}
+        for r in responses:
+            key = (r.person.member_tg_id, r.task_uuid)
+            if key in row_index:
+                matched.setdefault(key, []).append(r)
+            elif key[0] not in {k[0] for k in row_index}:
+                s.unknown_responses.append(
+                    {
+                        "reason": "unknown_person",
+                        "task_uuid": r.task_uuid,
+                        "person": r.person.raw_name,
+                        "state": r.state.value,
+                        "comment": r.comment,
+                    }
+                )
+            else:
+                s.unknown_responses.append(
+                    {
+                        "reason": "unknown_task",
+                        "task_uuid": r.task_uuid,
+                        "person": r.person.raw_name,
+                        "state": r.state.value,
+                        "comment": r.comment,
+                    }
+                )
+
         for item in plan.items:
-            if all(p.status is not RecipientStatus.RESOLVED for p in item.assignees):
+            # Конфликт источников: совместные исполнители дали разные ответы
+            # без комментариев — противоречие не сливается (§19/§28.2).
+            task_keys = [
+                (p.member_tg_id, item.task_uuid) for p in item.assignees
+            ]
+            task_responses = [r for k in task_keys for r in matched.get(k, [])]
+            conflict = self._conflict(task_responses, item.task_uuid)
+            for key in task_keys:
+                row = row_index[key]
+                self._apply_responses(plan, row, matched.get(key, []))
+                row["conflict"] = conflict
+                self._tally(s, item, row)
+
+        # задачи плана без ответственных уже в excluded; несопоставленные
+        # исполнители уже попали в not_polled через _tally — здесь только
+        # страховка для элемента вовсе без исполнителей
+        for item in plan.items:
+            if not item.assignees:
                 s.not_polled.append(item.public_id or item.task_uuid)
+        # заменённые версии ответов (§19 «изменил ответ») — из строк в общую
+        # диагностику сводки
+        for row in s.rows:
+            for entry in row.pop("_superseded", []):
+                s.unknown_responses.append(entry)
         return s
 
-    def _row_for(self, plan: SurveyPlan, item, person, responses: list[Response]) -> dict:
-        mine = [
-            r
-            for r in responses
-            if r.person.raw_name == person.raw_name and r.person.member_tg_id == person.member_tg_id
-        ]
+    def _apply_responses(
+        self, plan: SurveyPlan, row: dict, responses: list[Response]
+    ) -> None:
+        """Актуальный ответ — последний по порядку получения; заменённые
+        версии и устаревшие plan_version фиксируются в диагностике (§19)."""
+        mine = list(responses)
         fresh = [r for r in mine if r.plan_version == plan.version]
         stale = [r for r in mine if r.plan_version != plan.version]
         state = None
         comment = None
+        superseded: list[Response] = []
         if fresh:
-            states = {r.state for r in fresh}
-            if AnswerState.ANSWERED in states:
-                state = AnswerState.ANSWERED
-            elif len(fresh) == len(states) and states == {AnswerState.PARTIALLY_ANSWERED}:
-                state = AnswerState.PARTIALLY_ANSWERED
-            else:
-                state = (
-                    AnswerState.PARTIALLY_ANSWERED
-                    if AnswerState.PARTIALLY_ANSWERED in states
-                    else None
-                )
-            comments = [r.comment for r in fresh if r.comment]
-            comment = " | ".join(comments) if comments else None
+            actual = fresh[-1]  # участник изменил ответ: актуален последний
+            superseded = fresh[:-1]
+            state = actual.state
+            comment = actual.comment
         if stale:
             note = "устаревшая версия плана; ответ не учитывается"
             comment = (comment + " | " if comment else "") + note
+        for old in superseded:
+            row.setdefault("_superseded", []).append(
+                {
+                    "reason": "superseded",
+                    "state": old.state.value,
+                    "comment": old.comment,
+                }
+            )
+        row["state"] = state.value if state else None
+        row["comment"] = comment
+
+    def _row_for(self, plan, item, person) -> dict:
+        """Базовая строка плана: delivery отражает доставку, state — ответ
+        (заполняется отдельно из ответов, §19)."""
         return {
             "task_uuid": item.task_uuid,
             "public_id": item.public_id,
             "title": item.title,
             "assignee": person.member_display_name or person.raw_name,
             "assignee_status": person.status.value,
-            "delivery": self._delivery(person, state is not None),
-            "state": state.value if state else None,
-            "comment": comment,
+            "delivery": self._delivery(person, False),
+            "state": None,
+            "comment": None,
             "url": item.url,
-            "conflict": self._conflict(responses, item.task_uuid),
+            "conflict": False,
         }
 
     @staticmethod
     def _delivery(person, has_answer: bool) -> str:
+        # Состояние доставки описывает доставку опроса, а не наличие ответа:
+        # для допущенного получателя опрос считается доставленным; наличие
+        # ответа описывается отдельным полем state (§19 сводки).
+        del has_answer  # параметр оставлен для совместимости подписи
         if person.status is RecipientStatus.RESOLVED:
-            return (
-                DeliveryState.DELIVERED.value
-                if has_answer or has_answer is not None
-                else DeliveryState.DELIVERED.value
-            )
+            return DeliveryState.DELIVERED.value
         if person.status in (RecipientStatus.NOT_ADMITTED, RecipientStatus.DM_UNAVAILABLE):
             return DeliveryState.NOT_DELIVERED.value
         return DeliveryState.NOT_PLANNED.value
@@ -101,7 +154,7 @@ class SummaryBuilder:
                 states.add(r.state)
         return len(states) > 1
 
-    def _tally(self, s: SurveySummary, item, person, row: dict) -> None:
+    def _tally(self, s: SurveySummary, item, row: dict) -> None:
         pid = item.public_id or item.task_uuid
         if row["state"] == AnswerState.ANSWERED.value:
             s.answered.append(pid)

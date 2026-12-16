@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from commune_secretary.surveys.identity import IdentityResolver, split_assignees
-from commune_secretary.surveys.models import AnswerState, Response
+from commune_secretary.surveys.models import AnswerState, PersonRef, RecipientStatus, Response
 from commune_secretary.surveys.planning import SurveyPlanner
 from commune_secretary.surveys.summary import SummaryBuilder, render_summary_text
 from commune_secretary.yougile.config import (
@@ -370,3 +370,145 @@ def test_response_does_not_change_yougile():
     ilja = plan.items[0].assignees[0]
     SummaryBuilder().build(plan, [Response("u1", ilja, AnswerState.ANSWERED)])
     assert (t.completed, t.column_id, dict(t.stickers)) == before
+
+
+def test_delivered_regardless_of_answer_state():
+    """§19: доставка не смешивается с наличием ответа.
+
+    Опрос допущенному получателю считается доставленным и без ответа;
+    состояние ответа описывается отдельно. Дефект: мёртвый тернарник
+    в _delivery скрывал это правилом.
+    """
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    tasks = [
+        _t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"}),
+        _t("u2", COL_WAITING, title="B", stickers={SA: "Яся"}),
+    ]
+    plan, _ = pl.build_plan(tasks, cycle_id="c")
+    ilja = next(p for i in plan.items for p in i.assignees if p.raw_name == "Илья")
+    yasya = next(p for i in plan.items for p in i.assignees if p.raw_name == "Яся")
+    responses = [
+        Response("u1", ilja, AnswerState.ANSWERED, "всё ок"),
+        Response("u2", yasya, AnswerState.ANSWERED, plan_version=99),  # устаревший
+    ]
+    s = SummaryBuilder().build(plan, responses)
+    row_yes = next(r for r in s.rows if r["task_uuid"] == "u1")
+    row_no = next(r for r in s.rows if r["task_uuid"] == "u2")
+    # Доставлен в обоих случаях — независимо от наличия/свежести ответа.
+    assert row_yes["delivery"] == "delivered"
+    assert row_no["delivery"] == "delivered"
+    # Наличие ответа описывается отдельным полем state.
+    assert row_yes["state"] == "answered"
+    assert row_no["state"] is None
+
+
+def test_partially_answered_task_only_part_of_tasks():
+    """§19: участник ответил только по части задач — остальные без ответа."""
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    tasks = [
+        _t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"}),
+        _t("u2", COL_IN_WORK, title="B", stickers={SA: "Илья"}),
+    ]
+    plan, _ = pl.build_plan(tasks, cycle_id="c")
+    ilja = next(
+        p for i in plan.items for p in i.assignees if p.raw_name == "Илья"
+    )
+    # Ответ только на одну из двух задач.
+    responses = [Response("u1", ilja, AnswerState.ANSWERED, "сделано")]
+    s = SummaryBuilder().build(plan, responses)
+    row_u1 = next(r for r in s.rows if r["task_uuid"] == "u1")
+    row_u2 = next(r for r in s.rows if r["task_uuid"] == "u2")
+    assert row_u1["state"] == "answered"
+    assert row_u2["state"] is None
+    # Обе строки считаются доставленными (опрос один и тот же).
+    assert row_u1["delivery"] == "delivered"
+    assert row_u2["delivery"] == "delivered"
+
+
+def test_nobody_answered_all_no_response():
+    """§19: «никто не ответил» — строки доставлены, состояние пустое."""
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    tasks = [_t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})]
+    plan, _ = pl.build_plan(tasks, cycle_id="c")
+    s = SummaryBuilder().build(plan, [])
+    assert s.answered == [] and s.partially == []
+    assert s.no_response  # доставлен, но ответа нет — отдельная категория
+    assert s.not_polled == []
+
+
+def test_response_for_unknown_task_not_silently_dropped():
+    """§19: ответ на карточку вне плана не теряется молча (§22).
+
+    Такой ответ попадает в диагностику сводки; в строки плана он
+    не включается и на tally не влияет.
+    """
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    tasks = [_t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})]
+    plan, _ = pl.build_plan(tasks, cycle_id="c")
+    ilja = plan.items[0].assignees[0]
+    stranger = PersonRef(raw_name="Кто-то", status=RecipientStatus.UNKNOWN_PERSON)
+    responses = [
+        Response("ghost-task", ilja, AnswerState.ANSWERED, "не та карточка"),
+        Response("u1", stranger, AnswerState.ANSWERED, "чужой ответ"),
+        Response("u1", ilja, AnswerState.ANSWERED, "норм"),
+    ]
+    s = SummaryBuilder().build(plan, responses)
+    # строки плана не затронуты посторонними ответами
+    row = next(r for r in s.rows if r["task_uuid"] == "u1")
+    assert row["assignee"] == "Илья"
+    assert row["comment"] == "норм"
+    # посторонние ответы зафиксированы в диагностике, не потеряны
+    assert len(s.unknown_responses) == 2
+    kinds = {d["reason"] for d in s.unknown_responses}
+    assert kinds == {"unknown_task", "unknown_person"}
+
+
+def test_updated_response_last_wins():
+    """§19: участник изменил ответ — актуален последний, прежний в диагностике."""
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    tasks = [_t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})]
+    plan, _ = pl.build_plan(tasks, cycle_id="c")
+    ilja = plan.items[0].assignees[0]
+    responses = [
+        Response("u1", ilja, AnswerState.PARTIALLY_ANSWERED, "ещё работаю"),
+        Response("u1", ilja, AnswerState.ANSWERED, "готово"),
+    ]
+    s = SummaryBuilder().build(plan, responses)
+    row = s.rows[0]
+    assert row["state"] == "answered"
+    assert row["comment"] == "готово"
+    superseded = [d for d in s.unknown_responses if d["reason"] == "superseded"]
+    assert len(superseded) == 1 and superseded[0]["state"] == "partially_answered"
+
+
+def test_response_matched_by_identity_not_object():
+    """§27.3: ответы сопоставляются по устойчивой идентичности (tg_id), а не
+    по объекту PersonRef: два независимых PersonRef одного участника дают
+    одинаковый результат."""
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    tasks = [_t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})]
+    plan, _ = pl.build_plan(tasks, cycle_id="c")
+    same_person = PersonRef(
+        raw_name="Илья", member_tg_id=111, member_display_name="Илья"
+    )
+    s = SummaryBuilder().build(plan, [Response("u1", same_person, AnswerState.ANSWERED)])
+    row = s.rows[0]
+    assert row["state"] == "answered"
+    assert row["delivery"] == "delivered"
+
+
+def test_not_delivered_row_for_dm_unavailable():
+    """§19: получатель без сопоставленного Telegram — не опрошен, не «нет ответа»."""
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    tasks = [_t("u1", COL_IN_WORK, title="A", stickers={SA: "БезТГ"})]
+    plan, _ = pl.build_plan(tasks, cycle_id="c")
+    assert plan.items[0].assignees[0].status.value == "not_registered"
+    s = SummaryBuilder().build(plan, [])
+    row = s.rows[0]
+    assert row["delivery"] == "not_planned"
+    assert row["state"] is None
+    assert row["assignee_status"] == "not_registered"
+    # неопрошенная задача попадает в not_polled (не в no_response);
+    # причина — в строке: несопоставленное имя с not_registered
+    assert s.not_polled == ["u1"] and s.no_response == []
+    assert row["assignee"] == "БезТГ"

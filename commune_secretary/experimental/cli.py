@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import MutableMapping
 from pathlib import Path
 
 from commune_secretary.meeting.diagnostics import build_diagnostics_json, build_diagnostics_markdown
@@ -32,6 +33,38 @@ EXIT_NOT_FOUND = 3
 EXIT_VALIDATION = 4
 
 CORE_VERSION = "0.2.0-alpha1"
+
+# Секретный файл окружения (ТЗ §6.2–6.3): разбирается как данные (KEY=VALUE),
+# без shell; переменные процесса имеют приоритет. Путь фиксируется для тестов.
+_YOUGILE_ENV_FILE = Path.home() / ".config" / "horsec" / "yougile.env"
+
+
+def _parse_env_file(path: Path) -> dict:
+    """KEY=VALUE как данные; комментарии и пустые строки игнорируются (§6.2)."""
+    out: dict = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key:
+            out[key] = value.strip()
+    return out
+
+
+def _load_secret_env(env: dict | MutableMapping[str, str]) -> None:
+    """Дополняет env токеном из защищённого файла; процессное окружение
+    приоритетно; отсутствующий файл — тихий no-op (§6.2–6.3)."""
+    if not _YOUGILE_ENV_FILE.is_file():
+        return
+    try:
+        parsed = _parse_env_file(_YOUGILE_ENV_FILE)
+    except OSError:
+        return  # нечитаемый файл не должен ломать диагностику (§22)
+    for key, value in parsed.items():
+        if key not in env:
+            env[key] = value
 
 
 def _cfg(args: argparse.Namespace) -> YouGileConfig:
@@ -126,6 +159,31 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
         page = src.get_meeting_page(match.page.page_uuid)
         print(f"captured page {page.page_uuid}: {page.title}")
         print(f"content chars: {len(page.content_markdown or '')}")
+        # ТЗ §8.1/§23: capture-meeting сохраняет защищённый локальный снимок,
+        # а не только печатает страницу. MCP-only источник.
+        outdir = Path(args.out) if getattr(args, "out", None) else None
+        if outdir is not None:
+            store = SnapshotStore(outdir)
+            snapshot = store.build_snapshot(
+                source_kind="real_yougile",
+                meeting_date=date,
+                config_payload={"endpoint": MCP_ENDPOINT_DEFAULT},
+                meeting_page={
+                    "page_uuid": page.page_uuid,
+                    "title": page.title,
+                    "content_markdown": page.content_markdown,
+                },
+                board_events=[],
+                tasks={},
+                task_histories={},
+                sticker_definitions=[],
+                completeness={
+                    "notes": ["page-only snapshot: board_events/tasks require full capture run"]
+                },
+                errors=[],
+            )
+            path = store.save(snapshot, meeting_date=date)
+            print(f"snapshot saved: {path}")
         return EXIT_OK
     except Exception as e:  # noqa: BLE001
         print(f"capture failed: {e}")
@@ -277,6 +335,191 @@ def cmd_validate_snapshot(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_check_auth(args: argparse.Namespace) -> int:
+    """Проверка авторизации YouGile (ТЗ §23): без вывода секретов.
+
+    Проверяется только наличие и пригодность токена: initialize → tools/list.
+    Токен не выводится, в аргументы не передаётся (ТЗ §6.3).
+    """
+    token = (args.env.get("YOUGILE_MCP_TOKEN") or "").strip()
+    if not token:
+        print("AUTH_MISSING: YOUGILE_MCP_TOKEN is not set (see OWNER_ACTIONS.md)")
+        return EXIT_VALIDATION
+    src = MCPSource.from_env(args.env, endpoint=args.mcp_endpoint)
+    try:
+        src.initialize()
+    except Exception as e:  # noqa: BLE001
+        print(f"AUTH_FAILED: {type(e).__name__}: {e}")
+        return EXIT_SOURCE_ERROR
+    if not src.state.initialized:
+        print("AUTH_FAILED: initialize did not complete")
+        return EXIT_SOURCE_ERROR
+    print(f"AUTH_OK: initialized; tools discovered: {len(src.state.tools)}")
+    return EXIT_OK
+
+
+def cmd_list_tools(args: argparse.Namespace) -> int:
+    """Список фактических имён и схем MCP-инструментов (ТЗ §6.4 шаг 5)."""
+    src = MCPSource.from_env(args.env, endpoint=args.mcp_endpoint)
+    try:
+        src.initialize()
+    except Exception as e:  # noqa: BLE001
+        print(f"SOURCE_UNAVAILABLE: {type(e).__name__}: {e}")
+        return EXIT_SOURCE_ERROR
+    for name in sorted(src.state.tools):
+        schema = src.state.tools[name]
+        desc = str(schema.get("description") or "").splitlines()[0][:100]
+        print(f"{name}: {desc}")
+    if not src.state.tools:
+        print("no tools discovered")
+        return EXIT_SOURCE_ERROR
+    return EXIT_OK
+
+
+def cmd_capture_tasks(args: argparse.Namespace) -> int:
+    """Снимок открытых задач доски (ТЗ §15/§23) с сохранением в файл."""
+    src = _open_source(args)
+    if src is None:
+        print("choose exactly one source: --mcp | --snapshot <file> | --synthetic")
+        return EXIT_VALIDATION
+    try:
+        if isinstance(src, MCPSource):
+            src.initialize()
+            origin = "real_yougile"
+        else:
+            origin = getattr(src, "source_kind", "synthetic")
+        tasks = list(src.list_open_tasks().items)
+        stickers = list(src.list_stickers().items)
+        outdir = Path(args.out) if args.out else Path("research/yougile-core/tasks")
+        outdir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "data_origin": origin,
+            "tasks": [_task_json(t) for t in tasks],
+            "stickers": [
+                {"uuid": s.uuid, "title": s.title, "value_type": getattr(s, "value_type", None)}
+                for s in stickers
+            ],
+        }
+        path = outdir / "open_tasks.json"
+        _write(path, json.dumps(payload, ensure_ascii=False, indent=1))
+        print(f"tasks captured: {len(tasks)}; origin: {origin}; artifacts: {path}")
+        return EXIT_OK
+    except Exception as e:  # noqa: BLE001
+        print(f"capture-tasks failed: {type(e).__name__}: {e}")
+        return EXIT_SOURCE_ERROR
+
+
+def _task_json(t) -> dict:
+    return {
+        "uuid": t.uuid,
+        "public_id": t.public_id,
+        "title": t.title,
+        "completed": t.completed,
+        "archived": getattr(t, "archived", None),
+        "column_id": t.column_id,
+        "stickers": t.stickers,
+        "assigned_user_ids": getattr(t, "assigned_user_ids", None),
+        "url": getattr(t, "url", None),
+    }
+
+
+def cmd_simulate_summary(args: argparse.Namespace) -> int:
+    """Моделирование сводки (ТЗ §19/§23): план опросов + синтетические ответы.
+
+    Ответы только синтетические и явно маркированные (synthetic=True,
+    §19): настоящая доставка Telegram на этом этапе не выполняется.
+    """
+    src = _open_source(args)
+    if src is None:
+        print("choose exactly one source: --mcp | --snapshot <file> | --synthetic")
+        return EXIT_VALIDATION
+    try:
+        from commune_secretary.surveys.identity import IdentityResolver
+        from commune_secretary.surveys.models import AnswerState, Response
+        from commune_secretary.surveys.planning import SurveyPlanner
+        from commune_secretary.surveys.summary import SummaryBuilder, render_summary_text
+
+        roster = _load_roster(args)
+        planner = SurveyPlanner(resolver=IdentityResolver(roster))
+        cycle = _meeting_date(args) or "cycle"
+        if isinstance(src, MCPSource):
+            src.initialize()
+            origin = "real_yougile"
+        else:
+            origin = getattr(src, "source_kind", "synthetic")
+        tasks = list(src.list_open_tasks().items)
+        plan, _sel = planner.build_plan(tasks, cycle_id=f"c-{cycle}")
+        # синтетические ответы: по одному на каждого RESOLVED-получателя,
+        # покрывают все его поручения (сценарий «все ответили», §19)
+        responses = [
+            Response(
+                task_uuid=i.task_uuid,
+                person=p,
+                state=AnswerState.ANSWERED,
+                comment="(синтетический ответ — сценарий все-ответили)",
+                plan_version=plan.version,
+                synthetic=True,
+            )
+            for i in plan.items
+            for p in i.assignees
+            if p.status.value == "resolved"
+        ]
+        summary = SummaryBuilder().build(plan, responses)
+        outdir = Path(args.out) if args.out else Path("research/yougile-core/summaries")
+        outdir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "cycle_id": summary.cycle_id,
+            "data_origin": origin,
+            "responses_synthetic": True,
+            "answered": summary.answered,
+            "partially": summary.partially,
+            "no_response": summary.no_response,
+            "not_polled": summary.not_polled,
+            "rows": summary.rows,
+        }
+        path = outdir / "summary.json"
+        _write(path, json.dumps(payload, ensure_ascii=False, indent=1))
+        _write(outdir / "summary.txt", render_summary_text(summary))
+        print(f"summary rows: {len(summary.rows)}; artifacts: {outdir}")
+        return EXIT_OK
+    except Exception as e:  # noqa: BLE001
+        print(f"simulate-summary failed: {type(e).__name__}: {e}")
+        return EXIT_SOURCE_ERROR
+
+
+def _load_roster(args: argparse.Namespace):
+    """Реестр: --roster <файл> (JSON из защищённого экспорта §17) или пустой.
+
+    Синтетический реестр используется только при явном --synthetic (§23:
+    синтетический режим выбирается явно, без неявного fallback).
+    """
+    roster_path = getattr(args, "roster", None)
+    if roster_path:
+        data = json.loads(Path(roster_path).read_text(encoding="utf-8"))
+        members = data.get("members") if isinstance(data, dict) else data
+        out = []
+        for m in members or []:
+            mv = m if isinstance(m, dict) else {}
+
+            class _M:
+                pass
+
+            obj = _M()
+            obj.tg_user_id = mv.get("tg_user_id")
+            obj.display_name = mv.get("display_name")
+            nv = mv.get("name_variants") or []
+            obj.all_names = nv if isinstance(nv, list) else []
+            obj.membership_state = mv.get("membership_state", "active")
+            obj.can_dm = mv.get("can_dm", True)
+            out.append(obj)
+        return out
+    if getattr(args, "synthetic", False):
+        from commune_secretary.experimental.fixtures import synthetic_roster
+
+        return synthetic_roster()
+    return []  # без реестра: все имена остаются несопоставленными (§26.4)
+
+
 def cmd_plan_surveys(args: argparse.Namespace) -> int:
     """План опросов из источника задач (ТЗ §25, §27)."""
     src = _open_source(args)
@@ -284,11 +527,10 @@ def cmd_plan_surveys(args: argparse.Namespace) -> int:
         print("choose exactly one source: --mcp | --snapshot <file> | --synthetic")
         return EXIT_VALIDATION
     try:
-        from commune_secretary.experimental.fixtures import synthetic_roster
         from commune_secretary.surveys.identity import IdentityResolver
         from commune_secretary.surveys.planning import SurveyPlanner
 
-        roster = synthetic_roster() if args.synthetic else []
+        roster = _load_roster(args)
         from commune_secretary.clock import SystemClock
 
         planner = SurveyPlanner(resolver=IdentityResolver(roster))
@@ -358,9 +600,13 @@ def build_parser(env: dict) -> argparse.ArgumentParser:
         return sp
 
     sub.add_parser("doctor", help="environment check (TZ 29.3)")
+    sp = sub.add_parser("check-auth", help="verify YOUGILE MCP authorization (no secrets printed)")
+    sp = sub.add_parser("list-tools", help="list discovered MCP tools (real names + schemas)")
     sp = sub.add_parser("inspect-source", help="read-only source availability check")
     common(sp)
     sp = sub.add_parser("capture-meeting", help="capture meeting snapshot via MCP")
+    common(sp)
+    sp = sub.add_parser("capture-tasks", help="capture open tasks snapshot to JSON")
     common(sp)
     sp = sub.add_parser("reconstruct-meeting", help="full meeting experiment (TZ 29.1)")
     common(sp)
@@ -368,6 +614,10 @@ def build_parser(env: dict) -> argparse.ArgumentParser:
     sp.add_argument("snapshot")
     sp = sub.add_parser("plan-surveys", help="survey plan from open tasks (TZ 27)")
     common(sp)
+    sp.add_argument("--roster", help="JSON roster file (protected export, TZ 17)")
+    sp = sub.add_parser("simulate-summary", help="build summary with synthetic answers (TZ 19)")
+    common(sp)
+    sp.add_argument("--roster", help="JSON roster file (protected export, TZ 17)")
     return p
 
 
@@ -375,17 +625,24 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
     import os
 
     e = env if env is not None else os.environ
+    # токен передаётся только через окружение процесса или защищённый файл
+    # (~/.config/horsec/yougile.env); процессное окружение приоритетно (§6.2–6.3)
+    _load_secret_env(e)
     parser = build_parser(e)
     args = parser.parse_args(argv)
     # токен передаётся только через окружение процесса; CLI его не читает сам
     args.env = e
     handlers = {
         "doctor": cmd_doctor,
+        "check-auth": cmd_check_auth,
+        "list-tools": cmd_list_tools,
         "inspect-source": cmd_inspect_source,
         "capture-meeting": cmd_capture_meeting,
+        "capture-tasks": cmd_capture_tasks,
         "reconstruct-meeting": cmd_reconstruct_meeting,
         "validate-snapshot": cmd_validate_snapshot,
         "plan-surveys": cmd_plan_surveys,
+        "simulate-summary": cmd_simulate_summary,
     }
     return handlers[args.command](args)
 

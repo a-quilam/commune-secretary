@@ -21,7 +21,9 @@ from .source import BaseSource, Result, RetryPolicy
 class SnapshotSource(BaseSource):
     """Источник данных из файла снимка."""
 
-    def __init__(self, snapshot: dict, config: YouGileConfig | None = None, retry: RetryPolicy | None = None):
+    def __init__(
+        self, snapshot: dict, config: YouGileConfig | None = None, retry: RetryPolicy | None = None
+    ):
         super().__init__(retry)
         self.snapshot = snapshot
         self.config = config or YouGileConfig()
@@ -66,11 +68,7 @@ class SnapshotSource(BaseSource):
     def get_board_events(
         self, board_uuid: str, since: datetime | None = None, until: datetime | None = None
     ) -> Result:
-        items = [
-            e
-            for e in self._events
-            if _in_range(e.timestamp, since, until)
-        ]
+        items = [e for e in self._events if _in_range(e.timestamp, since, until)]
         items.sort(key=BoardEvent.sort_key)
         return Result(items=items, complete=True, raw_pages=[])
 

@@ -19,7 +19,9 @@ from commune_secretary.yougile.source import RetryPolicy
 class FakeTransport:
     """In-process MCP-сервер: контракты ответов по документированной схеме."""
 
-    def __init__(self, *, status=200, auth=True, fail_first=0, fail_with=None, sse=False, tools=True):
+    def __init__(
+        self, *, status=200, auth=True, fail_first=0, fail_with=None, sse=False, tools=True
+    ):
         self.status = status
         self.auth = auth
         self.fail_first = fail_first
@@ -36,15 +38,31 @@ class FakeTransport:
             raise self.fail_with
         method = payload.get("method")
         if method == "initialize":
-            return 200, {"result": {"protocolVersion": "2025-06-18", "serverInfo": {"name": "fake"}}}, {"mcp-session-id": "s1"}, ""
+            return (
+                200,
+                {"result": {"protocolVersion": "2025-06-18", "serverInfo": {"name": "fake"}}},
+                {"mcp-session-id": "s1"},
+                "",
+            )
         if method == "notifications/initialized":
             return 200, {"result": {}}, {}, ""
         if method == "tools/list":
-            tools = {
-                "tools": [{"name": "get_project_tree"}, {"name": "kb_list_pages"}, {"name": "kb_get_page"},
-                          {"name": "get_event_history"}, {"name": "get_task_history"}, {"name": "get_task_data"},
-                          {"name": "search_tasks"}, {"name": "list_stickers"}]
-            } if self.tools else {"tools": []}
+            tools = (
+                {
+                    "tools": [
+                        {"name": "get_project_tree"},
+                        {"name": "kb_list_pages"},
+                        {"name": "kb_get_page"},
+                        {"name": "get_event_history"},
+                        {"name": "get_task_history"},
+                        {"name": "get_task_data"},
+                        {"name": "search_tasks"},
+                        {"name": "list_stickers"},
+                    ]
+                }
+                if self.tools
+                else {"tools": []}
+            )
             return self.status, {"result": tools}, {}, ""
         if method == "tools/call":
             name = payload["params"]["name"]
@@ -53,12 +71,37 @@ class FakeTransport:
             if not self.auth:
                 # без авторизации tools/call отклоняется сервером (проверено на живом
                 # эндпоинте: HTTP 401 JSON-RPC -32001)
-                return 200, {"error": {"code": -32001, "message": "Missing authorization token"}}, {}, ""
+                return (
+                    200,
+                    {"error": {"code": -32001, "message": "Missing authorization token"}},
+                    {},
+                    "",
+                )
             body = self._tool_result(name)
             if self.sse:
-                text = "data: " + json.dumps({"jsonrpc": "2.0", "id": "x", "result": {"content": [{"type": "text", "text": json.dumps(body)}]}}) + "\n"
-                return 200, {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}}, {"content-type": "text/event-stream"}, text
-            return 200, {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}}, {}, ""
+                text = (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": "x",
+                            "result": {"content": [{"type": "text", "text": json.dumps(body)}]},
+                        }
+                    )
+                    + "\n"
+                )
+                return (
+                    200,
+                    {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}},
+                    {"content-type": "text/event-stream"},
+                    text,
+                )
+            return (
+                200,
+                {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}},
+                {},
+                "",
+            )
         return self.status, {"error": {"code": -32601, "message": "no such method"}}, {}, ""
 
     def _tool_result(self, name):
@@ -71,9 +114,24 @@ class FakeTransport:
         if name == "kb_list_pages":
             return {"pages": [{"id": "p1", "title": "Собрание 15.12.2026"}]}
         if name == "kb_get_page":
-            return {"page": {"id": "p1", "title": "Собрание 15.12.2026", "contentMarkdown": "Ведущий собрания: X"}}
+            return {
+                "page": {
+                    "id": "p1",
+                    "title": "Собрание 15.12.2026",
+                    "contentMarkdown": "Ведущий собрания: X",
+                }
+            }
         if name == "get_event_history":
-            return {"events": [{"id": "e1", "timestamp": "2026-12-16T00:21:00+03:00", "type": "created", "task": {"id": "u1"}}]}
+            return {
+                "events": [
+                    {
+                        "id": "e1",
+                        "timestamp": "2026-12-16T00:21:00+03:00",
+                        "type": "created",
+                        "task": {"id": "u1"},
+                    }
+                ]
+            }
         if name == "get_task_history":
             return {"events": []}
         if name == "get_task_data":
@@ -86,7 +144,9 @@ class FakeTransport:
 
 
 def _src(transport, token="tok"):
-    return MCPSource(lambda: token, transport=transport, retry=RetryPolicy(max_attempts=1, sleep=lambda s: None))
+    return MCPSource(
+        lambda: token, transport=transport, retry=RetryPolicy(max_attempts=1, sleep=lambda s: None)
+    )
 
 
 def test_initialize_and_tool_discovery():
@@ -168,15 +228,20 @@ def test_continue_after_single_item_error():
 
         def get_meeting_page(self, uid):
             from commune_secretary.yougile.models import MeetingPage
-            return MeetingPage(page_uuid=uid, title="Собрание 15.12.2026", content_markdown="Ведущий собрания: X")
+
+            return MeetingPage(
+                page_uuid=uid, title="Собрание 15.12.2026", content_markdown="Ведущий собрания: X"
+            )
 
         def get_board_events(self, board, since=None, until=None):
             from commune_secretary.yougile.source import Result
+
             return Result(items=[], raw_pages=[{}])
 
         def get_task(self, uid):
             from commune_secretary.yougile.errors import ItemUnavailableError
             from commune_secretary.yougile.models import Task
+
             if uid in self.bad:
                 raise ItemUnavailableError("gone", item_id=uid)
             return Task(uuid=uid, title="ok")
@@ -184,12 +249,14 @@ def test_continue_after_single_item_error():
         def get_task_history(self, uid):
             from commune_secretary.yougile.errors import ItemUnavailableError
             from commune_secretary.yougile.source import Result
+
             if uid in self.bad:
                 raise ItemUnavailableError("gone", item_id=uid)
             return Result(items=[])
 
         def list_stickers(self):
             from commune_secretary.yougile.source import Result
+
             return Result(items=[])
 
     c = MeetingCollector(FlakySrc(), source_kind="synthetic")
@@ -231,8 +298,11 @@ def test_meeting_builder_is_pure():
 
 def test_retry_on_transient_then_success():
     t = FakeTransport(fail_first=1)
-    s = MCPSource(lambda: "tok", transport=t,
-                  retry=RetryPolicy(max_attempts=3, base_delay=0.0, sleep=lambda s: None))
+    s = MCPSource(
+        lambda: "tok",
+        transport=t,
+        retry=RetryPolicy(max_attempts=3, base_delay=0.0, sleep=lambda s: None),
+    )
     # transient failure поднят как исключение вне retryable-цепочки — initialize
     # при провале initialize ретраится операцией _with_retry на tools-вызовах
     with contextlib.suppress(SourceUnavailableError):

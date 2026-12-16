@@ -46,7 +46,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     """Проверка окружения (ТЗ §29.3): без Telegram-токена и без LLM."""
     print(f"core version: {CORE_VERSION}")
     v = sys.version_info
-    print(f"python: {v.major}.{v.minor}.{v.micro}" + (" (ok, >=3.11)" if (v.major, v.minor) >= (3, 11) else " (TOO OLD)"))
+    print(
+        f"python: {v.major}.{v.minor}.{v.micro}"
+        + (" (ok, >=3.11)" if (v.major, v.minor) >= (3, 11) else " (TOO OLD)")
+    )
     # происхождение пакета
     import commune_secretary
 
@@ -104,7 +107,9 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
     """Получение снимка собрания (ТЗ §29.1 шаг 2); MCP-only операция."""
     src = _open_source(args)
     if not isinstance(src, MCPSource):
-        print("capture-meeting requires --mcp (real source). Use --snapshot/--synthetic for replay.")
+        print(
+            "capture-meeting requires --mcp (real source). Use --snapshot/--synthetic for replay."
+        )
         return EXIT_VALIDATION
     date = _meeting_date(args)
     try:
@@ -177,7 +182,9 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
             page = src.get_meeting_page(_page_uuid_of(snap)) if src._page is not None else None
             events = src.get_board_events("").items
             tasks = {uid: src.get_task(uid) for uid in (snap.get("tasks") or {})}
-            histories = {uid: src.get_task_history(uid).items for uid in (snap.get("task_histories") or {})}
+            histories = {
+                uid: src.get_task_history(uid).items for uid in (snap.get("task_histories") or {})
+            }
             origin = getattr(src, "source_kind", "synthetic")
 
         builder = MeetingBuilder()
@@ -198,11 +205,20 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
 
         outdir = Path(args.out) if args.out else Path(f"experiments/{date}")
         outdir.mkdir(parents=True, exist_ok=True)
-        _write(outdir / "meeting_model.json", json.dumps(_model_json(out), ensure_ascii=False, indent=1))
+        _write(
+            outdir / "meeting_model.json",
+            json.dumps(_model_json(out), ensure_ascii=False, indent=1),
+        )
         _write(outdir / "protocol.txt", render_strict_text(out.doc))
         _write(outdir / "protocol.md", render_markdown(out.doc))
-        _write(outdir / "rich_payload.json", json.dumps(render_rich_json(out.doc), ensure_ascii=False, indent=1))
-        _write(outdir / "diagnostics.json", json.dumps(build_diagnostics_json(out), ensure_ascii=False, indent=1))
+        _write(
+            outdir / "rich_payload.json",
+            json.dumps(render_rich_json(out.doc), ensure_ascii=False, indent=1),
+        )
+        _write(
+            outdir / "diagnostics.json",
+            json.dumps(build_diagnostics_json(out), ensure_ascii=False, indent=1),
+        )
         _write(outdir / "diagnostics.md", build_diagnostics_markdown(out))
         print(f"completeness: {out.model.completeness.value}")
         print(f"artifacts: {outdir}")
@@ -255,7 +271,9 @@ def cmd_validate_snapshot(args: argparse.Namespace) -> int:
     if leaks:
         print("SNAPSHOT_SECRET_SUSPECT:", *leaks, sep="\n  ")
         return EXIT_VALIDATION
-    print(f"snapshot ok: schema={snap.get('schema_version')} kind={snap.get('source_kind')} sha={snap.get('content_sha256', '')[:12]}")
+    print(
+        f"snapshot ok: schema={snap.get('schema_version')} kind={snap.get('source_kind')} sha={snap.get('content_sha256', '')[:12]}"
+    )
     return EXIT_OK
 
 
@@ -309,7 +327,10 @@ def cmd_plan_surveys(args: argparse.Namespace) -> int:
         ddir = outdir / "drafts"
         ddir.mkdir(exist_ok=True)
         for key, text in drafts.items():
-            safe = "".join(c for c in key if c.isalnum() or c in "-_ ")[:40].strip().replace(" ", "_") or "unknown"
+            safe = (
+                "".join(c for c in key if c.isalnum() or c in "-_ ")[:40].strip().replace(" ", "_")
+                or "unknown"
+            )
             _write(ddir / f"{safe}.txt", text)
         print(f"plan items: {len(plan.items)}; drafts: {len(drafts)}; artifacts: {outdir}")
         return EXIT_OK
@@ -327,7 +348,9 @@ def build_parser(env: dict) -> argparse.ArgumentParser:
 
     def common(sp: argparse.ArgumentParser) -> argparse.ArgumentParser:
         g = sp.add_mutually_exclusive_group()
-        g.add_argument("--mcp", action="store_true", help="use real MCP source (needs YOUGILE_MCP_TOKEN)")
+        g.add_argument(
+            "--mcp", action="store_true", help="use real MCP source (needs YOUGILE_MCP_TOKEN)"
+        )
         g.add_argument("--snapshot", help="use saved snapshot file")
         g.add_argument("--synthetic", action="store_true", help="use built-in synthetic fixture")
         sp.add_argument("--date", help="meeting date YYYY-MM-DD")

@@ -41,7 +41,9 @@ def _jsonable(obj: Any) -> Any:
         return {str(k): _jsonable(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple, set)):
         return [_jsonable(v) for v in obj]
-    if not isinstance(obj, type) and hasattr(obj, "value") and hasattr(obj, "name"):  # StrEnum и подобные
+    if (
+        not isinstance(obj, type) and hasattr(obj, "value") and hasattr(obj, "name")
+    ):  # StrEnum и подобные
         return obj.value
     return str(obj)
 
@@ -131,7 +133,9 @@ class SnapshotStore:
             return existing
 
         stamp = self._now().strftime("%Y%m%dT%H%M%S")
-        base = (meeting_date or snapshot.get("meeting", {}).get("date") or "unknown").replace("-", "")
+        base = (meeting_date or snapshot.get("meeting", {}).get("date") or "unknown").replace(
+            "-", ""
+        )
         seq = 1
         while True:
             path = self.directory / f"{base}_{stamp}_{seq:02d}.json"
@@ -164,7 +168,9 @@ class SnapshotStore:
                 return p
         return None
 
-    def load(self, path: str | Path, *, supported_versions: tuple[str, ...] = (SNAPSHOT_SCHEMA_VERSION,)) -> dict:
+    def load(
+        self, path: str | Path, *, supported_versions: tuple[str, ...] = (SNAPSHOT_SCHEMA_VERSION,)
+    ) -> dict:
         """Загрузка снимка с проверкой контрольной суммы и версии схемы."""
         from .errors import SnapshotChecksumMismatchError, SnapshotSchemaUnsupportedError
 
@@ -191,7 +197,16 @@ def assert_no_secrets(snapshot: dict) -> list[str]:
     Возвращает список найденных подозрительных путей (пустой — чисто).
     Ищем по ключам и строковым значениям типичные маркеры токенов.
     """
-    forbidden_keys = {"token", "access_token", "refresh_token", "authorization", "bearer", "secret", "api_key", "password"}
+    forbidden_keys = {
+        "token",
+        "access_token",
+        "refresh_token",
+        "authorization",
+        "bearer",
+        "secret",
+        "api_key",
+        "password",
+    }
     found: list[str] = []
 
     def walk(obj: Any, path: str) -> None:

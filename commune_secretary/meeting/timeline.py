@@ -123,8 +123,12 @@ def find_meeting_page(pages: list[MeetingPage], meeting_date: str) -> PageMatch:
     """
     candidates = [p for p in pages if parse_meeting_date_from_title(p.title) == meeting_date]
     if not candidates:
-        return PageMatch(None, [], None, f"MEETING_PAGE_NOT_FOUND: no page titled for {meeting_date}")
+        return PageMatch(
+            None, [], None, f"MEETING_PAGE_NOT_FOUND: no page titled for {meeting_date}"
+        )
     if len(candidates) == 1:
         return PageMatch(candidates[0], candidates, None, None)
     # неоднозначность: несколько страниц на одну дату — не выбираем произвольно
-    return PageMatch(None, candidates, "MEETING_PAGE_AMBIGUOUS", f"{len(candidates)} pages match {meeting_date}")
+    return PageMatch(
+        None, candidates, "MEETING_PAGE_AMBIGUOUS", f"{len(candidates)} pages match {meeting_date}"
+    )

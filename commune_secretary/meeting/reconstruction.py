@@ -44,7 +44,9 @@ class ReconstructionInput:
     board_events: list[BoardEvent]
     tasks: dict[str, Task]
     task_histories: dict[str, list[BoardEvent]]
-    agenda_mentions: dict[str, list[str]] = field(default_factory=dict)  # uuid -> ссылки из материалов
+    agenda_mentions: dict[str, list[str]] = field(
+        default_factory=dict
+    )  # uuid -> ссылки из материалов
 
 
 class Reconstruction:
@@ -95,7 +97,9 @@ class Reconstruction:
         tl = Timeline(task_uuid=task_uuid)
         history_all = list(self.inp.task_histories.get(task_uuid, []))
         history_all.sort(key=BoardEvent.sort_key)
-        during = [ev for ev in self._by_task.get(task_uuid, []) if self._during_meeting(ev.timestamp)]
+        during = [
+            ev for ev in self._by_task.get(task_uuid, []) if self._during_meeting(ev.timestamp)
+        ]
         tl.all_events_during = during
         tl.moves_during_meeting = [ev for ev in during if ev.event_type is EventType.TASK_MOVED]
 
@@ -104,9 +108,7 @@ class Reconstruction:
         tl.column_at_collection = self._column_at(
             during + history_all, self.inp.collection_boundary, history_all
         )
-        tl.column_now = (
-            self.inp.tasks[task_uuid].column_id if task_uuid in self.inp.tasks else None
-        )
+        tl.column_now = self.inp.tasks[task_uuid].column_id if task_uuid in self.inp.tasks else None
 
         # колонка до начала собрания: из полной истории (до start)
         if self.inp.start is not None:
@@ -117,7 +119,9 @@ class Reconstruction:
 
         if tl.column_before_meeting is None and history_all:
             # история есть, но исходная колонка не восстановлена
-            tl.reconstruction_notes.append("MEETING_HISTORICAL_STATE_UNKNOWN: no column anchor before meeting")
+            tl.reconstruction_notes.append(
+                "MEETING_HISTORICAL_STATE_UNKNOWN: no column anchor before meeting"
+            )
         elif not history_all and not during:
             tl.reconstruction_notes.append("TASK_HISTORY_INCOMPLETE: no events available")
             tl.reconstruction_possible = False
@@ -137,7 +141,9 @@ class Reconstruction:
         """Колонка на момент `at` — последнее перемещение до момента."""
         if at is None:
             return None
-        pool = [e for e in events if e.timestamp is not None and e.timestamp <= at and e.new_column_id]
+        pool = [
+            e for e in events if e.timestamp is not None and e.timestamp <= at and e.new_column_id
+        ]
         if pool:
             return pool[-1].new_column_id
         # обратное воспроизведение от последующего состояния (ТЗ §16.4)
@@ -151,7 +157,9 @@ class Reconstruction:
             return later[0].previous_column_id
         return None
 
-    def _column_before(self, start: datetime, task_uuid: str, full_history: list[BoardEvent]) -> str | None:
+    def _column_before(
+        self, start: datetime, task_uuid: str, full_history: list[BoardEvent]
+    ) -> str | None:
         """Колонка непосредственно перед началом собрания.
 
         Прямое воспроизведение от последнего предшествующего перемещения;
@@ -220,7 +228,11 @@ class Reconstruction:
 
         # 7) восстановленные/архивированные/удалённые в интервале
         for ev in self._events:
-            if ev.event_type in (EventType.TASK_ARCHIVED, EventType.TASK_RESTORED, EventType.TASK_DELETED):
+            if ev.event_type in (
+                EventType.TASK_ARCHIVED,
+                EventType.TASK_RESTORED,
+                EventType.TASK_DELETED,
+            ):
                 if self._during_meeting(ev.timestamp):
                     add(ev.task_uuid or "", "archival_change_during_meeting")
                 elif self._after_end_before_collection(ev.timestamp):

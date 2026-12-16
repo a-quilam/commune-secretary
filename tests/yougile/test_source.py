@@ -45,7 +45,9 @@ def test_classify_http_402_is_generic():
 
 
 def test_paginate_single_page_complete():
-    items, raw, complete = paginate(lambda c: ([{"event_id": "a"}, {"event_id": "b"}], None, {"p": 1}))
+    items, raw, complete = paginate(
+        lambda c: ([{"event_id": "a"}, {"event_id": "b"}], None, {"p": 1})
+    )
     assert complete and [i["event_id"] for i in items] == ["a", "b"] and len(raw) == 1
 
 

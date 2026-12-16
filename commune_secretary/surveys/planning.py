@@ -119,7 +119,9 @@ class SurveyPlanner:
         by_person: dict[str, tuple[PersonRef, list[SurveyPlanItem]]] = {}
         for item in plan.items:
             for person in item.assignees:
-                key = person.member_display_name or person.raw_name or f"yougile:{person.candidates}"
+                key = (
+                    person.member_display_name or person.raw_name or f"yougile:{person.candidates}"
+                )
                 if key not in by_person:
                     by_person[key] = (person, [])
                 by_person[key][1].append(item)

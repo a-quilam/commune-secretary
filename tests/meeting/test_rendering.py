@@ -34,21 +34,37 @@ PAGE = MeetingPage(
 
 def _build(tasks_extra=None, events_extra=None, page=PAGE):
     tasks = {
-        "u1": Task(uuid="u1", public_id="RNDM-100", title="Новый вопрос",
-                   description="15.12 Решение текущего собрания",
-                   column_id=COL_NEW_QUESTIONS, created_at=ts("2026-12-16T00:21:00+03:00"), url="https://yougile.com/RNDM-100"),
+        "u1": Task(
+            uuid="u1",
+            public_id="RNDM-100",
+            title="Новый вопрос",
+            description="15.12 Решение текущего собрания",
+            column_id=COL_NEW_QUESTIONS,
+            created_at=ts("2026-12-16T00:21:00+03:00"),
+            url="https://yougile.com/RNDM-100",
+        ),
     }
     events = [
-        BoardEvent(event_id="e1", timestamp=ts("2026-12-16T00:21:00+03:00"), task_uuid="u1",
-                   event_type=EventType.TASK_CREATED),
+        BoardEvent(
+            event_id="e1",
+            timestamp=ts("2026-12-16T00:21:00+03:00"),
+            task_uuid="u1",
+            event_type=EventType.TASK_CREATED,
+        ),
     ]
     if tasks_extra:
         tasks.update(tasks_extra)
     if events_extra:
         events += events_extra
     return MeetingBuilder().build(
-        BuildInput(page=page, meeting_date="2026-12-15", board_events=events, tasks=tasks,
-                   task_histories={"u1": events}, data_origin="synthetic")
+        BuildInput(
+            page=page,
+            meeting_date="2026-12-15",
+            board_events=events,
+            tasks=tasks,
+            task_histories={"u1": events},
+            data_origin="synthetic",
+        )
     )
 
 
@@ -82,13 +98,32 @@ def test_solution_next_to_question_no_invented():
 def test_no_link_no_invented_url():
     page = PAGE
     tasks = {
-        "u1": Task(uuid="u1", public_id="RNDM-101", title="Без ссылки",
-                   column_id=COL_NEW_QUESTIONS, created_at=ts("2026-12-16T00:21:00+03:00")),
+        "u1": Task(
+            uuid="u1",
+            public_id="RNDM-101",
+            title="Без ссылки",
+            column_id=COL_NEW_QUESTIONS,
+            created_at=ts("2026-12-16T00:21:00+03:00"),
+        ),
     }
-    events = [BoardEvent(event_id="e1", timestamp=ts("2026-12-16T00:21:00+03:00"), task_uuid="u1",
-                         event_type=EventType.TASK_CREATED)]
-    out = MeetingBuilder().build(BuildInput(page=page, meeting_date="2026-12-15", board_events=events,
-                                            tasks=tasks, task_histories={"u1": events}, data_origin="synthetic"))
+    events = [
+        BoardEvent(
+            event_id="e1",
+            timestamp=ts("2026-12-16T00:21:00+03:00"),
+            task_uuid="u1",
+            event_type=EventType.TASK_CREATED,
+        )
+    ]
+    out = MeetingBuilder().build(
+        BuildInput(
+            page=page,
+            meeting_date="2026-12-15",
+            board_events=events,
+            tasks=tasks,
+            task_histories={"u1": events},
+            data_origin="synthetic",
+        )
+    )
     text = render_strict_text(out.doc)
     assert "ссылка недоступна" in text
     assert "yougile.com/RNDM-101" not in text  # придуманный URL отсутствует
@@ -96,13 +131,32 @@ def test_no_link_no_invented_url():
 
 def test_html_escaped_in_rich():
     tasks = {
-        "u1": Task(uuid="u1", public_id="RNDM-102", title="<script>alert(1)</script>Инъекция",
-                   column_id=COL_NEW_QUESTIONS, created_at=ts("2026-12-16T00:21:00+03:00")),
+        "u1": Task(
+            uuid="u1",
+            public_id="RNDM-102",
+            title="<script>alert(1)</script>Инъекция",
+            column_id=COL_NEW_QUESTIONS,
+            created_at=ts("2026-12-16T00:21:00+03:00"),
+        ),
     }
-    events = [BoardEvent(event_id="e1", timestamp=ts("2026-12-16T00:21:00+03:00"), task_uuid="u1",
-                         event_type=EventType.TASK_CREATED)]
-    out = MeetingBuilder().build(BuildInput(page=PAGE, meeting_date="2026-12-15", board_events=events,
-                                            tasks=tasks, task_histories={"u1": events}, data_origin="synthetic"))
+    events = [
+        BoardEvent(
+            event_id="e1",
+            timestamp=ts("2026-12-16T00:21:00+03:00"),
+            task_uuid="u1",
+            event_type=EventType.TASK_CREATED,
+        )
+    ]
+    out = MeetingBuilder().build(
+        BuildInput(
+            page=PAGE,
+            meeting_date="2026-12-15",
+            board_events=events,
+            tasks=tasks,
+            task_histories={"u1": events},
+            data_origin="synthetic",
+        )
+    )
     rich = build_rich_message(out.doc)
     s = str(rich.rich_message)
     assert "<script>" not in s
@@ -130,14 +184,33 @@ def test_long_protocol_not_truncated_flagged():
     """Превышение лимита фиксируется, документ сохраняется целиком (ТЗ §22.2)."""
     long_desc = "15.12 " + "Очень длинное решение " * 1500
     tasks = {
-        "u1": Task(uuid="u1", public_id="RNDM-103", title="Длинный",
-                   description=long_desc, column_id=COL_NEW_QUESTIONS,
-                   created_at=ts("2026-12-16T00:21:00+03:00")),
+        "u1": Task(
+            uuid="u1",
+            public_id="RNDM-103",
+            title="Длинный",
+            description=long_desc,
+            column_id=COL_NEW_QUESTIONS,
+            created_at=ts("2026-12-16T00:21:00+03:00"),
+        ),
     }
-    events = [BoardEvent(event_id="e1", timestamp=ts("2026-12-16T00:21:00+03:00"), task_uuid="u1",
-                         event_type=EventType.TASK_CREATED)]
-    out = MeetingBuilder().build(BuildInput(page=PAGE, meeting_date="2026-12-15", board_events=events,
-                                            tasks=tasks, task_histories={"u1": events}, data_origin="synthetic"))
+    events = [
+        BoardEvent(
+            event_id="e1",
+            timestamp=ts("2026-12-16T00:21:00+03:00"),
+            task_uuid="u1",
+            event_type=EventType.TASK_CREATED,
+        )
+    ]
+    out = MeetingBuilder().build(
+        BuildInput(
+            page=PAGE,
+            meeting_date="2026-12-15",
+            board_events=events,
+            tasks=tasks,
+            task_histories={"u1": events},
+            data_origin="synthetic",
+        )
+    )
     rb = build_rich_message(out.doc)
     if rb.exceeds_limits:
         payload = render_rich_json(out.doc)
@@ -149,8 +222,11 @@ def test_long_protocol_not_truncated_flagged():
 
 def test_completeness_partial_marked_not_complete():
     """Неизвестный конец -> partial, не complete (ТЗ §21.4)."""
-    page = MeetingPage(page_uuid="p", title="Собрание 15.12.2026",
-                       content_markdown="Ведущий собрания: X\nПрисутствуют: Y\nНачало собрания: 21:00\n")
+    page = MeetingPage(
+        page_uuid="p",
+        title="Собрание 15.12.2026",
+        content_markdown="Ведущий собрания: X\nПрисутствуют: Y\nНачало собрания: 21:00\n",
+    )
     out = _build(page=page)
     assert out.model.completeness is Completeness.PARTIAL
 

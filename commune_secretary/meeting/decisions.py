@@ -159,7 +159,9 @@ def extract_from_description(
                 )
         else:
             # постановка вопроса/контекст — не решение (ТЗ §19.1)
-            out.diagnostics.append("DECISION_NOT_FOUND: undated description of pre-existing card is context, not decision")
+            out.diagnostics.append(
+                "DECISION_NOT_FOUND: undated description of pre-existing card is context, not decision"
+            )
 
     # итоговый тип (ТЗ §19.2)
     if not out.decisions:
@@ -170,7 +172,9 @@ def extract_from_description(
         unknowns = [d for d in out.decisions if d.belongs_to == "unknown"]
         if historicals and (currents or unknowns):
             out.kind = DecisionKind.CONFLICTING
-            out.diagnostics.append("DECISION_CONFLICTING_EVIDENCE: dated entries of different meetings")
+            out.diagnostics.append(
+                "DECISION_CONFLICTING_EVIDENCE: dated entries of different meetings"
+            )
         elif currents and any(d.recorded_date for d in currents):
             out.kind = DecisionKind.CONFIRMED_CURRENT
         elif currents and not unknowns:

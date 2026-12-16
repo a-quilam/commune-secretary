@@ -104,14 +104,29 @@ def synthetic_meeting_snapshot() -> dict:
         },
         "task_histories": {
             "task-100": [
-                {"event_id": "ev1", "timestamp": "2026-12-15T21:10:00+03:00", "task_uuid": "task-100",
-                 "event_type": "task_moved", "new_column_id": COL_NEWQ},
-                {"event_id": "ev2", "timestamp": "2026-12-15T23:00:00+03:00", "task_uuid": "task-100",
-                 "event_type": "task_moved", "previous_column_id": COL_NEWQ, "new_column_id": COL_DONE},
+                {
+                    "event_id": "ev1",
+                    "timestamp": "2026-12-15T21:10:00+03:00",
+                    "task_uuid": "task-100",
+                    "event_type": "task_moved",
+                    "new_column_id": COL_NEWQ,
+                },
+                {
+                    "event_id": "ev2",
+                    "timestamp": "2026-12-15T23:00:00+03:00",
+                    "task_uuid": "task-100",
+                    "event_type": "task_moved",
+                    "previous_column_id": COL_NEWQ,
+                    "new_column_id": COL_DONE,
+                },
             ],
             "task-200": [
-                {"event_id": "ev3", "timestamp": "2026-12-15T22:00:00+03:00", "task_uuid": "task-200",
-                 "event_type": "task_created"},
+                {
+                    "event_id": "ev3",
+                    "timestamp": "2026-12-15T22:00:00+03:00",
+                    "task_uuid": "task-200",
+                    "event_type": "task_created",
+                },
             ],
         },
         "sticker_definitions": [{"uuid": ST_ASSIGNEE, "title": "Ответственный", "values": []}],

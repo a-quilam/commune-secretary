@@ -85,12 +85,16 @@ def parse_duty_blocks(remaining_markdown: str) -> list[DutyBlock]:
         # абзац: до пустой строки/структурного элемента
         chunk = [line]
         i += 1
-        while i < n and lines[i].strip() and not (
-            CHECKBOX_RE.match(lines[i])
-            or TABLE_ROW_RE.match(lines[i])
-            or HEADING_RE.match(lines[i])
-            or LIST_RE.match(lines[i])
-            or SEP_RE.match(lines[i])
+        while (
+            i < n
+            and lines[i].strip()
+            and not (
+                CHECKBOX_RE.match(lines[i])
+                or TABLE_ROW_RE.match(lines[i])
+                or HEADING_RE.match(lines[i])
+                or LIST_RE.match(lines[i])
+                or SEP_RE.match(lines[i])
+            )
         ):
             chunk.append(lines[i])
             i += 1

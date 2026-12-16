@@ -19,7 +19,9 @@ class SourceError(Exception):
 
     def __str__(self) -> str:
         base = super().__str__() or self.diagnostic_code
-        return f"{base} [code={self.diagnostic_code}]" + (f" detail={self.detail}" if self.detail else "")
+        return f"{base} [code={self.diagnostic_code}]" + (
+            f" detail={self.detail}" if self.detail else ""
+        )
 
 
 class AuthRequiredError(SourceError):

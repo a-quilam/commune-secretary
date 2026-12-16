@@ -23,7 +23,10 @@ def _sample(kind="synthetic"):
         "schema_version": "1.0",
         "adapter_version": "0.2.0-alpha1",
         "source_kind": kind,
-        "meeting": {"date": "2026-12-15", "page": {"page_uuid": "p1", "title": "Собрание 15.12.2026"}},
+        "meeting": {
+            "date": "2026-12-15",
+            "page": {"page_uuid": "p1", "title": "Собрание 15.12.2026"},
+        },
         "board_events": [{"event_id": "e1"}],
         "tasks": {},
         "task_histories": {},
@@ -50,7 +53,9 @@ def test_snapshot_roundtrip_checksum(tmp_path: Path):
     path = store.save(snap, meeting_date="2026-12-15")
     loaded = store.load(path)
     assert loaded["source_kind"] == "synthetic"
-    assert loaded["content_sha256"] == content_sha256({k: v for k, v in loaded.items() if k != "content_sha256"})
+    assert loaded["content_sha256"] == content_sha256(
+        {k: v for k, v in loaded.items() if k != "content_sha256"}
+    )
 
 
 def test_snapshot_tamper_detected(tmp_path: Path):
@@ -151,12 +156,18 @@ def test_snapshot_replay_reconstruction_identical(tmp_path: Path):
                 meeting_date="2026-12-15",
                 board_events=list(src.get_board_events("").items),
                 tasks={uid: src.get_task(uid) for uid in ["task-100", "task-200"]},
-                task_histories={"task-100": list(src.get_task_history("task-100").items),
-                                "task-200": list(src.get_task_history("task-200").items)},
+                task_histories={
+                    "task-100": list(src.get_task_history("task-100").items),
+                    "task-200": list(src.get_task_history("task-200").items),
+                },
                 data_origin="synthetic",
             )
         )
         results.append(out)
     a, b = results
-    assert [q.card.task_uuid for q in a.model.questions] == [q.card.task_uuid for q in b.model.questions]
-    assert [q.decision_kind.value for q in a.model.questions] == [q.decision_kind.value for q in b.model.questions]
+    assert [q.card.task_uuid for q in a.model.questions] == [
+        q.card.task_uuid for q in b.model.questions
+    ]
+    assert [q.decision_kind.value for q in a.model.questions] == [
+        q.decision_kind.value for q in b.model.questions
+    ]

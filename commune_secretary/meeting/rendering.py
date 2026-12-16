@@ -27,8 +27,18 @@ SECTION_ORDER = [
 ]
 
 MONTHS_RU = [
-    "января", "февраля", "марта", "апреля", "мая", "июня",
-    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
 ]
 
 
@@ -156,7 +166,9 @@ def render_markdown(doc: ProtocolDoc) -> str:
 
     sections = questions_by_section(m)
     for sec, roman_n, title in zip(
-        SECTION_ORDER, ["II", "III", "IV"], ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"],
+        SECTION_ORDER,
+        ["II", "III", "IV"],
+        ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"],
         strict=True,
     ):
         qs = sections[sec]
@@ -242,7 +254,10 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
         parts = line.split(":", 1)
         block(
             "paragraph",
-            elements=[{"type": "bold", "content": _esc(parts[0] + ":")}, _esc(parts[1] if len(parts) > 1 else "")],
+            elements=[
+                {"type": "bold", "content": _esc(parts[0] + ":")},
+                _esc(parts[1] if len(parts) > 1 else ""),
+            ],
         )
     block("divider")
 
@@ -255,7 +270,9 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
 
     sections = questions_by_section(m)
     for sec, roman_n, title in zip(
-        SECTION_ORDER, ["II", "III", "IV"], ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"],
+        SECTION_ORDER,
+        ["II", "III", "IV"],
+        ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"],
         strict=True,
     ):
         qs = sections[sec]
@@ -263,11 +280,16 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
             continue
         block("heading", text=_esc(f"{roman_n}. {title}"), level=2)
         for q in qs:
-            block("heading", text=_esc(q.card.title or q.card.public_id or q.card.task_uuid), level=3)
+            block(
+                "heading", text=_esc(q.card.title or q.card.public_id or q.card.task_uuid), level=3
+            )
             pid = q.card.public_id
             if pid:
                 if q.card.url:
-                    block("paragraph", elements=[{"type": "link", "content": _esc(pid), "url": q.card.url}])
+                    block(
+                        "paragraph",
+                        elements=[{"type": "link", "content": _esc(pid), "url": q.card.url}],
+                    )
                 else:
                     block("paragraph", elements=[_esc(f"{pid} — ссылка недоступна")])
             for line in _decision_lines(q):

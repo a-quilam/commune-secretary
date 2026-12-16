@@ -53,16 +53,48 @@ def meeting_1512_fixture() -> dict:
     """Собрать фикстуру собрания 15.12.2026 из фактов ТЗ §23."""
     events = [
         # RNDM-66: 16.12 00:23 «Перенос»→«Новые вопросы»; 00:25 обратно (§23.1)
-        _ev("f1", U66, "2026-12-16T00:23:00+03:00", "task_moved", COL_TRANSFER, COL_NEW_QUESTIONS, "RNDM-66"),
-        _ev("f2", U66, "2026-12-16T00:25:00+03:00", "task_moved", COL_NEW_QUESTIONS, COL_TRANSFER, "RNDM-66"),
+        _ev(
+            "f1",
+            U66,
+            "2026-12-16T00:23:00+03:00",
+            "task_moved",
+            COL_TRANSFER,
+            COL_NEW_QUESTIONS,
+            "RNDM-66",
+        ),
+        _ev(
+            "f2",
+            U66,
+            "2026-12-16T00:25:00+03:00",
+            "task_moved",
+            COL_NEW_QUESTIONS,
+            COL_TRANSFER,
+            "RNDM-66",
+        ),
         # RNDM-138: 16.12 00:25 «Новые вопросы»→«Перенос» (§23.2)
-        _ev("f3", U138, "2026-12-16T00:25:00+03:00", "task_moved", COL_NEW_QUESTIONS, COL_TRANSFER, "RNDM-138"),
+        _ev(
+            "f3",
+            U138,
+            "2026-12-16T00:25:00+03:00",
+            "task_moved",
+            COL_NEW_QUESTIONS,
+            COL_TRANSFER,
+            "RNDM-138",
+        ),
         # RNDM-148: 15.12 22:16 создана; 16.12 00:25 удалена (§23.3)
         _ev("f4", U148, "2026-12-15T22:16:00+03:00", "task_created", None, None, "RNDM-148"),
         _ev("f5", U148, "2026-12-16T00:25:00+03:00", "task_deleted", None, None, "RNDM-148"),
         # RNDM-149: 00:21 создание; 00:25 в «Готово»; 00:26 переименование; 00:27 выполнена (§23.4)
         _ev("f6", U149, "2026-12-16T00:21:00+03:00", "task_created", None, None, "RNDM-149"),
-        _ev("f7", U149, "2026-12-16T00:25:00+03:00", "task_moved", COL_NEW_QUESTIONS, COL_DONE, "RNDM-149"),
+        _ev(
+            "f7",
+            U149,
+            "2026-12-16T00:25:00+03:00",
+            "task_moved",
+            COL_NEW_QUESTIONS,
+            COL_DONE,
+            "RNDM-149",
+        ),
         _ev("f8", U149, "2026-12-16T00:26:00+03:00", "task_renamed", None, None, "RNDM-149"),
         _ev("f9", U149, "2026-12-16T00:27:00+03:00", "task_completed", None, None, "RNDM-149"),
         # RNDM-150: создана и удалена после полуночи (§23.5)
@@ -162,7 +194,14 @@ def meeting_1512_fixture() -> dict:
             "tasks_board_uuid": "1b889cc6-f953-4697-9e77-80077d24dffa",
             "fixture_note": "ограниченная фикстура из фактов спецификации §23; НЕ полный снимок",
         },
-        "meeting": {"date": "2026-12-15", "page": {"page_uuid": PAGE_147, "title": "Собрание 15.12.2026", "content_markdown": HEADER_MD}},
+        "meeting": {
+            "date": "2026-12-15",
+            "page": {
+                "page_uuid": PAGE_147,
+                "title": "Собрание 15.12.2026",
+                "content_markdown": HEADER_MD,
+            },
+        },
         "board_events": events,
         "tasks": tasks,
         "task_histories": histories,

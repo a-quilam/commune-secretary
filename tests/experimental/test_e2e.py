@@ -29,8 +29,10 @@ def _replay(tmp_path: Path):
     page = src.get_meeting_page("page-syn-1")
     events = list(src.get_board_events("").items)
     tasks = {uid: src.get_task(uid) for uid in ["task-100", "task-200"]}
-    histories = {"task-100": list(src.get_task_history("task-100").items),
-                 "task-200": list(src.get_task_history("task-200").items)}
+    histories = {
+        "task-100": list(src.get_task_history("task-100").items),
+        "task-200": list(src.get_task_history("task-200").items),
+    }
     return src, page, events, tasks, histories
 
 
@@ -38,8 +40,14 @@ def test_e2e_meeting_pipeline(tmp_path: Path):
     """Снимок→нормализация→реконструкция→классификация→решения→модель→протокол→диагностика."""
     src, page, events, tasks, histories = _replay(tmp_path)
     out = MeetingBuilder().build(
-        BuildInput(page=page, meeting_date="2026-12-15", board_events=events,
-                   tasks=tasks, task_histories=histories, data_origin="synthetic")
+        BuildInput(
+            page=page,
+            meeting_date="2026-12-15",
+            board_events=events,
+            tasks=tasks,
+            task_histories=histories,
+            data_origin="synthetic",
+        )
     )
     assert out.model is not None and out.doc is not None
     m = out.model
@@ -98,7 +106,13 @@ def test_no_telegram_no_yougile_writes_anywhere():
     for mod in (mp, mr, sp, ss, ys):
         with open(mod.__file__, encoding="utf-8") as fh:
             text = fh.read()
-        forbidden = ["sendMessage", "sendDocument", "sendRichMessage(", "requests.post", "urllib.request.urlopen"]
+        forbidden = [
+            "sendMessage",
+            "sendDocument",
+            "sendRichMessage(",
+            "requests.post",
+            "urllib.request.urlopen",
+        ]
         if mod is ys:
             forbidden = ["sendMessage", "sendDocument"]  # urllib в snapshot-слое отсутствует вовсе
         for f in forbidden:
@@ -108,7 +122,9 @@ def test_no_telegram_no_yougile_writes_anywhere():
 def test_no_llm_anywhere_in_core():
     """Инвариант 13: ядро не обращается к LLM API."""
     core_files = [
-        "commune_secretary/yougile", "commune_secretary/meeting", "commune_secretary/surveys",
+        "commune_secretary/yougile",
+        "commune_secretary/meeting",
+        "commune_secretary/surveys",
         "commune_secretary/experimental",
     ]
     from pathlib import Path as P
@@ -133,10 +149,23 @@ def test_survey_e2e_pipeline():
     COL_IN_WORK = "cb5d65c1-725f-4729-b46e-9103ae074e20"
     SA = "067b1910-403f-481f-84a5-2bcc1438ca4d"
     tasks = [
-        Task(uuid="t1", public_id="SYN-1", title="Задача А", column_id=COL_IN_WORK,
-             completed=False, stickers={SA: "Участник А"}, url="https://yougile.example/SYN-1"),
-        Task(uuid="t2", public_id="SYN-2", title="Задача Б", column_id=COL_IN_WORK,
-             completed=False, stickers={SA: "Участник Б"}),
+        Task(
+            uuid="t1",
+            public_id="SYN-1",
+            title="Задача А",
+            column_id=COL_IN_WORK,
+            completed=False,
+            stickers={SA: "Участник А"},
+            url="https://yougile.example/SYN-1",
+        ),
+        Task(
+            uuid="t2",
+            public_id="SYN-2",
+            title="Задача Б",
+            column_id=COL_IN_WORK,
+            completed=False,
+            stickers={SA: "Участник Б"},
+        ),
     ]
     planner = SurveyPlanner(resolver=IdentityResolver(synthetic_roster()))
     plan, _ = planner.build_plan(tasks, cycle_id="c-syn", meeting_date="2026-12-15")

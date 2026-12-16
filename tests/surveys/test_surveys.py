@@ -28,7 +28,14 @@ class M:
         self.all_names = list(names)
 
 
-ROSTER = [M(111, "Илья"), M(222, "Гоша"), M(333, "Яся"), M(444, "Влад"), M(555, "Аля", "pending"), M(666, "Архивный", "archived")]
+ROSTER = [
+    M(111, "Илья"),
+    M(222, "Гоша"),
+    M(333, "Яся"),
+    M(444, "Влад"),
+    M(555, "Аля", "pending"),
+    M(666, "Архивный", "archived"),
+]
 
 
 def _t(uuid, col, **kw):

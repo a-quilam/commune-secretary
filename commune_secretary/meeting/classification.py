@@ -129,10 +129,14 @@ class Classifier:
                 # правила ТЗ §18.3: допускается new, если нет свидетельств
                 # предыдущих собраний; они есть -> перенос/старое
                 cc.origin = QuestionOrigin.CARRIED if in_transfer_before else QuestionOrigin.OLD
-                cc.classification_reasons.append("prior meeting evidence; new-questions state alone does not make it new")
+                cc.classification_reasons.append(
+                    "prior meeting evidence; new-questions state alone does not make it new"
+                )
             else:
                 cc.origin = QuestionOrigin.OLD
-                cc.classification_reasons.append("prior meeting evidence; active card before meeting")
+                cc.classification_reasons.append(
+                    "prior meeting evidence; active card before meeting"
+                )
         elif created_during:
             cc.origin = QuestionOrigin.NEW
             cc.classification_reasons.append("created during meeting")
@@ -148,7 +152,9 @@ class Classifier:
             # создана заранее и находилась в «Новых вопросах» без свидетельств
             # прошлых собраний (ТЗ §18.3)
             cc.origin = QuestionOrigin.NEW
-            cc.classification_reasons.append("in new questions before meeting; no prior-meeting evidence")
+            cc.classification_reasons.append(
+                "in new questions before meeting; no prior-meeting evidence"
+            )
             if moved_to_transfer:
                 cc.carried_note = True  # перенос нового вопроса (ТЗ §18.4)
         elif col_before in CANDIDATE_COLUMNS_BEFORE - {COL_NEW_QUESTIONS, COL_TRANSFER}:
@@ -193,7 +199,12 @@ class Classifier:
             or created_during
             or any(ev.event_type is not EventType.TASK_CREATED for ev in timeline.all_events_during)
         )
-        if card.created_at and start and card.created_at > start and card.created_at <= (end or start):
+        if (
+            card.created_at
+            and start
+            and card.created_at > start
+            and card.created_at <= (end or start)
+        ):
             created_in_window = True
         else:
             created_in_window = False
@@ -203,7 +214,9 @@ class Classifier:
         elif in_transfer_before or in_newq_before or col_before in CANDIDATE_COLUMNS_BEFORE:
             # в повестке без изменений: повестка без подтверждения обсуждения (ТЗ §17.3)
             cc.membership = Membership.AGENDA_ONLY
-            cc.membership_reasons.append("was in agenda columns before meeting; no events during meeting")
+            cc.membership_reasons.append(
+                "was in agenda columns before meeting; no events during meeting"
+            )
         elif created_in_window:
             cc.membership = Membership.CONFIRMED
             cc.membership_reasons.append("created during meeting window")

@@ -133,13 +133,13 @@ class IdentityResolver:
             # которое на этом этапе не может быть установлено без карты
             # yougile_user -> участник; поэтому фиксируем оба набора.
             src.conflict = True
-            src.conflict_detail = (
-                "both sticker and assignedUserIds present; equivalence requires yougile-user mapping"
-            )
+            src.conflict_detail = "both sticker and assignedUserIds present; equivalence requires yougile-user mapping"
         return src
 
 
-def collect_assignees(task: Task, resolver: IdentityResolver) -> tuple[list[PersonRef], AssigneeSource]:
+def collect_assignees(
+    task: Task, resolver: IdentityResolver
+) -> tuple[list[PersonRef], AssigneeSource]:
     """Полный сбор ответственных задачи (ТЗ §25.3, §25.4).
 
     Возвращает (список PersonRef, источники). Автор и «Кто поднял вопрос?»
@@ -157,5 +157,11 @@ def collect_assignees(task: Task, resolver: IdentityResolver) -> tuple[list[Pers
     for uid in src.assigned_user_ids:
         # стандартное назначение: сопоставление по tg_id невозможно без карты;
         # сохраняем как несопоставленное свидетельство с raw-именем None
-        refs.append(PersonRef(raw_name=None, status=RecipientStatus.UNKNOWN_PERSON, candidates=[f"yougile_user:{uid}"]))
+        refs.append(
+            PersonRef(
+                raw_name=None,
+                status=RecipientStatus.UNKNOWN_PERSON,
+                candidates=[f"yougile_user:{uid}"],
+            )
+        )
     return refs, src

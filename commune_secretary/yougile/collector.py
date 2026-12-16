@@ -92,7 +92,9 @@ class MeetingCollector:
     def __init__(self, source, config: YouGileConfig | None = None, source_kind: str | None = None):
         self.source = source
         self.config = config or YouGileConfig()
-        self.source_kind = source_kind or getattr(source, "source_kind", DataSourceKind.REAL_YOUGILE.value)
+        self.source_kind = source_kind or getattr(
+            source, "source_kind", DataSourceKind.REAL_YOUGILE.value
+        )
 
     def collect(
         self,
@@ -121,7 +123,9 @@ class MeetingCollector:
 
         # 2) события доски «Задачи»
         try:
-            res = self.source.get_board_events(self.config.tasks_board_uuid, since=since, until=until)
+            res = self.source.get_board_events(
+                self.config.tasks_board_uuid, since=since, until=until
+            )
             out.board_events = list(res.items)
             out.completeness["board_events_complete"] = bool(res.complete)
             if not res.complete:

@@ -109,11 +109,15 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
                 elif name == "start":
                     header.start_time = value if TIME_RE.match(value) else None
                     if value and not TIME_RE.match(value):
-                        header.conflicts.append(f"MEETING_HEADER_CONFLICT: unparseable start time {value!r}")
+                        header.conflicts.append(
+                            f"MEETING_HEADER_CONFLICT: unparseable start time {value!r}"
+                        )
                 elif name == "end":
                     header.end_time = value if TIME_RE.match(value) else None
                     if value and not TIME_RE.match(value):
-                        header.conflicts.append(f"MEETING_HEADER_CONFLICT: unparseable end time {value!r}")
+                        header.conflicts.append(
+                            f"MEETING_HEADER_CONFLICT: unparseable end time {value!r}"
+                        )
                 continue
         # дата из заголовка страницы «Собрание 15.12.2026»
         m = DATE_RE.search(line)

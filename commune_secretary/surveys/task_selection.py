@@ -48,7 +48,9 @@ class TaskSelector:
             if t.archived is True:
                 out.excluded.append(self._ex(t, "archived=true"))
                 continue
-            if t.column_id not in (None,) and t.column_id not in {c.uuid for c in self.config.columns}:
+            if t.column_id not in (None,) and t.column_id not in {
+                c.uuid for c in self.config.columns
+            }:
                 out.excluded.append(self._ex(t, "column outside configured board columns"))
                 continue
 
@@ -82,7 +84,11 @@ class TaskSelector:
             # конфликт колонка/выполненность сохраняется с диагностикой (ТЗ §8.5)
             if t.completed is True and ok:
                 out.diagnostics.append(
-                    {"code": "TASK_STATE_CONFLICT", "message": "completed flag with polled column", "entity_id": t.public_id or t.uuid}
+                    {
+                        "code": "TASK_STATE_CONFLICT",
+                        "message": "completed flag with polled column",
+                        "entity_id": t.public_id or t.uuid,
+                    }
                 )
             out.selected.append(t)
         # стабильная сортировка: человекочитаемый ID, затем uuid

@@ -40,8 +40,13 @@ MEETING_END = ts("2026-12-16T00:30:00+03:00")
 
 def _ev(eid, tsk, t, etype, prev=None, new=None, **kw):
     return BoardEvent(
-        event_id=eid, timestamp=t, task_uuid=tsk, event_type=etype,
-        previous_column_id=prev, new_column_id=new, **kw,
+        event_id=eid,
+        timestamp=t,
+        task_uuid=tsk,
+        event_type=etype,
+        previous_column_id=prev,
+        new_column_id=new,
+        **kw,
     )
 
 
@@ -62,16 +67,43 @@ def test_rndm66_temporary_visit_to_new_questions_is_carried():
     """ТЗ §23.1: RNDM-66 — перенос→новые→перенос; не новая; решение 24.11 историческое."""
     u = "u66"
     events = [
-        _ev("e1", u, ts("2026-12-16T00:23:00+03:00"), EventType.TASK_MOVED, COL_TRANSFER, COL_NEW_QUESTIONS),
-        _ev("e2", u, ts("2026-12-16T00:25:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_TRANSFER),
+        _ev(
+            "e1",
+            u,
+            ts("2026-12-16T00:23:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_TRANSFER,
+            COL_NEW_QUESTIONS,
+        ),
+        _ev(
+            "e2",
+            u,
+            ts("2026-12-16T00:25:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_NEW_QUESTIONS,
+            COL_TRANSFER,
+        ),
     ]
     # предшествующая история: перенос в прошлом собрании
     prior = [
-        _ev("p1", u, ts("2026-12-09T12:00:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_TRANSFER),
+        _ev(
+            "p1",
+            u,
+            ts("2026-12-09T12:00:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_NEW_QUESTIONS,
+            COL_TRANSFER,
+        ),
     ]
-    t = Task(uuid=u, public_id="RNDM-66", title="Цели Рандома, куда мы движемся?",
-             description="24.11 Леша спросит у всех и сделает сводку",
-             column_id=COL_TRANSFER, completed=False, created_at=ts("2026-11-12T10:00:00+03:00"))
+    t = Task(
+        uuid=u,
+        public_id="RNDM-66",
+        title="Цели Рандома, куда мы движемся?",
+        description="24.11 Леша спросит у всех и сделает сводку",
+        column_id=COL_TRANSFER,
+        completed=False,
+        created_at=ts("2026-11-12T10:00:00+03:00"),
+    )
     out = _base_builder(events, {u: t}, {u: prior + events})
     q = out.model.question_by_uuid(u)
     assert q is not None
@@ -89,11 +121,24 @@ def test_rndm138_question_description_is_not_decision():
     """ТЗ §23.2: описание исходного вопроса не становится решением."""
     u = "u138"
     events = [
-        _ev("e1", u, ts("2026-12-16T00:25:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_TRANSFER),
+        _ev(
+            "e1",
+            u,
+            ts("2026-12-16T00:25:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_NEW_QUESTIONS,
+            COL_TRANSFER,
+        ),
     ]
-    t = Task(uuid=u, public_id="RNDM-138", title="Обсудить сообщение о воровстве",
-             description="Кто-то что-то украл — нужно обсудить на собрании.",
-             column_id=COL_TRANSFER, completed=False, created_at=ts("2026-12-08T10:00:00+03:00"))
+    t = Task(
+        uuid=u,
+        public_id="RNDM-138",
+        title="Обсудить сообщение о воровстве",
+        description="Кто-то что-то украл — нужно обсудить на собрании.",
+        column_id=COL_TRANSFER,
+        completed=False,
+        created_at=ts("2026-12-08T10:00:00+03:00"),
+    )
     out = _base_builder(events, {u: t}, {u: events})
     q = out.model.question_by_uuid(u)
     assert q.decision_kind.value == "decision_not_recorded"
@@ -107,7 +152,9 @@ def test_rndm148_created_and_deleted_stays_diagnostic():
         _ev("e1", u, ts("2026-12-15T22:16:00+03:00"), EventType.TASK_CREATED),
         _ev("e2", u, ts("2026-12-16T00:25:00+03:00"), EventType.TASK_DELETED),
     ]
-    t = Task(uuid=u, public_id="RNDM-148", title="Ремонт", deleted=True, column_id=None, completed=None)
+    t = Task(
+        uuid=u, public_id="RNDM-148", title="Ремонт", deleted=True, column_id=None, completed=None
+    )
     out = _base_builder(events, {u: t}, {u: events})
     # карточка не в основном протоколе как полноценный вопрос с решением
     q = out.model.question_by_uuid(u)
@@ -126,11 +173,25 @@ def test_rndm149_undated_description_is_candidate():
     u = "u149"
     events = [
         _ev("e1", u, ts("2026-12-16T00:21:00+03:00"), EventType.TASK_CREATED),
-        _ev("e2", u, ts("2026-12-16T00:25:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_DONE),
+        _ev(
+            "e2",
+            u,
+            ts("2026-12-16T00:25:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_NEW_QUESTIONS,
+            COL_DONE,
+        ),
         _ev("e3", u, ts("2026-12-16T00:27:00+03:00"), EventType.TASK_COMPLETED),
     ]
-    t = Task(uuid=u, public_id="RNDM-149", title="Бан марины:(", description="Забанили. Илья напишет.",
-             column_id=COL_DONE, completed=True, created_at=ts("2026-12-16T00:21:00+03:00"))
+    t = Task(
+        uuid=u,
+        public_id="RNDM-149",
+        title="Бан марины:(",
+        description="Забанили. Илья напишет.",
+        column_id=COL_DONE,
+        completed=True,
+        created_at=ts("2026-12-16T00:21:00+03:00"),
+    )
     out = _base_builder(events, {u: t}, {u: events})
     q = out.model.question_by_uuid(u)
     assert q.section is Section.NEW_QUESTIONS
@@ -164,8 +225,13 @@ def test_mass_transfer_not_duplicated_not_chronology():
     for i, u in enumerate(uuids):
         t = ts(f"2026-12-16T00:2{i}:00+03:00")
         events.append(_ev(f"e-{u}", u, t, EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_TRANSFER))
-        tasks[u] = Task(uuid=u, public_id=f"RNDM-{u[-3:]}", title=f"Вопрос {u}", column_id=COL_TRANSFER,
-                        created_at=ts("2026-12-10T00:00:00+03:00"))
+        tasks[u] = Task(
+            uuid=u,
+            public_id=f"RNDM-{u[-3:]}",
+            title=f"Вопрос {u}",
+            column_id=COL_TRANSFER,
+            created_at=ts("2026-12-10T00:00:00+03:00"),
+        )
         histories[u] = [events[-1]]
     out = _base_builder(events, tasks, histories)
     ids = [q.card.task_uuid for q in out.model.questions]
@@ -175,9 +241,24 @@ def test_mass_transfer_not_duplicated_not_chronology():
 def test_old_question_without_events_is_agenda_only():
     """ТЗ §17.3/§18.1: старая карточка без изменений — повестка, не «Обсудили»."""
     u = "u-old"
-    prior = [_ev("p1", u, ts("2026-12-10T12:00:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_IN_WORK)]
-    t = Task(uuid=u, public_id="RNDM-40", title="Старая задача", column_id=COL_IN_WORK, completed=False,
-             created_at=ts("2026-12-01T10:00:00+03:00"))
+    prior = [
+        _ev(
+            "p1",
+            u,
+            ts("2026-12-10T12:00:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_NEW_QUESTIONS,
+            COL_IN_WORK,
+        )
+    ]
+    t = Task(
+        uuid=u,
+        public_id="RNDM-40",
+        title="Старая задача",
+        column_id=COL_IN_WORK,
+        completed=False,
+        created_at=ts("2026-12-01T10:00:00+03:00"),
+    )
     out = _base_builder([], {u: t}, {u: prior})
     q = out.model.question_by_uuid(u)
     assert q.membership is Membership.AGENDA_ONLY
@@ -188,12 +269,33 @@ def test_repeated_transfer_preserves_carried_origin():
     """ТЗ §18.2: перенос→новые→снова перенос не делает вопрос новым."""
     u = "u-carry"
     events = [
-        _ev("e1", u, ts("2026-12-16T00:23:00+03:00"), EventType.TASK_MOVED, COL_TRANSFER, COL_NEW_QUESTIONS),
-        _ev("e2", u, ts("2026-12-16T00:25:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_TRANSFER),
+        _ev(
+            "e1",
+            u,
+            ts("2026-12-16T00:23:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_TRANSFER,
+            COL_NEW_QUESTIONS,
+        ),
+        _ev(
+            "e2",
+            u,
+            ts("2026-12-16T00:25:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_NEW_QUESTIONS,
+            COL_TRANSFER,
+        ),
     ]
-    prior = [_ev("p1", u, ts("2026-12-09T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_TRANSFER)]
-    t = Task(uuid=u, public_id="RNDM-66", title="Переносный вопрос", column_id=COL_TRANSFER,
-             created_at=ts("2026-11-20T10:00:00+03:00"))
+    prior = [
+        _ev("p1", u, ts("2026-12-09T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_TRANSFER)
+    ]
+    t = Task(
+        uuid=u,
+        public_id="RNDM-66",
+        title="Переносный вопрос",
+        column_id=COL_TRANSFER,
+        created_at=ts("2026-11-20T10:00:00+03:00"),
+    )
     out = _base_builder(events, {u: t}, {u: prior + events})
     q = out.model.question_by_uuid(u)
     assert q.origin is QuestionOrigin.CARRIED and q.section is Section.CARRIED_QUESTIONS
@@ -204,9 +306,17 @@ def test_end_column_change_does_not_rewrite_origin():
     u = "u-moved-later"
     # до собрания — «В работе» (старый вопрос); после собрания — «Готово»
     prior = [_ev("p1", u, ts("2026-12-10T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_IN_WORK)]
-    post = [_ev("p2", u, ts("2026-12-16T10:00:00+03:00"), EventType.TASK_MOVED, COL_IN_WORK, COL_DONE)]
-    t = Task(uuid=u, public_id="RNDM-88", title="Задача", column_id=COL_DONE, completed=True,
-             created_at=ts("2026-12-01T10:00:00+03:00"))
+    post = [
+        _ev("p2", u, ts("2026-12-16T10:00:00+03:00"), EventType.TASK_MOVED, COL_IN_WORK, COL_DONE)
+    ]
+    t = Task(
+        uuid=u,
+        public_id="RNDM-88",
+        title="Задача",
+        column_id=COL_DONE,
+        completed=True,
+        created_at=ts("2026-12-01T10:00:00+03:00"),
+    )
     out = _base_builder([], {u: t}, {u: prior + post})
     q = out.model.question_by_uuid(u)
     assert q.origin is QuestionOrigin.OLD
@@ -216,12 +326,33 @@ def test_no_duplicate_sections_for_one_uuid():
     """Инвариант 1 (ТЗ §31.12): UUID не в нескольких разделах."""
     u = "u-multi"
     events = [
-        _ev("e1", u, ts("2026-12-16T00:23:00+03:00"), EventType.TASK_MOVED, COL_TRANSFER, COL_NEW_QUESTIONS),
-        _ev("e2", u, ts("2026-12-16T00:25:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_TRANSFER),
+        _ev(
+            "e1",
+            u,
+            ts("2026-12-16T00:23:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_TRANSFER,
+            COL_NEW_QUESTIONS,
+        ),
+        _ev(
+            "e2",
+            u,
+            ts("2026-12-16T00:25:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_NEW_QUESTIONS,
+            COL_TRANSFER,
+        ),
     ]
-    prior = [_ev("p1", u, ts("2026-12-09T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_TRANSFER)]
-    t = Task(uuid=u, public_id="RNDM-66", title="X", column_id=COL_TRANSFER,
-             created_at=ts("2026-11-12T00:00:00+03:00"))
+    prior = [
+        _ev("p1", u, ts("2026-12-09T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_TRANSFER)
+    ]
+    t = Task(
+        uuid=u,
+        public_id="RNDM-66",
+        title="X",
+        column_id=COL_TRANSFER,
+        created_at=ts("2026-11-12T00:00:00+03:00"),
+    )
     out = _base_builder(events, {u: t}, {u: prior + events})
     sections = [q.section for q in out.model.questions if q.card.task_uuid == u]
     assert len(sections) <= 1
@@ -234,10 +365,24 @@ def test_order_stable_between_reruns():
         _ev("e2", "ub", ts("2026-12-16T00:22:00+03:00"), EventType.TASK_CREATED),
     ]
     tasks = {
-        "ua": Task(uuid="ua", public_id="RNDM-21", title="A", column_id=COL_NEW_QUESTIONS, created_at=ts("2026-12-16T00:21:00+03:00")),
-        "ub": Task(uuid="ub", public_id="RNDM-22", title="B", column_id=COL_NEW_QUESTIONS, created_at=ts("2026-12-16T00:22:00+03:00")),
+        "ua": Task(
+            uuid="ua",
+            public_id="RNDM-21",
+            title="A",
+            column_id=COL_NEW_QUESTIONS,
+            created_at=ts("2026-12-16T00:21:00+03:00"),
+        ),
+        "ub": Task(
+            uuid="ub",
+            public_id="RNDM-22",
+            title="B",
+            column_id=COL_NEW_QUESTIONS,
+            created_at=ts("2026-12-16T00:22:00+03:00"),
+        ),
     }
     histories = {"ua": [events[0]], "ub": [events[1]]}
     out1 = _base_builder(events, tasks, histories)
     out2 = _base_builder(list(reversed(events)), tasks, histories)
-    assert [q.card.task_uuid for q in out1.model.questions] == [q.card.task_uuid for q in out2.model.questions]
+    assert [q.card.task_uuid for q in out1.model.questions] == [
+        q.card.task_uuid for q in out2.model.questions
+    ]

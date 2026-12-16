@@ -99,7 +99,11 @@ def test_utc_to_msk_conversion_of_events():
 
 def test_find_page_by_date_no_latest_modified_substitution():
     pages = [
-        MeetingPage(page_uuid="p-old", title="Собрание 08.12.2026", updated_at=datetime(2026, 12, 10, tzinfo=None)),
+        MeetingPage(
+            page_uuid="p-old",
+            title="Собрание 08.12.2026",
+            updated_at=datetime(2026, 12, 10, tzinfo=None),
+        ),
         MeetingPage(page_uuid="p-target", title="Собрание 15.12.2026"),
     ]
     match = find_meeting_page(pages, "2026-12-15")

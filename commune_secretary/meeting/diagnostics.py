@@ -14,7 +14,7 @@ def build_diagnostics_json(out: BuildOutput) -> dict:
     """Машинное JSON-представление отчёта отбора (ТЗ §20)."""
     m = out.model
     included = []
-    for q in (m.questions if m else []):
+    for q in m.questions if m else []:
         included.append(
             {
                 "task_uuid": q.card.task_uuid,
@@ -71,7 +71,7 @@ def build_diagnostics_markdown(out: BuildOutput) -> str:
             lines.append(f"Диагностические коды: {', '.join(m.ambiguities)}")
     lines.append("")
     lines.append("## Включённые карточки")
-    for q in (m.questions if m else []):
+    for q in m.questions if m else []:
         lines.append("")
         lines.append(f"### {q.card.public_id or q.card.task_uuid} — {q.card.title or '?'}")
         section_title = {
@@ -86,9 +86,11 @@ def build_diagnostics_markdown(out: BuildOutput) -> str:
             lines.append(f"  - {r}")
         if q.decisions:
             for d in q.decisions:
-                mark = {"current": "Новое решение", "historical": "Предыдущее решение", "unknown": "Текст без даты"}[
-                    d.belongs_to
-                ]
+                mark = {
+                    "current": "Новое решение",
+                    "historical": "Предыдущее решение",
+                    "unknown": "Текст без даты",
+                }[d.belongs_to]
                 lines.append(f"- {mark} ({d.recorded_date or 'дата неизвестна'}): {d.text}")
         else:
             lines.append("- Новое решение не зафиксировано")

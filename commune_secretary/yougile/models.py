@@ -64,7 +64,9 @@ class BoardEvent:
     event_type: EventType = EventType.UNKNOWN
     previous_column_id: str | None = None
     new_column_id: str | None = None
-    previous_value: str | None = None  # универсальное прежнее значение (стикер/исполнители/название)
+    previous_value: str | None = (
+        None  # универсальное прежнее значение (стикер/исполнители/название)
+    )
     new_value: str | None = None
     source: str | None = None  # происхождение события (имя операции/адаптера)
     raw_event: dict | None = None

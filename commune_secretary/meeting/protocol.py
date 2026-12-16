@@ -84,7 +84,9 @@ class MeetingBuilder:
 
         # --- границы времени ---
         end_recorded = header.end_time is not None
-        boundaries = build_boundaries(meeting_date, header.start_time, header.end_time, end_recorded=end_recorded)
+        boundaries = build_boundaries(
+            meeting_date, header.start_time, header.end_time, end_recorded=end_recorded
+        )
         for a in boundaries.anomalies:
             code = a.split(":")[0]
             diags.add(code, a, entity="time_boundaries")
@@ -138,13 +140,11 @@ class MeetingBuilder:
             # собрания, не включается автоматически как полноценный вопрос —
             # сохраняется в диагностическом наборе без выдуманной причины.
             deleted_during = any(
-                ev.event_type is EventType.TASK_DELETED
-                and recon._during_meeting(ev.timestamp)
+                ev.event_type is EventType.TASK_DELETED and recon._during_meeting(ev.timestamp)
                 for ev in tl.all_events_during
             )
             created_during_flag = any(
-                ev.event_type is EventType.TASK_CREATED
-                and recon._during_meeting(ev.timestamp)
+                ev.event_type is EventType.TASK_CREATED and recon._during_meeting(ev.timestamp)
                 for ev in tl.all_events_during
             )
             if deleted_during and created_during_flag:
@@ -154,7 +154,9 @@ class MeetingBuilder:
                         "public_id": card.public_id,
                         "title": card.title,
                         "membership": "excluded",
-                        "reasons": ["TASK_DELETED: card created and deleted during meeting interval"],
+                        "reasons": [
+                            "TASK_DELETED: card created and deleted during meeting interval"
+                        ],
                         "diagnostics": ["TASK_DELETED"],
                         "classification": cc.classification_reasons,
                     }
@@ -178,12 +180,13 @@ class MeetingBuilder:
 
             # --- решения (ТЗ §19) ---
             created_during = any(
-                ev.event_type is EventType.TASK_CREATED
-                and recon._during_meeting(ev.timestamp)
+                ev.event_type is EventType.TASK_CREATED and recon._during_meeting(ev.timestamp)
                 for ev in tl.all_events_during
             )
             hist_available = _history_version_signal(inp.task_histories.get(uid, []))
-            dec = _extract_decisions(card.description, mdate, uid, card.public_id, created_during, hist_available)
+            dec = _extract_decisions(
+                card.description, mdate, uid, card.public_id, created_during, hist_available
+            )
             for code in dec.diagnostics:
                 diags.add(code.split(":")[0], code, entity="task", entity_id=uid)
 

@@ -41,7 +41,11 @@ class SummaryBuilder:
         return s
 
     def _row_for(self, plan: SurveyPlan, item, person, responses: list[Response]) -> dict:
-        mine = [r for r in responses if r.person.raw_name == person.raw_name and r.person.member_tg_id == person.member_tg_id]
+        mine = [
+            r
+            for r in responses
+            if r.person.raw_name == person.raw_name and r.person.member_tg_id == person.member_tg_id
+        ]
         fresh = [r for r in mine if r.plan_version == plan.version]
         stale = [r for r in mine if r.plan_version != plan.version]
         state = None
@@ -53,7 +57,11 @@ class SummaryBuilder:
             elif len(fresh) == len(states) and states == {AnswerState.PARTIALLY_ANSWERED}:
                 state = AnswerState.PARTIALLY_ANSWERED
             else:
-                state = AnswerState.PARTIALLY_ANSWERED if AnswerState.PARTIALLY_ANSWERED in states else None
+                state = (
+                    AnswerState.PARTIALLY_ANSWERED
+                    if AnswerState.PARTIALLY_ANSWERED in states
+                    else None
+                )
             comments = [r.comment for r in fresh if r.comment]
             comment = " | ".join(comments) if comments else None
         if stale:
@@ -75,7 +83,11 @@ class SummaryBuilder:
     @staticmethod
     def _delivery(person, has_answer: bool) -> str:
         if person.status is RecipientStatus.RESOLVED:
-            return DeliveryState.DELIVERED.value if has_answer or has_answer is not None else DeliveryState.DELIVERED.value
+            return (
+                DeliveryState.DELIVERED.value
+                if has_answer or has_answer is not None
+                else DeliveryState.DELIVERED.value
+            )
         if person.status in (RecipientStatus.NOT_ADMITTED, RecipientStatus.DM_UNAVAILABLE):
             return DeliveryState.NOT_DELIVERED.value
         return DeliveryState.NOT_PLANNED.value

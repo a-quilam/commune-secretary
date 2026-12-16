@@ -79,12 +79,12 @@ class RetryPolicy:
 
         Права/схема/авторизация не повторяются (ТЗ §10.3).
         """
-        return isinstance(
-            err, (SourceUnavailableError, SourceTimeoutError, RateLimitedError)
-        )
+        return isinstance(err, (SourceUnavailableError, SourceTimeoutError, RateLimitedError))
 
 
-def classify_http_error(status: int, body: str | None, retry_after: str | None = None) -> SourceError:
+def classify_http_error(
+    status: int, body: str | None, retry_after: str | None = None
+) -> SourceError:
     """Отобразить HTTP-ответ источника на иерархию ошибок (ТЗ §10.2).
 
     Секреты и содержимое тела не включаются в сообщение (короткий код).
@@ -212,7 +212,11 @@ class BaseSource:
                 if attempt >= self.retry.max_attempts or not self.retry.retryable(e):
                     raise
                 delay = self.retry.backoff(attempt)
-                if isinstance(e, RateLimitedError) and e.retry_after and self.retry.respect_retry_after:
+                if (
+                    isinstance(e, RateLimitedError)
+                    and e.retry_after
+                    and self.retry.respect_retry_after
+                ):
                     delay = max(delay, e.retry_after)
                 self.retry.sleep(delay)
             except Exception:
@@ -254,11 +258,15 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
     etype_raw = raw.get("type") or raw.get("eventType") or raw.get("action")
 
     # columns
-    prev_col = raw.get("previousColumnId") or raw.get("fromColumnId") or (
-        raw.get("columnFromId") if isinstance(raw, dict) else None
+    prev_col = (
+        raw.get("previousColumnId")
+        or raw.get("fromColumnId")
+        or (raw.get("columnFromId") if isinstance(raw, dict) else None)
     )
-    new_col = raw.get("newColumnId") or raw.get("toColumnId") or (
-        raw.get("columnToId") if isinstance(raw, dict) else None
+    new_col = (
+        raw.get("newColumnId")
+        or raw.get("toColumnId")
+        or (raw.get("columnToId") if isinstance(raw, dict) else None)
     )
 
     def _as_str(v: Any) -> str | None:
@@ -320,7 +328,9 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
     return ev
 
 
-def normalize_task(raw: dict, *, source_name: str = "", url_builder: Callable[[dict], str] | None = None) -> Task:
+def normalize_task(
+    raw: dict, *, source_name: str = "", url_builder: Callable[[dict], str] | None = None
+) -> Task:
     """Нормализация сырой карточки в Task (ТЗ §8.5, §25.3).
 
     Стикеры собираются в словарь uuid->значение. assignedUserIds сохраняются

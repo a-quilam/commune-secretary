@@ -63,7 +63,9 @@ class MCPSessionState:
     tools: dict[str, dict] = field(default_factory=dict)  # name -> tool schema
 
 
-def _post_json(url: str, payload: dict, headers: dict, timeout: float) -> tuple[int, dict, dict, str]:
+def _post_json(
+    url: str, payload: dict, headers: dict, timeout: float
+) -> tuple[int, dict, dict, str]:
     """POST JSON, вернуть (status, parsed_body, response_headers, text).
 
     Поддерживает ответы application/json и text/event-stream (MCP Streamable
@@ -102,7 +104,9 @@ def _post_json(url: str, payload: dict, headers: dict, timeout: float) -> tuple[
 class _UrllibTransport:
     """Минимальный HTTP-транспорт на stdlib (нет новых зависимостей, ТЗ §34)."""
 
-    def post(self, url: str, payload: dict, headers: dict, timeout: float) -> tuple[int, dict, dict, str]:
+    def post(
+        self, url: str, payload: dict, headers: dict, timeout: float
+    ) -> tuple[int, dict, dict, str]:
         return _post_json(url, payload, headers, timeout)
 
 
@@ -174,7 +178,12 @@ class MCPSource(BaseSource):
 
     def _rpc(self, method: str, params: dict | None = None) -> dict:
         """JSON-RPC вызов; переносит JSON-RPC/HTTP ошибки в иерархию SourceError."""
-        payload = {"jsonrpc": "2.0", "id": str(uuid_mod.uuid4()), "method": method, "params": params or {}}
+        payload = {
+            "jsonrpc": "2.0",
+            "id": str(uuid_mod.uuid4()),
+            "method": method,
+            "params": params or {},
+        }
         status, body, headers, _text = self.transport.post(
             self.endpoint, payload, self._headers(), self.timeout
         )
@@ -236,7 +245,9 @@ class MCPSource(BaseSource):
     def call_tool(self, logical: str, arguments: dict) -> dict:
         """Вызов инструмента с ретраями; возвращает распакованный контент."""
         name = self._tool_name(logical)
-        result = self._with_retry(lambda: self._rpc("tools/call", {"name": name, "arguments": arguments}))
+        result = self._with_retry(
+            lambda: self._rpc("tools/call", {"name": name, "arguments": arguments})
+        )
         content = result.get("content") or []
         texts = []
         for c in content:
@@ -257,7 +268,9 @@ class MCPSource(BaseSource):
     # ==== Реализация контракта YouGileSource ====
 
     def get_project_structure(self) -> dict:
-        return self.call_tool("get_project_tree", {"id": None, "cursor": None, "projectState": "active"})
+        return self.call_tool(
+            "get_project_tree", {"id": None, "cursor": None, "projectState": "active"}
+        )
 
     def list_meeting_pages(self) -> Result:
         data = self.call_tool("kb_list_pages", {"boardId": self.config.header_board_uuid})
@@ -276,14 +289,20 @@ class MCPSource(BaseSource):
 
     def get_meeting_page(self, page_uuid: str) -> MeetingPage:
         try:
-            data = self.call_tool("kb_get_page", {"pageId": page_uuid, "boardId": self.config.header_board_uuid})
+            data = self.call_tool(
+                "kb_get_page", {"pageId": page_uuid, "boardId": self.config.header_board_uuid}
+            )
         except SourceError as e:
-            raise ItemUnavailableError(f"meeting page {page_uuid} unavailable", item_id=page_uuid) from e
+            raise ItemUnavailableError(
+                f"meeting page {page_uuid} unavailable", item_id=page_uuid
+            ) from e
         raw = data.get("page") or data
         return MeetingPage(
             page_uuid=str(raw.get("id") or page_uuid),
             title=raw.get("title"),
-            content_markdown=raw.get("content") if isinstance(raw.get("content"), str) else _md_from_blocks(raw),
+            content_markdown=raw.get("content")
+            if isinstance(raw.get("content"), str)
+            else _md_from_blocks(raw),
             raw=raw,
         )
 
@@ -304,7 +323,9 @@ class MCPSource(BaseSource):
         try:
             data = self.call_tool("get_task_history", {"taskId": task_uuid})
         except SourceError as e:
-            raise ItemUnavailableError(f"task history {task_uuid} unavailable", item_id=task_uuid) from e
+            raise ItemUnavailableError(
+                f"task history {task_uuid} unavailable", item_id=task_uuid
+            ) from e
         events = data.get("events") or data.get("items") or []
         norm = [normalize_event(e, source_name="mcp") for e in events]
         return Result(items=norm, raw_pages=[data])
@@ -332,7 +353,10 @@ class MCPSource(BaseSource):
                 StickerDefinition(
                     uuid=str(raw.get("id") or ""),
                     title=str(raw.get("title") or ""),
-                    values=tuple(str(v.get("title") or v) for v in raw.get("states") or raw.get("values") or []),
+                    values=tuple(
+                        str(v.get("title") or v)
+                        for v in raw.get("states") or raw.get("values") or []
+                    ),
                 )
             )
         return Result(items=out, raw_pages=[data])

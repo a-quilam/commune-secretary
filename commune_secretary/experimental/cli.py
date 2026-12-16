@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import MutableMapping
 from pathlib import Path
@@ -34,33 +35,75 @@ EXIT_VALIDATION = 4
 
 CORE_VERSION = "0.2.0-alpha1"
 
+# Паттерны утечки секретов в сообщениях исключений (C1, ревизия 16.12):
+# заголовки Authorization/X-Api-Key и любые длинные Bearer-подобные
+# значения, попавшие в repr ошибки (urllib/httpx могут включать заголовки).
+_SECRET_PATTERNS = (
+    # C1 (ревизия 16.12): значение после «authorization[:=]» может само быть
+    # «Bearer TOKEN» — захват до конца строки снимает оба слоя за один проход
+    re.compile(r"(?i)(authorization\s*[:=]\s*).+"),
+    re.compile(r"(?i)(x-api-key\s*[:=]\s*)(\S+)"),
+    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}"),
+)
+
+
+def _safe_err(e: BaseException) -> str:
+    """Текст исключения без секретов (ТЗ §6.3): заголовки авторизации и
+    Bearer-токены маскируются; служебная диагностика не выводит токен."""
+    text = f"{type(e).__name__}: {e}"
+    for pat in _SECRET_PATTERNS:
+        text = pat.sub(lambda m: f"{m.group(1)}[REDACTED]", text)
+    return text
+
 # Секретный файл окружения (ТЗ §6.2–6.3): разбирается как данные (KEY=VALUE),
 # без shell; переменные процесса имеют приоритет. Путь фиксируется для тестов.
 _YOUGILE_ENV_FILE = Path.home() / ".config" / "horsec" / "yougile.env"
 
 
 def _parse_env_file(path: Path) -> dict:
-    """KEY=VALUE как данные; комментарии и пустые строки игнорируются (§6.2)."""
+    """KEY=VALUE как данные; комментарии и пустые строки игнорируются (§6.2).
+
+    C3 (ревизия 16.12): поддержан стандартный dotenv-синтаксис — `export
+    KEY=VALUE` (префикс `export` снимается) и значения в кавычках
+    (одинарных/двойных — снимаются). Некорректные имена ключей (не
+    [A-Za-z_][A-Za-z0-9_]*) отбрасываются, а не попадают в env с мусорным
+    именем.
+    """
     out: dict = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return out  # бинарный мусор вместо env-файла — тихий no-op (C2, §6.2)
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
         key = key.strip()
-        if key:
-            out[key] = value.strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue  # мусорное имя не попадает в env (C3)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        out[key] = value
     return out
 
 
 def _load_secret_env(env: dict | MutableMapping[str, str]) -> None:
     """Дополняет env токеном из защищённого файла; процессное окружение
-    приоритетно; отсутствующий файл — тихий no-op (§6.2–6.3)."""
+    приоритетно; отсутствующий или нечитаемый файл — тихий no-op (§6.2–6.3).
+
+    C2 (ревизия 16.12): «нечитаемый» — не только OSError: файл не в UTF-8
+    поднимает UnicodeDecodeError, который тоже не должен ломать диагностику
+    (§22).
+    """
     if not _YOUGILE_ENV_FILE.is_file():
         return
     try:
         parsed = _parse_env_file(_YOUGILE_ENV_FILE)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return  # нечитаемый файл не должен ломать диагностику (§22)
     for key, value in parsed.items():
         if key not in env:
@@ -117,7 +160,7 @@ def cmd_inspect_source(args: argparse.Namespace) -> int:
     try:
         st = src.get_project_structure()
     except Exception as e:  # noqa: BLE001 - CLI отчёт
-        print(f"source check failed: {e}")
+        print(f"source check failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
     print(json.dumps(st, ensure_ascii=False)[:1000])
     return EXIT_OK
@@ -186,7 +229,7 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
             print(f"snapshot saved: {path}")
         return EXIT_OK
     except Exception as e:  # noqa: BLE001
-        print(f"capture failed: {e}")
+        print(f"capture failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
 
 
@@ -220,11 +263,11 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
                 try:
                     tasks[uid] = src.get_task(uid)
                 except Exception as e:  # noqa: BLE001
-                    print(f"WARN task {uid} unavailable: {e}")
+                    print(f"WARN task {uid} unavailable: {_safe_err(e)}")
                 try:
                     histories[uid] = list(src.get_task_history(uid).items)
                 except Exception as e:  # noqa: BLE001
-                    print(f"WARN history {uid} unavailable: {e}")
+                    print(f"WARN history {uid} unavailable: {_safe_err(e)}")
             origin = "real_yougile"
         else:
             snap = src.snapshot if isinstance(src, SnapshotSource) else None
@@ -282,7 +325,7 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
         print(f"artifacts: {outdir}")
         return EXIT_OK
     except Exception as e:  # noqa: BLE001
-        print(f"reconstruct failed: {e}")
+        print(f"reconstruct failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
 
 
@@ -321,7 +364,7 @@ def cmd_validate_snapshot(args: argparse.Namespace) -> int:
     try:
         snap = SnapshotStore(Path(args.snapshot).parent).load(args.snapshot)
     except Exception as e:  # noqa: BLE001
-        print(f"SNAPSHOT_INVALID: {e}")
+        print(f"SNAPSHOT_INVALID: {_safe_err(e)}")
         return EXIT_VALIDATION
     from commune_secretary.yougile.snapshots import assert_no_secrets
 
@@ -349,7 +392,7 @@ def cmd_check_auth(args: argparse.Namespace) -> int:
     try:
         src.initialize()
     except Exception as e:  # noqa: BLE001
-        print(f"AUTH_FAILED: {type(e).__name__}: {e}")
+        print(f"AUTH_FAILED: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
     if not src.state.initialized:
         print("AUTH_FAILED: initialize did not complete")
@@ -364,7 +407,7 @@ def cmd_list_tools(args: argparse.Namespace) -> int:
     try:
         src.initialize()
     except Exception as e:  # noqa: BLE001
-        print(f"SOURCE_UNAVAILABLE: {type(e).__name__}: {e}")
+        print(f"SOURCE_UNAVAILABLE: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
     for name in sorted(src.state.tools):
         schema = src.state.tools[name]
@@ -405,7 +448,7 @@ def cmd_capture_tasks(args: argparse.Namespace) -> int:
         print(f"tasks captured: {len(tasks)}; origin: {origin}; artifacts: {path}")
         return EXIT_OK
     except Exception as e:  # noqa: BLE001
-        print(f"capture-tasks failed: {type(e).__name__}: {e}")
+        print(f"capture-tasks failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
 
 
@@ -483,7 +526,7 @@ def cmd_simulate_summary(args: argparse.Namespace) -> int:
         print(f"summary rows: {len(summary.rows)}; artifacts: {outdir}")
         return EXIT_OK
     except Exception as e:  # noqa: BLE001
-        print(f"simulate-summary failed: {type(e).__name__}: {e}")
+        print(f"simulate-summary failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
 
 
@@ -577,7 +620,7 @@ def cmd_plan_surveys(args: argparse.Namespace) -> int:
         print(f"plan items: {len(plan.items)}; drafts: {len(drafts)}; artifacts: {outdir}")
         return EXIT_OK
     except Exception as e:  # noqa: BLE001
-        print(f"plan-surveys failed: {e}")
+        print(f"plan-surveys failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
 
 

@@ -10,8 +10,10 @@ import pytest
 
 from commune_secretary.yougile.errors import (
     AuthRequiredError,
+    ItemUnavailableError,
     RateLimitedError,
     SchemaMismatchError,
+    SourceError,
     SourceTimeoutError,
     SourceUnavailableError,
 )
@@ -308,7 +310,10 @@ def test_mcp_source_has_no_llm_and_no_telegram_imports():
         assert "sendMessage(" not in text
         assert "openai" not in text.lower()
         assert "anthropic" not in text.lower()
-        assert "llm" not in text.lower().replace("llm_api", "") or True
+        # «llm» допустим только в отрицательном контексте («без LLM», «llm_api»
+        # в служебных именах тестов); любое иное вхождение — использование LLM.
+        cleaned = text.lower().replace("без llm", "").replace("llm_api", "")
+        assert "llm" not in cleaned
 
 
 def test_meeting_builder_is_pure():
@@ -487,3 +492,168 @@ def test_expired_session_id_from_server_replaces_stale_one():
     s.transport = r
     s.get_project_structure()
     assert s.state.session_id == "s2"
+
+
+# ==== Регрессионные тесты по независимой ревизии 16.12.2026 (M-блок) ====
+
+
+def test_default_retry_is_bounded_not_noop():
+    """M1 (ревизия 16.12): MCPSource без явного retry (путь CLI from_env)
+    получает ограниченные повторы преходящих ошибок, а не max_attempts=1."""
+    t = _StaticTransport(status=503)
+    s = MCPSource(lambda: "tok", transport=t)  # retry не передан
+    assert s.retry.max_attempts > 1  # дефолт — ограниченный ретрай, не no-op
+    with pytest.raises(SourceUnavailableError):
+        s.initialize()  # initialize — rpc-метод, не ретраится (см. test_http_500...)
+    before = t.calls
+    with pytest.raises(SourceUnavailableError):
+        s.get_project_structure()  # tools-вызов — через _with_retry
+    assert t.calls - before == s.retry.max_attempts  # ограниченный повтор выполнен
+
+
+class _ExpiredOnceTransport(FakeTransport):
+    """Первый tools/call → 404 «Session not found»; последующие — успешно."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.tool_calls = 0
+
+    def post(self, url, payload, headers, timeout):
+        if payload.get("method") == "tools/call":
+            self.tool_calls += 1
+            if self.tool_calls == 1:
+                return (
+                    404,
+                    {"error": {"code": -32001, "message": "Session not found"}},
+                    {},
+                    "",
+                )
+        return super().post(url, payload, headers, timeout)
+
+
+class _AlwaysExpiredTransport(FakeTransport):
+    """Любой tools/call → 404 «Session not found»; initialize/tools/list — ок."""
+
+    def post(self, url, payload, headers, timeout):
+        if payload.get("method") == "tools/call":
+            return (
+                404,
+                {"error": {"code": -32001, "message": "Session not found"}},
+                {},
+                "",
+            )
+        return super().post(url, payload, headers, timeout)
+
+
+def test_session_expired_reinitializes_once_and_retries():
+    """M2 (ревизия 16.12): HTTP 404 «Session not found» на tools-вызове —
+    ровно один re-initialize, запрос повторяется успешно."""
+    t = _ExpiredOnceTransport()
+    s = _src(t)
+    s.initialize()
+    first_init = s.state.session_id
+    st = s.get_project_structure()  # 404 → re-init → успешный повтор
+    assert st["tree"]["title"] == "РанДом"
+    inits = [c for c in t.calls if c.get("method") == "initialize"]
+    assert len(inits) == 2  # исходный + ровно один re-initialize (M2)
+    assert s.state.session_id == first_init  # сессия пере-выдана тем же значением
+
+
+def test_session_expired_second_failure_raises_not_loop():
+    """M2: повторный отказ после re-initialize — исключение, не бесконечный
+    цикл re-initialize."""
+    a = _AlwaysExpiredTransport()
+    s = _src(a)
+    s.initialize()  # исходная инициализация (init #1)
+    with pytest.raises(SourceError) as ei:
+        s.get_project_structure()  # tools/call 404 → re-init (init #2) → снова 404 → raise
+    inits = [c for c in a.calls if c.get("method") == "initialize"]
+    assert len(inits) == 2  # исходный + один re-initialize; третий не начался
+    assert "after re-initialize" in str(ei.value)
+
+
+def test_initialize_failing_tools_list_raises_not_partial_success():
+    """M4 (ревизия 16.12): ошибка tools/list не глотается — initialize()
+    поднимает исключение (иначе CLI печатает AUTH_OK при неработающем
+    источнике), частичное состояние сброшено."""
+    t = FakeTransport(tools=False)  # tools/list вернёт пустой список — не ошибка
+
+    class BrokenTools(FakeTransport):
+        def post(self, url, payload, headers, timeout):
+            if payload.get("method") == "tools/list":
+                return 500, {}, {}, ""
+            return super().post(url, payload, headers, timeout)
+
+    b = BrokenTools()
+    b.status = t.status
+    b.auth = t.auth
+    b.tools = t.tools
+    s = _src(b)
+    with pytest.raises(SourceUnavailableError):
+        s.initialize()
+    assert not s.state.initialized  # частичное состояние сброшено (M4)
+    assert s.state.session_id is None
+
+
+def test_transit_errors_not_swallowed_by_item_unavailable():
+    """M3 (ревизия 16.12): get_task/get_meeting_page/get_task_history не
+    оборачивают транзитные ошибки (timeout/unavailable/rate-limit) в
+    ItemUnavailableError — класс сохраняется для ретраев и диагностики."""
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+
+    class FailCalls(FakeTransport):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.fail_with = SourceTimeoutError("slow")
+
+        def post(self, url, payload, headers, timeout):
+            if payload.get("method") == "tools/call":
+                raise self.fail_with
+            return super().post(url, payload, headers, timeout)
+
+    for fail_with, expected in (
+        (SourceTimeoutError("slow"), SourceTimeoutError),
+        (SourceUnavailableError("down"), SourceUnavailableError),
+        (RateLimitedError("flood", retry_after=1.0), RateLimitedError),
+    ):
+        f = FailCalls()
+        f.status = t.status
+        f.auth = t.auth
+        f.tools = t.tools
+        f.fail_with = fail_with
+        s.transport = f
+        with pytest.raises(expected):
+            s.get_meeting_page("p1")
+        with pytest.raises(expected):
+            s.get_task("t1")
+        with pytest.raises(expected):
+            s.get_task_history("t1")
+
+
+def test_genuine_missing_item_still_maps_to_item_unavailable():
+    """M3 (обратная сторона): «не найдено» (tools/call error) по-прежнему
+    маппится в ItemUnavailableError — семантика «отсутствует» сохранена."""
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+
+    class NotFound(FakeTransport):
+        def post(self, url, payload, headers, timeout):
+            if payload.get("method") == "tools/call":
+                return (
+                    200,
+                    {"error": {"code": -32602, "message": "not found"}},
+                    {},
+                    "",
+                )
+            return super().post(url, payload, headers, timeout)
+
+    n = NotFound()
+    n.status = t.status
+    n.auth = t.auth
+    n.tools = t.tools
+    s.transport = n
+    with pytest.raises(ItemUnavailableError):
+        s.get_meeting_page("nope")

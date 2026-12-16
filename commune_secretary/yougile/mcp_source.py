@@ -35,9 +35,11 @@ from .errors import (
     AuthRequiredError,
     ItemUnavailableError,
     PermissionDeniedError,
+    RateLimitedError,
     SchemaMismatchError,
     SourceError,
     SourceTimeoutError,
+    SourceUnavailableError,
 )
 from .models import MeetingPage, StickerDefinition, Task
 from .source import (
@@ -51,6 +53,10 @@ from .source import (
 
 MCP_ENDPOINT_DEFAULT = "https://yougile.com/data/ai/mcp"
 PROTOCOL_VERSION = "2025-06-18"
+
+# CLI-путь (from_env без явного retry) получает ограниченные повторы
+# преходящих ошибок по умолчанию (§24, ревизия 16.12: M1) — не no-op.
+_CLI_DEFAULT_RETRY = RetryPolicy(max_attempts=3, base_delay=0.5, max_delay=8.0)
 
 # HTTP-транспорт (инжектируется; по умолчанию urllib stdlib — без новых зависимостей)
 
@@ -149,13 +155,16 @@ class MCPSource(BaseSource):
         transport: Any = None,
         retry: RetryPolicy | None = None,
     ):
-        super().__init__(retry)
+        # §24 (M1): без явного retry — ограниченный повтор преходящих ошибок,
+        # а не no-op: production-путь CLI использует from_env без retry.
+        super().__init__(retry if retry is not None else _CLI_DEFAULT_RETRY)
         self._token_provider = token_provider
         self.endpoint = endpoint
         self.config = config or YouGileConfig()
         self.timeout = timeout
         self.transport = transport or _UrllibTransport()
         self.state = MCPSessionState()
+        self._reinitializing = False  # защита от рекурсии re-initialize (M2)
 
     @classmethod
     def from_env(cls, env: dict | None = None, **kwargs: Any) -> MCPSource:
@@ -181,7 +190,12 @@ class MCPSource(BaseSource):
         return h
 
     def _rpc(self, method: str, params: dict | None = None) -> dict:
-        """JSON-RPC вызов; переносит JSON-RPC/HTTP ошибки в иерархию SourceError."""
+        """JSON-RPC вызов; переносит JSON-RPC/HTTP ошибки в иерархию SourceError.
+
+        Истечение сессии (§24, M2): HTTP 404 после initialize или JSON-RPC
+        «Session not found» — сессия сбрасывается и выполняется ровно один
+        re-initialize, затем запрос повторяется; повторный отказ — исключение.
+        """
         payload = {
             "jsonrpc": "2.0",
             "id": str(uuid_mod.uuid4()),
@@ -199,11 +213,27 @@ class MCPSource(BaseSource):
         sid = headers.get("mcp-session-id")
         if sid:
             self.state.session_id = sid
+        err = body.get("error") if isinstance(body, dict) else None
+        session_expired = (
+            not self._reinitializing
+            and method != "initialize"
+            and self.state.initialized
+            and (
+                status == 404
+                or (
+                    err is not None
+                    and (
+                        str(err.get("message") or "").lower().startswith("session not found")
+                    )
+                )
+            )
+        )
+        if session_expired:
+            return self._reinitialize_and_retry(payload)
         if status in (401, 403, 429) or status >= 500:
             raise classify_http_error(status, None, headers.get("retry-after"))
         if status >= 400:
             raise SourceError(f"MCP endpoint returned HTTP {status}")
-        err = body.get("error") if isinstance(body, dict) else None
         if err:
             code = err.get("code")
             msg = str(err.get("message") or "mcp error")
@@ -217,8 +247,52 @@ class MCPSource(BaseSource):
             raise SchemaMismatchError("MCP response has no result field")
         return result
 
+    def _reinitialize_and_retry(self, payload: dict) -> dict:
+        """Истёкшая сессия: полный re-initialize и один повтор исходного вызова.
+
+        Повтор выполняется без захода в ветку session_expired (initialize
+        сбрасывает флаги), поэтому вторая неудача поднимается как обычная
+        ошибка, а не бесконечный цикл (§24, M2).
+        """
+        self.state.session_id = None
+        self.state.initialized = False
+        self.state.tools.clear()
+        self._reinitializing = True
+        try:
+            self.initialize()
+        finally:
+            self._reinitializing = False
+        retry_payload = dict(payload)
+        retry_payload["id"] = str(uuid_mod.uuid4())
+        status, body, headers, _text = self.transport.post(
+            self.endpoint, retry_payload, self._headers(), self.timeout
+        )
+        sid = headers.get("mcp-session-id")
+        if sid:
+            self.state.session_id = sid
+        if status in (401, 403, 429) or status >= 500:
+            raise classify_http_error(status, None, headers.get("retry-after"))
+        if status >= 400:
+            raise SourceError(f"MCP endpoint returned HTTP {status} after re-initialize")
+        err = body.get("error") if isinstance(body, dict) else None
+        if err:
+            code = err.get("code")
+            msg = str(err.get("message") or "mcp error")
+            raise SourceError(f"MCP error {code}: {msg} (after re-initialize)")
+        result = body.get("result") if isinstance(body, dict) else None
+        if result is None:
+            raise SchemaMismatchError("MCP response has no result field after re-initialize")
+        return result
+
     def initialize(self) -> dict:
-        """MCP initialize + уведомление; собирает фактический список инструментов."""
+        """MCP initialize + уведомление; собирает фактический список инструментов.
+
+        Ошибка tools/list (§24, M4) не глотается: недоступный список
+        инструментов — не «успешная инициализация», иначе CLI печатает
+        AUTH_OK при неработающем источнике. Повторная неудача initialize()
+        идёт без re-initialize (ветка session_expired отключена).
+        """
+        saved_reinit = self._reinitializing
         result = self._rpc(
             "initialize",
             {
@@ -234,8 +308,15 @@ class MCPSource(BaseSource):
             tools = self._rpc("tools/list", {})
             for t in tools.get("tools", []):
                 self.state.tools[str(t.get("name"))] = t
-        except SourceError:
-            pass
+        except SourceError as e:
+            # M4: сброс partial-состояния — инициализация не завершена
+            self.state.initialized = False
+            self.state.session_id = None
+            raise SourceUnavailableError(
+                f"MCP initialize incomplete: tools/list failed: {e}"
+            ) from e
+        finally:
+            self._reinitializing = saved_reinit
         return result
 
     def _tool_name(self, logical: str) -> str:
@@ -366,11 +447,18 @@ class MCPSource(BaseSource):
         res.items = pages
         return res
 
+    # Транзитные ошибки (M3, ревизия 16.12): retry-классы не «развенчивают»
+    # существование объекта — их нужно пропускать дальше без подмены классом
+    # ItemUnavailableError, чтобы ретраи/бэкофф и диагностика работали.
+    _TRANSIT_ERRORS = (SourceTimeoutError, SourceUnavailableError, RateLimitedError)
+
     def get_meeting_page(self, page_uuid: str) -> MeetingPage:
         try:
             data = self.call_tool(
                 "kb_get_page", {"pageId": page_uuid, "boardId": self.config.header_board_uuid}
             )
+        except self._TRANSIT_ERRORS:
+            raise  # тайм-аут/недоступность/лимит — не «страница отсутствует» (M3)
         except SourceError as e:
             raise ItemUnavailableError(
                 f"meeting page {page_uuid} unavailable", item_id=page_uuid
@@ -403,6 +491,8 @@ class MCPSource(BaseSource):
             res = self._paginate_tool(
                 "get_task_history", {"taskId": task_uuid}, ("events",), id_field="event_id"
             )
+        except self._TRANSIT_ERRORS:
+            raise  # тайм-аут/недоступность/лимит — не «история отсутствует» (M3)
         except SourceError as e:
             raise ItemUnavailableError(
                 f"task history {task_uuid} unavailable", item_id=task_uuid
@@ -414,6 +504,8 @@ class MCPSource(BaseSource):
     def get_task(self, task_uuid: str) -> Task:
         try:
             data = self.call_tool("get_task_data", {"taskId": task_uuid})
+        except self._TRANSIT_ERRORS:
+            raise  # тайм-аут/недоступность/лимит — не «задача отсутствует» (M3)
         except SourceError as e:
             raise ItemUnavailableError(f"task {task_uuid} unavailable", item_id=task_uuid) from e
         raw = data.get("task") or data

@@ -136,18 +136,32 @@ class Classifier:
         elif created_during:
             cc.origin = QuestionOrigin.NEW
             cc.classification_reasons.append("created during meeting")
-        elif col_before == COL_NEW_QUESTIONS or moved_to_newq:
+        elif in_transfer_before:
+            # ТЗ §18.2: находилась в «Переносе» до собрания — перенесённый вопрос.
+            # Временный заход в «Новые вопросы» (§18.2, §23.1) не делает её новой.
+            cc.origin = QuestionOrigin.CARRIED
+            cc.classification_reasons.append("in transfer column before meeting (reconstructed)")
+            if came_from_transfer and moved_to_newq:
+                cc.classification_reasons.append("temporary visit to new questions ignored")
+            cc.carried_note = True
+        elif col_before == COL_NEW_QUESTIONS:
             # создана заранее и находилась в «Новых вопросах» без свидетельств
             # прошлых собраний (ТЗ §18.3)
             cc.origin = QuestionOrigin.NEW
             cc.classification_reasons.append("in new questions before meeting; no prior-meeting evidence")
-        elif col_before == COL_TRANSFER:
-            cc.origin = QuestionOrigin.CARRIED
-            cc.classification_reasons.append("in transfer column before meeting")
-            cc.carried_note = True
+            if moved_to_transfer:
+                cc.carried_note = True  # перенос нового вопроса (ТЗ §18.4)
         elif col_before in CANDIDATE_COLUMNS_BEFORE - {COL_NEW_QUESTIONS, COL_TRANSFER}:
             cc.origin = QuestionOrigin.OLD
             cc.classification_reasons.append("active execution column before meeting")
+        elif moved_to_newq:
+            # колонка до собрания неизвестна; заход в «Новые вопросы» —
+            # только предварительная классификация (ТЗ §18.3, §18.6)
+            cc.origin = QuestionOrigin.NEW
+            cc.classification_reasons.append(
+                "TASK_CLASSIFICATION_UNCERTAIN: new-questions visit without recoverable before-state (preliminary)"
+            )
+            cc.diagnostics.append("TASK_CLASSIFICATION_UNCERTAIN")
         else:
             cc.origin = QuestionOrigin.UNKNOWN
             cc.classification_reasons.append("TASK_CLASSIFICATION_UNCERTAIN: insufficient history")

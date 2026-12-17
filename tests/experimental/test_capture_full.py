@@ -270,6 +270,28 @@ def test_capture_source_gaps_become_diagnostics(fake, tmp_path, capsys):
     assert "extra.prehistory_events: 0" in o
 
 
+def test_capture_collector_error_messages_are_redacted(fake, tmp_path):
+    """Критерий 6: тексты диагностик коллектора в errors маскируются —
+    секрет из исключения источника не попадает в снимок."""
+
+    real_get_task = fake.get_task
+
+    def flaky(task_uuid: str):
+        if task_uuid == "task-2":
+            raise SourceError("Authorization: Bearer supersecret123 failed")
+        return real_get_task(task_uuid)
+
+    fake.get_task = flaky
+    out = tmp_path / "snap"
+    assert _run(tmp_path, out) == cli.EXIT_OK
+    snap = json.loads(list(out.glob("*.json"))[0].read_text(encoding="utf-8"))
+    assert "task-2" in snap["completeness"].get("tasks_incomplete", [])
+    joined = json.dumps(snap["errors"], ensure_ascii=False)
+    assert "supersecret123" not in joined
+    assert "[REDACTED]" in joined
+    assert assert_no_secrets(snap) == []
+
+
 def test_capture_validate_snapshot_prints_extra_sections(fake, tmp_path, capsys):
     """Шаг 4: validate-snapshot принимает снимок с extra и печатает наличие."""
     out = tmp_path / "snap"

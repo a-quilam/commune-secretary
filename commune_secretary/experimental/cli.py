@@ -294,6 +294,16 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
             )
 
         # ТЗ §8.1/§23: capture-meeting сохраняет защищённый локальный снимок.
+        # Сообщения диагностик (в т.ч. из коллектора) маскируются: текст
+        # исключения источника не должен содержать секретов (§6.3).
+        errors_payload = [
+            {
+                k: (_redact(v) if k == "message" and isinstance(v, str) else v)
+                for k, v in e.items()
+                if v is not None
+            }
+            for e in payload["errors"]
+        ]
         store = SnapshotStore(outdir)
         snapshot = store.build_snapshot(
             source_kind="real_yougile",
@@ -305,7 +315,7 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
             task_histories=payload["task_histories"],
             sticker_definitions=payload["sticker_definitions"],
             completeness=payload["completeness"],
-            errors=payload["errors"]
+            errors=errors_payload
             + [{k: v for k, v in e.items() if v is not None} for e in diag.entries],
             extra=extra,
         )

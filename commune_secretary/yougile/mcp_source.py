@@ -54,6 +54,12 @@ from .source import (
 MCP_ENDPOINT_DEFAULT = "https://yougile.com/data/ai/mcp"
 PROTOCOL_VERSION = "2025-06-18"
 
+# Фактический контракт MCP (ТЗ Y2, probe15/probe18 16.12.2026): аргументы
+# get_event_history — {start, end, filters, cursor}; boardId недопустим
+# («unknown arguments boardId»). start/end — ISO-строки с зоной; start по
+# умолчанию — подтверждённая живым вызовом константа.
+EVENT_START_DEFAULT = "2019-01-01T00:00:00+03:00"
+
 # CLI-путь (from_env без явного retry) получает ограниченные повторы
 # преходящих ошибок по умолчанию (§24, ревизия 16.12: M1) — не no-op.
 _CLI_DEFAULT_RETRY = RetryPolicy(max_attempts=3, base_delay=0.5, max_delay=8.0)
@@ -500,16 +506,17 @@ class MCPSource(BaseSource):
 
     def get_meeting_page(self, page_uuid: str) -> MeetingPage:
         try:
-            data = self.call_tool(
-                "kb_get_page", {"pageId": page_uuid, "boardId": self.config.header_board_uuid}
-            )
+            # Y2 (probe15): kb_get_page принимает {id, cursor}, не pageId/boardId.
+            data = self.call_tool("kb_get_page", {"id": page_uuid, "cursor": None})
         except self._TRANSIT_ERRORS:
             raise  # тайм-аут/недоступность/лимит — не «страница отсутствует» (M3)
         except SourceError as e:
             raise ItemUnavailableError(
                 f"meeting page {page_uuid} unavailable", item_id=page_uuid
             ) from e
-        raw = data.get("page") or data
+        raw = data.get("page")
+        if not isinstance(raw, dict):
+            raise SchemaMismatchError("kb_get_page: response has no 'page' object")
         return MeetingPage(
             page_uuid=str(raw.get("id") or page_uuid),
             title=raw.get("title"),
@@ -522,11 +529,16 @@ class MCPSource(BaseSource):
     def get_board_events(
         self, board_uuid: str, since: datetime | None = None, until: datetime | None = None
     ) -> Result:
-        args: dict[str, Any] = {"boardId": board_uuid}
-        if since is not None:
-            args["since"] = since.isoformat()
-        if until is not None:
-            args["until"] = until.isoformat()
+        # Y2 (probe15): get_event_history — только {start, end, filters, cursor};
+        # boardId недопустим («unknown arguments boardId»). Фильтр по доске не
+        # передаём (формат не подтверждён); фильтрация по boardId события/карточки
+        # выполняется на уровне нормализации — вне Y2 (зафиксировано).
+        args: dict[str, Any] = {
+            "start": since.isoformat() if since is not None else EVENT_START_DEFAULT,
+            "end": until.isoformat() if until is not None else None,
+            "filters": None,
+            "cursor": None,
+        }
         res = self._paginate_tool("get_event_history", args, ("events",), id_field="event_id")
         norm = [normalize_event(e, source_name="mcp") for e in res.items]
         res.items = norm
@@ -534,8 +546,13 @@ class MCPSource(BaseSource):
 
     def get_task_history(self, task_uuid: str) -> Result:
         try:
+            # Y2 (probe15): get_task_history принимает {id, start, end, cursor},
+            # не taskId; history без диапазона — id + cursor.
             res = self._paginate_tool(
-                "get_task_history", {"taskId": task_uuid}, ("events",), id_field="event_id"
+                "get_task_history",
+                {"id": task_uuid, "cursor": None},
+                ("events",),
+                id_field="event_id",
             )
         except self._TRANSIT_ERRORS:
             raise  # тайм-аут/недоступность/лимит — не «история отсутствует» (M3)
@@ -549,23 +566,30 @@ class MCPSource(BaseSource):
 
     def get_task(self, task_uuid: str) -> Task:
         try:
-            data = self.call_tool("get_task_data", {"taskId": task_uuid})
+            # Y2 (probe15): get_task_data принимает {id, cursor}, не taskId.
+            data = self.call_tool("get_task_data", {"id": task_uuid, "cursor": None})
         except self._TRANSIT_ERRORS:
             raise  # тайм-аут/недоступность/лимит — не «задача отсутствует» (M3)
         except SourceError as e:
             raise ItemUnavailableError(f"task {task_uuid} unavailable", item_id=task_uuid) from e
-        raw = data.get("task") or data
+        raw = data.get("taskFullInfo")
+        if not isinstance(raw, dict):
+            raise SchemaMismatchError("get_task_data: response has no 'taskFullInfo' object")
         return normalize_task(raw, source_name="mcp")
 
     def list_open_tasks(self) -> Result:
+        # Y2 (probe15): search_tasks фильтрует по boardId, список — в items.
         res = self._paginate_tool(
-            "search_tasks", {"boardId": self.config.tasks_board_uuid}, ("tasks",)
+            "search_tasks", {"boardId": self.config.tasks_board_uuid}, ("items",)
         )
         res.items = [normalize_task(raw, source_name="mcp") for raw in res.items]
         return res
 
     def list_stickers(self) -> Result:
-        res = self._paginate_tool("list_stickers", {}, ("stickers",))
+        # Y2 (probe18): подтверждённый вызов {id: "", cursor: None} → 10 стикеров.
+        res = self._paginate_tool(
+            "list_stickers", {"id": "", "cursor": None}, ("availableStickers",)
+        )
         out = []
         for raw in res.items:
             out.append(

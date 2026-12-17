@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -139,13 +140,20 @@ class FakeTransport:
                 ]
             }
         if name == "get_task_history":
-            return {"events": []}
+            return {"events": [], "nextCursor": None, "pageSize": 100}
         if name == "get_task_data":
-            return {"task": {"id": "u1", "title": "T"}}
+            # Y2 (probe, 16.12): ответ содержит taskFullInfo/nextCursor/totalMessages
+            return {
+                "taskFullInfo": {"id": "u1", "title": "T"},
+                "nextCursor": None,
+                "totalMessages": 0,
+            }
         if name == "search_tasks":
-            return {"tasks": [{"id": "u1", "title": "T", "completed": False}]}
+            # Y2: search_tasks возвращает items/totalItems (не tasks)
+            return {"items": [{"id": "u1", "title": "T", "completed": False}], "totalItems": 1}
         if name == "list_stickers":
-            return {"stickers": [{"id": "s1", "title": "Ответственный"}]}
+            # Y2: список стикеров — availableStickers
+            return {"availableStickers": [{"id": "s1", "title": "Ответственный"}]}
         return {}
 
 
@@ -161,11 +169,17 @@ class PagedTransport(FakeTransport):
             self.page_requests.append(payload["params"]["arguments"])
             cursor = payload["params"]["arguments"].get("cursor")
             if cursor is None:
-                body = {"tasks": [{"id": "t1", "title": "A"}], "nextCursor": "c2"}
+                # Y2: nextCursor — строковое представление числовой метки (мс)
+                body = {
+                    "items": [{"id": "t1", "title": "A"}],
+                    "nextCursor": "1796157737110",
+                    "totalItems": 2,
+                }
             else:
                 body = {
-                    "tasks": [{"id": "t1", "title": "A-dup"}, {"id": "t2", "title": "B"}],
+                    "items": [{"id": "t1", "title": "A-dup"}, {"id": "t2", "title": "B"}],
                     "nextCursor": None,
+                    "totalItems": 2,
                 }
             return (
                 200,
@@ -366,8 +380,9 @@ def test_pagination_follows_cursor_and_dedupes():
     ids = [x.uuid for x in res.items]
     assert ids == ["t1", "t2"]  # дубликат t1 со второй страницы отброшен
     assert res.complete is True
-    # вторая страница запрошена с курсором c2
-    assert t.page_requests[1].get("cursor") == "c2"
+    # вторая страница запрошена со строковой числовой меткой (ТЗ Y2)
+    assert t.page_requests[1].get("cursor") == "1796157737110"
+    assert len(t.page_requests) == 2  # nextCursor: null — последняя страница
 
 
 # ---------------------------------------------------------------------------
@@ -761,7 +776,7 @@ def test_y1_successful_response_with_structured_content_unchanged():
 
 
 def test_y1_genuine_empty_list_is_complete_empty_result():
-    t = _ToolResultTransport(_body_result({"tasks": [], "nextCursor": None}))
+    t = _ToolResultTransport(_body_result({"items": [], "nextCursor": None, "totalItems": 0}))
     s = _src(t)
     s.initialize()
     res = s.list_open_tasks()
@@ -791,3 +806,142 @@ def test_y1_invalid_arguments_not_retried():
     with pytest.raises(SchemaMismatchError):
         s.get_project_structure()
     assert t.tool_calls == before + 1  # один вызов транспорта, ретрай не повторяет
+
+
+# ==== Y2 (ТЗ 17.12.2026): точные аргументы инструментов и пагинация ====
+
+
+def _tool_calls(t, name):
+    """Аргументы всех tools/call данного инструмента (проверка через транспорт)."""
+    return [
+        c["params"]["arguments"]
+        for c in t.calls
+        if c.get("method") == "tools/call" and c["params"]["name"] == name
+    ]
+
+
+def test_y2_kb_get_page_exact_arguments():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    s.get_meeting_page("p1")
+    assert _tool_calls(t, "kb_get_page") == [{"id": "p1", "cursor": None}]
+
+
+def test_y2_get_task_data_exact_arguments():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    s.get_task("u1")
+    assert _tool_calls(t, "get_task_data") == [{"id": "u1", "cursor": None}]
+
+
+def test_y2_get_task_history_exact_arguments():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    s.get_task_history("u1")
+    assert _tool_calls(t, "get_task_history") == [{"id": "u1", "cursor": None}]
+
+
+def test_y2_get_event_history_arguments_no_board_filter():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    msk = timezone(timedelta(hours=3))
+    since = datetime(2026, 12, 1, 12, 0, tzinfo=msk)
+    until = datetime(2026, 12, 15, 0, 0, tzinfo=msk)
+    s.get_board_events("board-x", since=since, until=until)
+    calls = _tool_calls(t, "get_event_history")
+    assert len(calls) == 1
+    a = calls[0]
+    assert set(a) == {"start", "end", "filters", "cursor"}
+    assert a["start"] == "2026-12-01T12:00:00+03:00"  # ISO-строка с зоной
+    assert a["end"] == "2026-12-15T00:00:00+03:00"
+    assert a["filters"] is None
+    assert a["cursor"] is None
+    for forbidden in ("boardId", "since", "until"):
+        assert forbidden not in a
+
+
+def test_y2_get_event_history_defaults():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    s.get_board_events("board-x")
+    a = _tool_calls(t, "get_event_history")[0]
+    assert a["start"] == "2019-01-01T00:00:00+03:00"  # подтверждено probe18
+    assert a["end"] is None  # end: None допустим
+
+
+def test_y2_search_tasks_board_argument():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    s.list_open_tasks()
+    calls = _tool_calls(t, "search_tasks")
+    assert calls[0]["boardId"] == s.config.tasks_board_uuid
+
+
+def test_y2_get_task_reads_task_full_info():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    task = s.get_task("u1")
+    assert task.uuid == "u1"
+    assert task.title == "T"
+
+
+def test_y2_get_meeting_page_reads_page():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    page = s.get_meeting_page("p1")
+    assert page.title == "Собрание 15.12.2026"
+    assert page.content_markdown == "Ведущий собрания: X"
+
+
+def test_y2_list_open_tasks_reads_items():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.items[0].uuid == "u1"
+    assert res.complete is True
+
+
+def test_y2_list_stickers_reads_available_stickers():
+    t = FakeTransport()
+    s = _src(t)
+    s.initialize()
+    res = s.list_stickers()
+    assert [x.uuid for x in res.items] == ["s1"]
+    assert res.complete is True
+
+
+def test_y2_repeated_next_cursor_is_incomplete():
+    """nextCursor повторяется → complete=False, PaginationIncompleteError."""
+
+    class LoopTransport(FakeTransport):
+        def post(self, url, payload, headers, timeout):
+            if (
+                payload.get("method") == "tools/call"
+                and payload["params"]["name"] == "search_tasks"
+            ):
+                self.calls.append(payload)
+                body = {"items": [{"id": "t1"}], "nextCursor": "1796157737110"}
+                return (
+                    200,
+                    {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}},
+                    {},
+                    "",
+                )
+            return super().post(url, payload, headers, timeout)
+
+    t = LoopTransport()
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.complete is False
+    assert any(isinstance(e, PaginationIncompleteError) for e in res.errors)
+    assert len(_tool_calls(t, "search_tasks")) == 2  # повтор курсора остановил обход

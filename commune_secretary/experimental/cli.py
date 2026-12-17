@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections.abc import MutableMapping
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from commune_secretary.meeting.diagnostics import build_diagnostics_json, build_diagnostics_markdown
@@ -23,7 +25,8 @@ from commune_secretary.meeting.rendering import (
     render_rich_json,
     render_strict_text,
 )
-from commune_secretary.yougile.config import YouGileConfig
+from commune_secretary.yougile.collector import MeetingCollector, event_to_snapshot
+from commune_secretary.yougile.config import SourceDiagnostics, YouGileConfig
 from commune_secretary.yougile.mcp_source import MCP_ENDPOINT_DEFAULT, MCPSource
 from commune_secretary.yougile.snapshot_source import SnapshotSource
 from commune_secretary.yougile.snapshots import SnapshotStore
@@ -47,13 +50,17 @@ _SECRET_PATTERNS = (
 )
 
 
-def _safe_err(e: BaseException) -> str:
-    """Текст исключения без секретов (ТЗ §6.3): заголовки авторизации и
-    Bearer-токены маскируются; служебная диагностика не выводит токен."""
-    text = f"{type(e).__name__}: {e}"
+def _redact(text: str) -> str:
+    """Маскирование секретов в произвольном тексте (ТЗ §6.3)."""
     for pat in _SECRET_PATTERNS:
         text = pat.sub(lambda m: f"{m.group(1)}[REDACTED]", text)
     return text
+
+
+def _safe_err(e: BaseException) -> str:
+    """Текст исключения без секретов (ТЗ §6.3): заголовки авторизации и
+    Bearer-токены маскируются; служебная диагностика не выводит токен."""
+    return _redact(f"{type(e).__name__}: {e}")
 
 
 # Секретный файл окружения (ТЗ §6.2–6.3): разбирается как данные (KEY=VALUE),
@@ -180,8 +187,27 @@ def _open_source(args: argparse.Namespace):
     return None
 
 
+def _parse_iso_with_zone(value: str | None, flag: str) -> datetime:
+    """Разбор обязательного ISO-момента с часовым поясом (ТЗ Y4 шаг 2).
+
+    Наивное время или мусор — ValueError: вызывающий превращает его в
+    EXIT_VALIDATION, а не в исключение.
+    """
+    if not value:
+        raise ValueError(f"{flag} is required (ISO datetime with timezone)")
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"{flag} must include a timezone offset: {value}")
+    return dt
+
+
 def cmd_capture_meeting(args: argparse.Namespace) -> int:
-    """Получение снимка собрания (ТЗ §29.1 шаг 2); MCP-only операция."""
+    """Полный снимок собрания через MeetingCollector (ТЗ Y4 шаг 1–3).
+
+    MCP-only операция: страница шапки + события доски в окне собрания +
+    карточки + истории + стикеры + предыстория + структура доски.
+    Токен передаётся только через окружение (§6.3); снимок без секретов.
+    """
     src = _open_source(args)
     if not isinstance(src, MCPSource):
         print(
@@ -189,6 +215,24 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
         )
         return EXIT_VALIDATION
     date = _meeting_date(args)
+    try:
+        since = _parse_iso_with_zone(getattr(args, "meeting_start", None), "--meeting-start")
+        until = _parse_iso_with_zone(
+            getattr(args, "publication_boundary", None), "--publication-boundary"
+        )
+    except ValueError as e:
+        print(f"VALIDATION_ERROR: {e}")
+        return EXIT_VALIDATION
+    if since > until:
+        print("VALIDATION_ERROR: --meeting-start must not be after --publication-boundary")
+        return EXIT_VALIDATION
+    outdir_arg = getattr(args, "out", None)
+    if not outdir_arg:
+        print("capture-meeting requires --out DIR (snapshot directory)")
+        return EXIT_VALIDATION
+    prehistory_days = getattr(args, "prehistory_days", None)
+    prehistory_days = 7 if prehistory_days is None else int(prehistory_days)
+    outdir = Path(outdir_arg)
     try:
         src.initialize()
         pages_res = src.list_meeting_pages()
@@ -200,34 +244,87 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
             for c in match.candidates:
                 print(f"  candidate: {c.page_uuid} {c.title}")
             return EXIT_NOT_FOUND
-        page = src.get_meeting_page(match.page.page_uuid)
-        print(f"captured page {page.page_uuid}: {page.title}")
-        print(f"content chars: {len(page.content_markdown or '')}")
-        # ТЗ §8.1/§23: capture-meeting сохраняет защищённый локальный снимок,
-        # а не только печатает страницу. MCP-only источник.
-        outdir = Path(args.out) if getattr(args, "out", None) else None
-        if outdir is not None:
-            store = SnapshotStore(outdir)
-            snapshot = store.build_snapshot(
-                source_kind="real_yougile",
-                meeting_date=date,
-                config_payload={"endpoint": MCP_ENDPOINT_DEFAULT},
-                meeting_page={
-                    "page_uuid": page.page_uuid,
-                    "title": page.title,
-                    "content_markdown": page.content_markdown,
-                },
-                board_events=[],
-                tasks={},
-                task_histories={},
-                sticker_definitions=[],
-                completeness={
-                    "notes": ["page-only snapshot: board_events/tasks require full capture run"]
-                },
-                errors=[],
+        # Y4 шаг 1: коллектор собирает страницу, события окна, карточки,
+        # истории и стикеры; ошибка одного объекта не роняет сбор.
+        collector = MeetingCollector(src, config=src.config)
+        collected = collector.collect(
+            meeting_page_uuid=match.page.page_uuid, since=since, until=until
+        )
+        payload = collector.to_snapshot_payload(collected)
+
+        # Y4 шаг 1.4: extra — предыстория, структура доски, границы окна.
+        diag = SourceDiagnostics()
+        extra: dict = {
+            "capture_window": {"since": since.isoformat(), "until": until.isoformat()},
+            "publication_boundary": until.isoformat(),
+        }
+        try:
+            extra["board_structure"] = src.get_project_structure()
+        except Exception as e:  # noqa: BLE001 - структура недоступна: diagnostic, не падать
+            extra["board_structure"] = None
+            diag.add(
+                "BOARD_STRUCTURE_UNAVAILABLE",
+                _redact(str(e)),
+                entity="board_structure",
+                severity="warning",
             )
-            path = store.save(snapshot, meeting_date=date)
-            print(f"snapshot saved: {path}")
+        try:
+            pres = src.get_board_events(
+                src.config.tasks_board_uuid,
+                since=since - timedelta(days=prehistory_days),
+                until=since,
+            )
+            extra["prehistory_events"] = [event_to_snapshot(e) for e in pres.items]
+            extra["prehistory_complete"] = bool(pres.complete)
+            if not pres.complete:
+                diag.add(
+                    "PREHISTORY_INCOMPLETE",
+                    "prehistory pagination incomplete",
+                    entity="prehistory_events",
+                    severity="warning",
+                )
+        except Exception as e:  # noqa: BLE001 - предыстория недоступна: diagnostic, не падать
+            extra["prehistory_events"] = []
+            extra["prehistory_complete"] = False
+            diag.add(
+                "PREHISTORY_UNAVAILABLE",
+                _redact(str(e)),
+                entity="prehistory_events",
+                severity="warning",
+            )
+
+        # ТЗ §8.1/§23: capture-meeting сохраняет защищённый локальный снимок.
+        store = SnapshotStore(outdir)
+        snapshot = store.build_snapshot(
+            source_kind="real_yougile",
+            meeting_date=date,
+            config_payload={"endpoint": MCP_ENDPOINT_DEFAULT},
+            meeting_page=payload["meeting_page"],
+            board_events=payload["board_events"],
+            tasks=payload["tasks"],
+            task_histories=payload["task_histories"],
+            sticker_definitions=payload["sticker_definitions"],
+            completeness=payload["completeness"],
+            errors=payload["errors"]
+            + [{k: v for k, v in e.items() if v is not None} for e in diag.entries],
+            extra=extra,
+        )
+        path = store.save(snapshot, meeting_date=date)
+        os.chmod(path, 0o600)  # Y4 шаг 3: файл 0600, каталог 0700
+        os.chmod(outdir, 0o700)
+        codes = sorted(
+            {e.get("code") or "" for e in payload["errors"]} | {e["code"] for e in diag.entries}
+        )
+        print(f"snapshot saved: {path}")
+        print(f"content_sha256: {snapshot['content_sha256']}")
+        print(f"meeting events: {len(payload['board_events'])}")
+        print(f"prehistory events: {len(extra['prehistory_events'])}")
+        print(f"cards: {len(payload['tasks'])}")
+        print(f"histories: {len(payload['task_histories'])}")
+        print(
+            f"completeness: {json.dumps(payload['completeness'], ensure_ascii=False, sort_keys=True)}"
+        )
+        print(f"diagnostics: {','.join(c for c in codes if c) or 'none'}")
         return EXIT_OK
     except Exception as e:  # noqa: BLE001
         print(f"capture failed: {_safe_err(e)}")
@@ -376,6 +473,15 @@ def cmd_validate_snapshot(args: argparse.Namespace) -> int:
     print(
         f"snapshot ok: schema={snap.get('schema_version')} kind={snap.get('source_kind')} sha={snap.get('content_sha256', '')[:12]}"
     )
+    extra = snap.get("extra") or {}
+    if "board_structure" in extra:
+        st = extra.get("board_structure")
+        print(f"extra.board_structure: {'present' if st else 'unavailable (diagnostic)'}")
+    if "prehistory_events" in extra:
+        print(
+            f"extra.prehistory_events: {len(extra.get('prehistory_events') or [])}"
+            f" (complete={bool(extra.get('prehistory_complete'))})"
+        )
     return EXIT_OK
 
 
@@ -650,6 +756,12 @@ def build_parser(env: dict) -> argparse.ArgumentParser:
     common(sp)
     sp = sub.add_parser("capture-meeting", help="capture meeting snapshot via MCP")
     common(sp)
+    # Y4 шаг 2: окно собрания обязательно, с часовым поясом; порядок since<=until
+    sp.add_argument("--meeting-start", help="meeting start, ISO with timezone (required)")
+    sp.add_argument(
+        "--publication-boundary", help="publication boundary, ISO with timezone (required)"
+    )
+    sp.add_argument("--prehistory-days", type=int, default=7, help="prehistory depth (default 7)")
     sp = sub.add_parser("capture-tasks", help="capture open tasks snapshot to JSON")
     common(sp)
     sp = sub.add_parser("reconstruct-meeting", help="full meeting experiment (TZ 29.1)")

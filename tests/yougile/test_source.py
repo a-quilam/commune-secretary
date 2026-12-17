@@ -392,6 +392,8 @@ def test_normalize_event_foreign_entities_unknown_no_public_id():
         assert ev.event_type == EventType.UNKNOWN, change_type
         # чужое значение в task_public_id не присваивается
         assert ev.task_public_id is None, change_type
+        # Y5-fix (дефект 3): UUID чужой сущности не становится task_uuid
+        assert ev.task_uuid is None, change_type
 
 
 def test_normalize_event_text_not_description():
@@ -407,6 +409,31 @@ def test_event_dedupe_key_same_timestamp_different_cards():
     b = normalize_event(_real_event(changedObjectId="uuid-other", taskId="RNDM-200"), "mcp")
     assert a.timestamp == b.timestamp  # одна метка времени
     assert event_dedupe_key(a) != event_dedupe_key(b)
+
+
+def test_event_dedupe_key_same_ms_different_content():
+    """Y5-fix (дефект 2): два text-события одной карточки в одной мс
+    с разным content.rawEvent.text имеют разные ключи дедупа."""
+
+    def text_ev(text: str):
+        return normalize_event(
+            _real_event(
+                changeType="text",
+                content={
+                    "action": "text",
+                    "object": "<title>",
+                    "rawEvent": {"type": "text", "text": text},
+                },
+            ),
+            "mcp",
+        )
+
+    a = text_ev("первый комментарий")
+    b = text_ev("второй комментарий")
+    assert a.timestamp == b.timestamp  # одна миллисекунда
+    assert a.task_uuid == b.task_uuid  # одна карточка
+    assert event_dedupe_key(a) != event_dedupe_key(b)  # считаются разными
+    assert event_dedupe_key(text_ev("первый комментарий")) == event_dedupe_key(a)  # стабильность
 
 
 def test_event_dedupe_key_is_stable_and_hashed():

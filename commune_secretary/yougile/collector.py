@@ -137,6 +137,7 @@ class MeetingCollector:
                 severity="error",
             )
             out.mark_incomplete("board_events", str(e))
+            out.completeness["board_events_complete"] = False  # Y5-fix
             out.board_events = []
 
         # 3) карточки: из событий + явно запрошенные

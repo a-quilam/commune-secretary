@@ -57,6 +57,21 @@ def _redact(text: str) -> str:
     return text
 
 
+def _redact_deep(obj):
+    """Y5-fix: редукция значений-строк в структуре (completeness снимка).
+
+    Обход словарей/списков/строк; ключи (в т.ч. id-коды неполноты) не
+    изменяются — маскируются только строковые значения.
+    """
+    if isinstance(obj, str):
+        return _redact(obj)
+    if isinstance(obj, dict):
+        return {k: _redact_deep(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_redact_deep(v) for v in obj]
+    return obj
+
+
 def _safe_err(e: BaseException) -> str:
     """Текст исключения без секретов (ТЗ §6.3): заголовки авторизации и
     Bearer-токены маскируются; служебная диагностика не выводит токен."""
@@ -314,7 +329,7 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
             tasks=payload["tasks"],
             task_histories=payload["task_histories"],
             sticker_definitions=payload["sticker_definitions"],
-            completeness=payload["completeness"],
+            completeness=_redact_deep(payload["completeness"]),
             errors=errors_payload
             + [{k: v for k, v in e.items() if v is not None} for e in diag.entries],
             extra=extra,

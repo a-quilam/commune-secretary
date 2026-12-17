@@ -1089,3 +1089,80 @@ def test_y3b_task_history_dedupe_by_stable_key():
     res = s.get_task_history("u9")
     assert len(res.items) == 1
     assert event_dedupe_key(res.items[0])
+
+
+class _SameMsTextEventsTransport(FakeTransport):
+    """Y5-fix: два text-события одной карточки в одной мс, разный rawEvent.text."""
+
+    def _tool_result(self, name):
+        if name == "get_event_history":
+
+            def ev(text):
+                return {
+                    "timestamp": 1796157737110,
+                    "changedObjectId": "u1",
+                    "changeType": "text",
+                    "content": {"rawEvent": {"type": "text", "text": text}},
+                }
+
+            return {
+                "events": [ev("первый комментарий"), ev("второй комментарий")],
+                "nextCursor": None,
+            }
+        return super()._tool_result(name)
+
+
+def test_y5fix_board_events_same_ms_different_content_not_merged():
+    """Y5-fix (дефект 2): разные действия одной миллисекунды не склеиваются
+    дедупом — оба события доходят до результата, пагинация полная."""
+    s = _src(_SameMsTextEventsTransport())
+    s.initialize()
+    res = s.get_board_events("board")
+    assert res.complete is True
+    assert len(res.items) == 2
+
+
+def test_y5fix_collector_does_not_fetch_non_task_entities():
+    """Y5-fix (дефект 3): users-событие не порождает get_task по UUID
+    чужой сущности (пользователь/проект)."""
+    from commune_secretary.yougile.collector import MeetingCollector
+    from commune_secretary.yougile.models import MeetingPage
+    from commune_secretary.yougile.source import Result, normalize_event
+
+    ev = normalize_event(
+        {
+            "timestamp": 1796157737110,
+            "changedObjectId": "uuid-USER-1",
+            "changeType": "users",
+            "content": {"rawEvent": {"type": "users", "user": "uuid-USER-1"}},
+        },
+        source_name="mcp",
+    )
+    assert ev.task_uuid is None
+
+    requested: list[str] = []
+
+    class Src:
+        source_kind = "synthetic"
+
+        def get_meeting_page(self, uid):
+            return MeetingPage(page_uuid=uid, title="Собрание", content_markdown="Ведущий: X")
+
+        def get_board_events(self, board, since=None, until=None):
+            return Result(items=[ev], raw_pages=[{}])
+
+        def get_task(self, uid):
+            requested.append(uid)
+            raise AssertionError(f"get_task called for non-task entity {uid}")
+
+        def get_task_history(self, uid):
+            raise AssertionError("get_task_history called for non-task entity")
+
+        def list_stickers(self):
+            return Result(items=[])
+
+    src = Src()
+    out = MeetingCollector(src, source_kind="synthetic").collect(meeting_page_uuid="p1")
+    assert requested == []  # get_task не вызывался
+    assert "uuid-USER-1" not in out.tasks
+    assert not out.completeness.get("tasks_incomplete")

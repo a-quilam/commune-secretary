@@ -12,6 +12,7 @@ MCPSource (реальные данные, сеть), SnapshotSource (сохра�
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -31,6 +32,10 @@ from .errors import (
 from .models import BoardEvent, EventType, MeetingPage, Task
 
 MAX_PAGES = 50  # разумный предел страниц пагинации (ТЗ §10.1)
+
+# События не-карточечных сущностей (Y5-fix): changedObjectId — UUID чужой
+# сущности (пользователь/проект), task_uuid не присваивается.
+NON_TASK_CHANGE_TYPES = frozenset({"users", "add-user-to-project", "string"})
 
 
 @dataclass
@@ -268,22 +273,27 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
     ev.event_id = raw.get("id") or raw.get("event_id") or raw.get("eventId")
     ev.timestamp = _ts(raw.get("timestamp") or raw.get("time") or raw.get("ts"))
 
-    # task linkage: uuid и публичный id различаются (ТЗ Y3).
-    task = raw.get("task")
-    if not isinstance(task, dict):
-        task = {}
-    uuid_like = task.get("id") or raw.get("changedObjectId")
-    ev.task_uuid = uuid_like or raw.get("taskId") or raw.get("task_uuid")
-    ev.task_public_id = None
-    if uuid_like:
-        # taskId в реальной форме — публичный id карточки (RNDM-XXX)
-        ev.task_public_id = task.get("publicId") or raw.get("taskId")
-    else:
-        ev.task_public_id = task.get("publicId") or raw.get("taskPublicId")
-
+    # task linkage: uuid и публичный id различаются (ТЗ Y3). События
+    # не-карточечных сущностей (users и т.п.) не ссылаются на задачу (Y5-fix).
     etype_raw = (
         raw.get("type") or raw.get("eventType") or raw.get("changeType") or raw.get("action")
     )
+    key = str(etype_raw or "").strip().lower()
+    task = raw.get("task")
+    if not isinstance(task, dict):
+        task = {}
+    if key in NON_TASK_CHANGE_TYPES:
+        ev.task_uuid = None
+        ev.task_public_id = None
+    else:
+        uuid_like = task.get("id") or raw.get("changedObjectId")
+        ev.task_uuid = uuid_like or raw.get("taskId") or raw.get("task_uuid")
+        ev.task_public_id = None
+        if uuid_like:
+            # taskId в реальной форме — публичный id карточки (RNDM-XXX)
+            ev.task_public_id = task.get("publicId") or raw.get("taskId")
+        else:
+            ev.task_public_id = task.get("publicId") or raw.get("taskPublicId")
 
     # columns: только UUID; названия колонок из changes[] не подставляются
     prev_col = (
@@ -346,7 +356,6 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
         "comment": EventType.TASK_COMMENT_ADDED,
         "message_added": EventType.TASK_COMMENT_ADDED,
     }
-    key = str(etype_raw or "").strip().lower()
     if key and key in mapping:
         ev.event_type = mapping[key]
     elif prev_col is not None and new_col is not None:
@@ -386,10 +395,17 @@ def event_dedupe_key(ev: BoardEvent) -> str:
 
     Устойчивый ID в истории отсутствует, поэтому ключ — sha256 (первые 16 hex)
     по кортежу стабильных полей: карточка, тип, время (мс), колонки от/до,
-    старое/новое значение. Разные реальные действия не сливаются даже при
-    одной метке времени.
+    старое/новое значение и сериализованный content (Y5-fix: два разных
+    действия одной миллисекунды различаются содержимым rawEvent).
     """
     ts_ms = str(int(round(ev.timestamp.timestamp() * 1000))) if ev.timestamp else ""
+    content = ev.raw_event.get("content") if isinstance(ev.raw_event, dict) else None
+    try:
+        content_part = (
+            json.dumps(content, sort_keys=True, ensure_ascii=False) if content is not None else ""
+        )
+    except TypeError:  # несериализуемое содержимое — стабильный repr
+        content_part = repr(content)
     parts = (
         ev.task_uuid or "",
         str(ev.event_type.value),
@@ -398,6 +414,7 @@ def event_dedupe_key(ev: BoardEvent) -> str:
         ev.new_column_id or "",
         ev.previous_value or "",
         ev.new_value or "",
+        content_part,
     )
     payload = "\x1f".join(parts).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]

@@ -77,6 +77,7 @@ class FakeMCP(MCPSource):
         self.calls: list[tuple[datetime | None, datetime | None]] = []
         self.structure_error: Exception | None = None
         self.prehistory_error: Exception | None = None
+        self.board_events_error: Exception | None = None
 
     def initialize(self) -> dict:
         return {}
@@ -93,6 +94,8 @@ class FakeMCP(MCPSource):
         self.calls.append((since, until))
         if self.prehistory_error is not None and until == START:
             raise self.prehistory_error
+        if self.board_events_error is not None and until != START:
+            raise self.board_events_error
         items = [
             e
             for e in self.events
@@ -289,6 +292,30 @@ def test_capture_collector_error_messages_are_redacted(fake, tmp_path):
     joined = json.dumps(snap["errors"], ensure_ascii=False)
     assert "supersecret123" not in joined
     assert "[REDACTED]" in joined
+    assert assert_no_secrets(snap) == []
+
+
+def test_capture_completeness_messages_are_redacted(fake, tmp_path):
+    """Y5-fix (дефект 1): секрет из исключения источника не попадает
+    в completeness снимка; факт неполноты сохранён."""
+
+    real_gbe = fake.get_board_events
+
+    def failing(board_uuid, since=None, until=None):
+        if until != START:  # вызов коллектора собрания (не предыстория)
+            raise SourceError("board events: Authorization: Bearer supersecret123 failed")
+        return real_gbe(board_uuid, since=since, until=until)
+
+    fake.get_board_events = failing
+    out = tmp_path / "snap"
+    assert _run(tmp_path, out) == cli.EXIT_OK
+    raw = list(out.glob("*.json"))[0].read_text(encoding="utf-8")
+    assert "supersecret123" not in raw  # ни в completeness, ни в errors
+    snap = json.loads(raw)
+    comp = snap["completeness"]
+    assert comp.get("board_events_complete") is False
+    assert "supersecret123" not in json.dumps(comp, ensure_ascii=False)
+    assert "supersecret123" not in json.dumps(snap["errors"], ensure_ascii=False)
     assert assert_no_secrets(snap) == []
 
 

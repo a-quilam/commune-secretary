@@ -111,6 +111,16 @@ def _post_json(
     return status, body, rheaders, text
 
 
+def _clip(text: str, limit: int = 500) -> str:
+    """Обрезать текст ошибки источника до 500 символов (ТЗ Y1)."""
+    return text if len(text) <= limit else text[:limit]
+
+
+def _sc_has_error(obj: Any) -> bool:
+    """Ошибочный объект внутри structuredContent (Y1): ключ error или success=false."""
+    return isinstance(obj, dict) and ("error" in obj or obj.get("success") is False)
+
+
 class _UrllibTransport:
     """Минимальный HTTP-транспорт на stdlib (нет новых зависимостей, ТЗ §34)."""
 
@@ -331,7 +341,14 @@ class MCPSource(BaseSource):
         raise SourceError(f"MCP tool for {logical!r} not found in tools/list")
 
     def call_tool(self, logical: str, arguments: dict) -> dict:
-        """Вызов инструмента с ретраями; возвращает распакованный контент."""
+        """Вызов инструмента с ретраями; возвращает распакованный контент.
+
+        Y1 (ТЗ 17.12.2026): ошибочные формы ответа не маскируются под пустой
+        результат — MCP isError, ошибочный объект внутри structuredContent и
+        ответ без content/structuredContent поднимают SourceError
+        (SchemaMismatchError для искажённых форм). «Invalid arguments» —
+        не retry-класс (SchemaMismatchError не повторяется _with_retry).
+        """
         name = self._tool_name(logical)
         result = self._with_retry(
             lambda: self._rpc("tools/call", {"name": name, "arguments": arguments})
@@ -342,16 +359,36 @@ class MCPSource(BaseSource):
             if isinstance(c, dict) and c.get("type") == "text":
                 texts.append(str(c.get("text") or ""))
         joined = "\n".join(texts).strip()
+        sc = result.get("structuredContent") or {}
+        if result.get("isError"):
+            low = joined.lower()
+            if "auth" in low or "token" in low:
+                raise AuthRequiredError(_clip(joined))
+            if "rate limit" in low or "too many requests" in low:
+                raise RateLimitedError(_clip(joined))
+            raise SourceError(_clip(joined) or f"{logical}: MCP tool reported isError")
         if not joined:
-            return {"_raw": result, "structuredContent": result.get("structuredContent") or {}}
+            if not sc:
+                raise SchemaMismatchError(
+                    f"{logical}: MCP tool returned neither content nor structuredContent"
+                )
+            if _sc_has_error(sc):
+                raise SchemaMismatchError(f"{logical}: error in structuredContent: {sc!r}"[:500])
+            return {"_raw": result, "structuredContent": sc}
         try:
             parsed = json.loads(joined)
-            if isinstance(parsed, dict):
-                parsed.setdefault("structuredContent", result.get("structuredContent") or {})
-                return parsed
-            return {"value": parsed, "structuredContent": result.get("structuredContent") or {}}
         except json.JSONDecodeError:
-            return {"text": joined, "structuredContent": result.get("structuredContent") or {}}
+            if not sc:
+                raise SchemaMismatchError(
+                    f"{logical}: MCP tool returned non-JSON text instead of result: {_clip(joined)}"
+                ) from None
+            return {"text": joined, "structuredContent": sc}
+        if isinstance(parsed, dict):
+            if _sc_has_error(parsed) or _sc_has_error(sc):
+                raise SchemaMismatchError(f"{logical}: error in tool response: {_clip(joined)}")
+            parsed.setdefault("structuredContent", sc)
+            return parsed
+        return {"value": parsed, "structuredContent": sc}
 
     # ==== Реализация контракта YouGileSource ====
 
@@ -387,14 +424,26 @@ class MCPSource(BaseSource):
                 complete = False
                 break
             raw_pages.append(data)
+            nxt = data.get("nextCursor") or data.get("cursor") or None
             page = None
             for key in list_keys:
                 if isinstance(data.get(key), list):
                     page = data[key]
                     break
             if page is None:
-                # одиночный объект или нестандартный ответ — принимаем как одну страницу
-                page = data.get("items") or []
+                if nxt in ("", None):
+                    # последняя пустая страница без ключа списка — пустой результат
+                    return Result(items=items, complete=True, raw_pages=raw_pages)
+                # Y1: страница без ожидаемого ключа списка и с курсором —
+                # не «пусто», а незавершённая пагинация
+                page_errors.append(
+                    PaginationIncompleteError(
+                        f"{logical}: page {len(raw_pages)} lacks list key ({', '.join(list_keys)})",
+                        pages_read=len(raw_pages),
+                        last_cursor=str(nxt),
+                    )
+                )
+                return Result(items=items, complete=False, errors=page_errors, raw_pages=raw_pages)
             for raw in page:
                 eid = str(raw.get(id_field) or "") if isinstance(raw, dict) else ""
                 if eid and eid in seen_ids:
@@ -402,7 +451,6 @@ class MCPSource(BaseSource):
                 if eid:
                     seen_ids.add(eid)
                 items.append(raw)
-            nxt = data.get("nextCursor") or data.get("cursor") or None
             if nxt in ("", None):
                 return Result(items=items, complete=True, raw_pages=raw_pages)
             if nxt in seen_cursors:

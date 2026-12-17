@@ -11,6 +11,7 @@ import pytest
 from commune_secretary.yougile.errors import (
     AuthRequiredError,
     ItemUnavailableError,
+    PaginationIncompleteError,
     RateLimitedError,
     SchemaMismatchError,
     SourceError,
@@ -662,3 +663,131 @@ def test_genuine_missing_item_still_maps_to_item_unavailable():
     s.transport = n
     with pytest.raises(ItemUnavailableError):
         s.get_meeting_page("nope")
+
+
+# ==== Y1 (ТЗ 17.12.2026): ошибки MCP не маскируются под пустой результат ====
+
+
+class _ToolResultTransport(FakeTransport):
+    """tools/call возвращает заданный raw MCP-result (формы ответов из ТЗ Y1)."""
+
+    def __init__(self, result):
+        super().__init__()
+        self.result = result
+        self.tool_calls = 0
+
+    def post(self, url, payload, headers, timeout):
+        if payload.get("method") == "tools/call":
+            self.tool_calls += 1
+            return 200, {"result": self.result}, {}, ""
+        return super().post(url, payload, headers, timeout)
+
+
+def _body_result(body, *, structured=True):
+    """Успешная MCP-обёртка: content[0].text — JSON тела (+ structuredContent)."""
+    out = {"content": [{"type": "text", "text": json.dumps(body)}]}
+    if structured:
+        out["structuredContent"] = body
+    return out
+
+
+_INVALID_ARGS_RESULT = {
+    "content": [
+        {
+            "type": "text",
+            "text": "Invalid arguments:\n- unknown arguments taskId; allowed: id, cursor",
+        }
+    ],
+    "structuredContent": {},
+}
+
+
+def test_y1_iserror_raises_source_error_not_empty_result():
+    t = _ToolResultTransport(
+        {"isError": True, "content": [{"type": "text", "text": "tool crashed"}]}
+    )
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SourceError) as ei:
+        s.get_project_structure()
+    assert not isinstance(ei.value, SchemaMismatchError)
+    assert "tool crashed" in str(ei.value)
+
+
+def test_y1_iserror_auth_text_maps_to_auth_required():
+    t = _ToolResultTransport(
+        {"isError": True, "content": [{"type": "text", "text": "auth failed: bad token"}]}
+    )
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(AuthRequiredError):
+        s.get_project_structure()
+
+
+def test_y1_invalid_arguments_text_maps_to_schema_mismatch_with_source_text():
+    t = _ToolResultTransport(_INVALID_ARGS_RESULT)
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SchemaMismatchError) as ei:
+        s.get_project_structure()
+    assert "Invalid arguments" in str(ei.value)
+
+
+def test_y1_error_object_in_structured_content_maps_to_schema_mismatch():
+    body = {"error": {"code": 400, "message": "bad request"}}
+    t = _ToolResultTransport(_body_result(body))
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SchemaMismatchError):
+        s.get_project_structure()
+
+
+def test_y1_no_content_and_no_structured_content_maps_to_schema_mismatch():
+    t = _ToolResultTransport({})
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SchemaMismatchError):
+        s.get_project_structure()
+
+
+def test_y1_successful_response_with_structured_content_unchanged():
+    body = {"tree": {"id": "proj-1", "title": "РанДом"}}
+    t = _ToolResultTransport(_body_result(body))
+    s = _src(t)
+    s.initialize()
+    st = s.get_project_structure()
+    assert st["tree"]["title"] == "РанДом"
+    assert st["structuredContent"] == body
+
+
+def test_y1_genuine_empty_list_is_complete_empty_result():
+    t = _ToolResultTransport(_body_result({"tasks": [], "nextCursor": None}))
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.complete is True
+    assert res.items == []
+    assert res.errors == []
+
+
+def test_y1_page_without_list_key_with_cursor_is_incomplete():
+    t = _ToolResultTransport(_body_result({"unrelated": 1, "nextCursor": "c2"}))
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.complete is False
+    assert any(isinstance(e, PaginationIncompleteError) for e in res.errors)
+
+
+def test_y1_invalid_arguments_not_retried():
+    t = _ToolResultTransport(_INVALID_ARGS_RESULT)
+    s = MCPSource(
+        lambda: "tok",
+        transport=t,
+        retry=RetryPolicy(max_attempts=3, base_delay=0.0, sleep=lambda s: None),
+    )
+    s.initialize()
+    before = t.tool_calls
+    with pytest.raises(SchemaMismatchError):
+        s.get_project_structure()
+    assert t.tool_calls == before + 1  # один вызов транспорта, ретрай не повторяет

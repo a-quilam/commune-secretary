@@ -15,7 +15,7 @@ from .config import YouGileConfig
 from .errors import ItemUnavailableError
 from .models import BoardEvent, MeetingPage, StickerDefinition, Task
 from .snapshots import SNAPSHOT_SCHEMA_VERSION, SnapshotStore
-from .source import BaseSource, Result, RetryPolicy
+from .source import BaseSource, Result, RetryPolicy, _resolve_tz
 
 
 class SnapshotSource(BaseSource):
@@ -27,17 +27,23 @@ class SnapshotSource(BaseSource):
         super().__init__(retry)
         self.snapshot = snapshot
         self.config = config or YouGileConfig()
+        # Y3c: naive-штампы снимка читаются в зоне источника — из снимка,
+        # иначе из конфига; aware-штампы не меняются.
+        spec = str(self.snapshot.get("timezone") or "")
+        self._naive_tz = (_resolve_tz(spec) if spec else None) or _resolve_tz(
+            self.config.naive_timezone
+        )
         self._events: list[BoardEvent] = []
         for raw in self.snapshot.get("board_events", []):
-            self._events.append(_event_from_snapshot(raw))
+            self._events.append(_event_from_snapshot(raw, self._naive_tz))
         self._tasks: dict[str, Task] = {}
         for uid, raw in (self.snapshot.get("tasks") or {}).items():
-            self._tasks[uid] = _task_from_snapshot(uid, raw)
+            self._tasks[uid] = _task_from_snapshot(uid, raw, self._naive_tz)
         self._histories: dict[str, list[BoardEvent]] = {}
         for uid, raws in (self.snapshot.get("task_histories") or {}).items():
-            self._histories[uid] = [_event_from_snapshot(r) for r in raws]
+            self._histories[uid] = [_event_from_snapshot(r, self._naive_tz) for r in raws]
         page = self.snapshot.get("meeting", {}).get("page")
-        self._page: MeetingPage | None = _page_from_snapshot(page) if page else None
+        self._page: MeetingPage | None = _page_from_snapshot(page, self._naive_tz) if page else None
         self.source_kind = str(self.snapshot.get("source_kind") or "unknown")
 
     @classmethod
@@ -103,13 +109,21 @@ def _in_range(ts: datetime | None, since: datetime | None, until: datetime | Non
     return not (until is not None and ts > until)
 
 
-def _event_from_snapshot(raw: dict) -> BoardEvent:
+def _parse_ts(v: str, tz: Any = None) -> datetime:
+    """ISO-штамп: строка без зоны трактуется в зоне источника (tz), с зоной — как есть."""
+    dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    if dt.tzinfo is None and tz is not None:
+        dt = dt.replace(tzinfo=tz)
+    return dt
+
+
+def _event_from_snapshot(raw: dict, tz: Any = None) -> BoardEvent:
     from .models import EventType
 
     ts = raw.get("timestamp")
     return BoardEvent(
         event_id=raw.get("event_id"),
-        timestamp=datetime.fromisoformat(ts) if ts else None,
+        timestamp=_parse_ts(ts, tz) if ts else None,
         task_uuid=raw.get("task_uuid"),
         task_public_id=raw.get("task_public_id"),
         event_type=EventType(raw.get("event_type") or "unknown"),
@@ -122,7 +136,7 @@ def _event_from_snapshot(raw: dict) -> BoardEvent:
     )
 
 
-def _task_from_snapshot(uid: str, raw: dict) -> Task:
+def _task_from_snapshot(uid: str, raw: dict, tz: Any = None) -> Task:
 
     t = Task(uuid=uid)
     t.public_id = raw.get("public_id")
@@ -137,13 +151,13 @@ def _task_from_snapshot(uid: str, raw: dict) -> Task:
     for attr in ("created_at", "updated_at"):
         v = raw.get(attr)
         if v:
-            setattr(t, attr, datetime.fromisoformat(v))
+            setattr(t, attr, _parse_ts(v, tz))
     t.url = raw.get("url")
     t.raw = raw.get("raw")
     return t
 
 
-def _page_from_snapshot(raw: dict) -> MeetingPage:
+def _page_from_snapshot(raw: dict, tz: Any = None) -> MeetingPage:
 
     p = MeetingPage(page_uuid=raw.get("page_uuid") or "")
     p.title = raw.get("title")
@@ -151,6 +165,6 @@ def _page_from_snapshot(raw: dict) -> MeetingPage:
     for attr in ("created_at", "updated_at"):
         v = raw.get(attr)
         if v:
-            setattr(p, attr, datetime.fromisoformat(v))
+            setattr(p, attr, _parse_ts(v, tz))
     p.raw = raw.get("raw")
     return p

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from commune_secretary.yougile.errors import (
@@ -11,11 +13,13 @@ from commune_secretary.yougile.errors import (
     SourceError,
     SourceUnavailableError,
 )
+from commune_secretary.yougile.models import EventType
 from commune_secretary.yougile.source import (
     BaseSource,
     CursorDamaged,
     RetryPolicy,
     classify_http_error,
+    event_dedupe_key,
     normalize_event,
     normalize_task,
     paginate,
@@ -211,3 +215,203 @@ class _RetryLoop:
 
     def run(self, op):
         return self._src._with_retry(op)
+
+
+# ==== Y3: нормализация реальных форм (обезличенные фикстуры 16.12.2026) ====
+
+# По структуре и типам = fixtures-yougile-anon.json (task_full_info)
+_REAL_TASK = {
+    "id": "uuid-task",
+    "taskId": "RNDM-149",
+    "title": "<title>",
+    "complete": True,
+    "completeAt": "2026-12-15 22:27:08",
+    "createdAt": "2026-12-15 22:21:01",
+    "archived": False,
+    "columnId": "uuid-col-done",
+    "columnTitle": "Готово",
+    "stickers": {},
+    "stickersInfo": [{"id": "st-1", "value": "В work"}],
+    "assignedUserIds": [],
+    "description": "<p>...</p>",
+}
+
+
+def test_normalize_task_real_form_complete_and_public_id():
+    t = normalize_task(_REAL_TASK)
+    assert t.uuid == "uuid-task"  # id -> uuid
+    assert t.public_id == "RNDM-149"  # taskId -> public_id
+    assert t.completed is True  # complete, не completed
+    assert t.completed_at == datetime(2026, 12, 15, 22, 27, 8)
+    assert t.created_at == datetime(2026, 12, 15, 22, 21, 1)  # по умолчанию naive
+
+
+def test_normalize_task_old_form_completed_still_works():
+    t = normalize_task({"id": "u", "completed": True, "publicId": "OLD-1"})
+    assert t.completed is True
+    assert t.public_id == "OLD-1"
+    t2 = normalize_task({"id": "u", "title_tag": "TT-2"})
+    assert t2.public_id == "TT-2"
+
+
+def test_normalize_task_stickers_info_kept_in_raw_not_mixed():
+    t = normalize_task(_REAL_TASK)
+    assert t.stickers == {}  # stickersInfo не смешан со stickers
+    assert t.raw["stickersInfo"] == _REAL_TASK["stickersInfo"]  # сохранён в raw
+
+
+def test_normalize_task_naive_tz_only_when_given():
+    aware = normalize_task(_REAL_TASK, naive_tz="+03:00")
+    assert aware.created_at is not None
+    assert aware.created_at.utcoffset().total_seconds() == 10800
+    assert (aware.completed_at.hour, aware.completed_at.minute) == (22, 27)
+    naive = normalize_task(_REAL_TASK)
+    assert naive.created_at is not None and naive.created_at.tzinfo is None
+
+
+# Реальные формы событий (обезличенные; dateTime у инструментов различается)
+_REAL_MOVE = {
+    "timestamp": 1797369954816,
+    "dateTime": "2026-12-16T00:25:54+03:00",
+    "changeType": "move",
+    "initiator": {"id": "uuid-user", "name": "<name>"},
+    "changedObjectId": "uuid-task",
+    "objectId": "uuid-task",
+    "taskId": "RNDM-149",
+    "content": {
+        "action": "move",
+        "object": "<title>",
+        "location": "<project> » Задачи » Новые вопросы -> <project> » Задачи » Готово",
+        "rawEvent": {
+            "type": "move",
+            "obj": "uuid-task",
+            "to": "uuid-col-done",
+            "from": "uuid-col-new",
+            "user": "uuid-user",
+        },
+    },
+    "changes": [{"field": "column", "from": "Новые вопросы", "to": "Готово"}],
+}
+
+
+def test_normalize_event_move_columns_are_uuids_not_titles():
+    ev = normalize_event(_REAL_MOVE, "mcp")
+    assert ev.event_type == EventType.TASK_MOVED
+    assert ev.previous_column_id == "uuid-col-new"  # UUID из rawEvent.from
+    assert ev.new_column_id == "uuid-col-done"  # UUID из rawEvent.to
+    assert ev.previous_column_id != "Новые вопросы"  # названия не подставляются
+    assert ev.task_uuid == "uuid-task"  # changedObjectId
+    assert ev.task_public_id == "RNDM-149"  # taskId
+
+
+def _real_event(**over) -> dict:
+    """Событие реальной формы (обезличенное); поля заменяются через over."""
+    ev = {
+        "timestamp": 1797369954816,
+        "dateTime": "2026-12-16T00:25:54+03:00",
+        "changeType": "move",
+        "initiator": {"id": "uuid-user", "name": "<name>"},
+        "changedObjectId": "uuid-task",
+        "objectId": "uuid-task",
+        "taskId": "RNDM-149",
+        "content": {
+            "action": "move",
+            "object": "<title>",
+            "rawEvent": {
+                "type": "move",
+                "obj": "uuid-task",
+                "to": "uuid-col-done",
+                "from": "uuid-col-new",
+                "user": "uuid-user",
+            },
+        },
+    }
+    ct = over.get("changeType")
+    if ct:
+        ev["content"] = {
+            "action": ct,
+            "object": "<title>",
+            "rawEvent": {"type": ct, "obj": "uuid-task", "user": "uuid-user"},
+        }
+    ev.update(over)
+    return ev
+
+
+def test_normalize_event_rename_uses_old_new_name():
+    raw = _real_event(
+        changeType="rename",
+        timestamp=1797370014673,
+        content={
+            "action": "rename",
+            "object": "<new title>",
+            "rawEvent": {
+                "type": "rename",
+                "obj": "uuid-task",
+                "oldName": "<old title>",
+                "newName": "<new title>",
+                "user": "uuid-user",
+            },
+        },
+    )
+    ev = normalize_event(raw, "mcp")
+    assert ev.event_type == EventType.TASK_RENAMED
+    assert ev.previous_value == "<old title>"
+    assert ev.new_value == "<new title>"
+
+
+def test_normalize_event_timestamp_ms_is_utc_and_dateTime_ignored():
+    ev = normalize_event(_real_event(changeType="done", timestamp=1797370029219), "mcp")
+    expected = datetime.fromtimestamp(1797370029219 / 1000, tz=UTC)
+    assert ev.timestamp == expected
+    assert ev.timestamp.tzinfo is not None
+    # dateTime зона непостоянна (+01:00 у get_task_history) и не используется
+    misleading = _real_event(
+        changeType="done",
+        timestamp=1797370029219,
+        dateTime="2026-12-15T22:27:09+01:00",
+    )
+    assert normalize_event(misleading, "mcp").timestamp == expected
+
+
+def test_normalize_event_change_type_mapping():
+    cases = {
+        "add": EventType.TASK_CREATED,
+        "delete": EventType.TASK_DELETED,
+        "done": EventType.TASK_COMPLETED,
+        "undone": EventType.TASK_UNCOMPLETED,
+        "executor": EventType.TASK_ASSIGNEES_CHANGED,
+    }
+    for change_type, expected in cases.items():
+        ev = normalize_event(_real_event(changeType=change_type), "mcp")
+        assert ev.event_type == expected, change_type
+
+
+def test_normalize_event_foreign_entities_unknown_no_public_id():
+    for change_type in ("users", "add-user-to-project", "string"):
+        ev = normalize_event(_real_event(changeType=change_type), "mcp")
+        assert ev.event_type == EventType.UNKNOWN, change_type
+        # чужое значение в task_public_id не присваивается
+        assert ev.task_public_id is None, change_type
+
+
+def test_normalize_event_text_not_description():
+    # text не классифицируется как описание/решение карточки без явного признака
+    ev = normalize_event(_real_event(changeType="text"), "mcp")
+    assert ev.event_type == EventType.UNKNOWN
+    assert ev.task_uuid == "uuid-task"  # событие карточки: связка сохраняется
+    assert ev.task_public_id == "RNDM-149"
+
+
+def test_event_dedupe_key_same_timestamp_different_cards():
+    a = normalize_event(_real_event(), "mcp")
+    b = normalize_event(_real_event(changedObjectId="uuid-other", taskId="RNDM-200"), "mcp")
+    assert a.timestamp == b.timestamp  # одна метка времени
+    assert event_dedupe_key(a) != event_dedupe_key(b)
+
+
+def test_event_dedupe_key_is_stable_and_hashed():
+    a = normalize_event(dict(_REAL_MOVE), "mcp")
+    b = normalize_event(dict(_REAL_MOVE), "mcp")
+    assert event_dedupe_key(a) == event_dedupe_key(b)
+    key = event_dedupe_key(a)
+    assert len(key) == 16 and int(key, 16) >= 0  # sha256, первые 16 hex

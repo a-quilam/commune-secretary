@@ -11,11 +11,13 @@ MCPSource (реальные данные, сеть), SnapshotSource (сохра�
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timezone
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 from .errors import (
     AuthRequiredError,
@@ -192,6 +194,18 @@ def _json_slice(value: Any) -> Any:
     return s[:200]
 
 
+def _resolve_tz(spec: str) -> Any:
+    """Зона по имени IANA либо фиксированному смещению («+03:00»); иначе None."""
+    try:
+        return ZoneInfo(spec)
+    except (KeyError, ValueError):
+        try:
+            off = datetime.fromisoformat(f"2000-01-01T00:00:00{spec}").utcoffset()
+        except ValueError:
+            return None
+        return timezone(off) if off is not None else None
+
+
 class BaseSource:
     """Общая логика источников: retry-обёртка над операциями.
 
@@ -238,6 +252,12 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
             return None
         if isinstance(v, datetime):
             return v if v.tzinfo else v.replace(tzinfo=UTC)
+        if isinstance(v, (int, float)):
+            # Unix-время: миллисекунды (реальная форма YouGile) либо секунды.
+            ts = float(v)
+            if ts >= 1e11:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, tz=UTC)
         s = str(v)
         try:
             return datetime.fromisoformat(s.replace("Z", "+00:00"))
@@ -248,18 +268,24 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
     ev.event_id = raw.get("id") or raw.get("event_id") or raw.get("eventId")
     ev.timestamp = _ts(raw.get("timestamp") or raw.get("time") or raw.get("ts"))
 
-    # task linkage
-    task = raw.get("task") or {}
-    if isinstance(task, dict):
-        ev.task_uuid = task.get("id") or raw.get("taskId") or raw.get("task_uuid")
-        ev.task_public_id = task.get("publicId") or raw.get("taskPublicId")
+    # task linkage: uuid и публичный id различаются (ТЗ Y3).
+    task = raw.get("task")
+    if not isinstance(task, dict):
+        task = {}
+    uuid_like = task.get("id") or raw.get("changedObjectId")
+    ev.task_uuid = uuid_like or raw.get("taskId") or raw.get("task_uuid")
+    ev.task_public_id = None
+    if uuid_like:
+        # taskId в реальной форме — публичный id карточки (RNDM-XXX)
+        ev.task_public_id = task.get("publicId") or raw.get("taskId")
     else:
-        ev.task_uuid = raw.get("taskId") or raw.get("task_uuid")
-        ev.task_public_id = raw.get("taskPublicId")
+        ev.task_public_id = task.get("publicId") or raw.get("taskPublicId")
 
-    etype_raw = raw.get("type") or raw.get("eventType") or raw.get("action")
+    etype_raw = (
+        raw.get("type") or raw.get("eventType") or raw.get("changeType") or raw.get("action")
+    )
 
-    # columns
+    # columns: только UUID; названия колонок из changes[] не подставляются
     prev_col = (
         raw.get("previousColumnId")
         or raw.get("fromColumnId")
@@ -282,15 +308,19 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
     mapping = {
         "task_created": EventType.TASK_CREATED,
         "created": EventType.TASK_CREATED,
+        "add": EventType.TASK_CREATED,  # реальная форма YouGile (changeType)
         "task_renamed": EventType.TASK_RENAMED,
         "renamed": EventType.TASK_RENAMED,
+        "rename": EventType.TASK_RENAMED,  # реальная форма
         "title_changed": EventType.TASK_RENAMED,
         "task_moved": EventType.TASK_MOVED,
         "moved": EventType.TASK_MOVED,
+        "move": EventType.TASK_MOVED,  # реальная форма
         "column_changed": EventType.TASK_MOVED,
         "task_assignees_changed": EventType.TASK_ASSIGNEES_CHANGED,
         "assignees_changed": EventType.TASK_ASSIGNEES_CHANGED,
         "assigned": EventType.TASK_ASSIGNEES_CHANGED,
+        "executor": EventType.TASK_ASSIGNEES_CHANGED,  # реальная форма
         "task_sticker_changed": EventType.TASK_STICKER_CHANGED,
         "sticker_changed": EventType.TASK_STICKER_CHANGED,
         "task_deadline_changed": EventType.TASK_DEADLINE_CHANGED,
@@ -298,8 +328,10 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
         "task_completed": EventType.TASK_COMPLETED,
         "completed": EventType.TASK_COMPLETED,
         "marked_as_completed": EventType.TASK_COMPLETED,
+        "done": EventType.TASK_COMPLETED,  # реальная форма
         "task_uncompleted": EventType.TASK_UNCOMPLETED,
         "uncompleted": EventType.TASK_UNCOMPLETED,
+        "undone": EventType.TASK_UNCOMPLETED,  # реальная форма
         "task_archived": EventType.TASK_ARCHIVED,
         "archived": EventType.TASK_ARCHIVED,
         "task_restored": EventType.TASK_RESTORED,
@@ -307,6 +339,7 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
         "unarchived": EventType.TASK_RESTORED,
         "task_deleted": EventType.TASK_DELETED,
         "deleted": EventType.TASK_DELETED,
+        "delete": EventType.TASK_DELETED,  # реальная форма
         "task_description_changed": EventType.TASK_DESCRIPTION_CHANGED,
         "description_changed": EventType.TASK_DESCRIPTION_CHANGED,
         "comment_added": EventType.TASK_COMMENT_ADDED,
@@ -321,30 +354,80 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
     elif etype_raw:
         ev.event_type = EventType.UNKNOWN
 
+    # move: id-колонки — только UUID из content.rawEvent.from/to (ТЗ Y3);
+    # названия колонок из changes[] в id-поля не подставляются.
+    content = raw.get("content")
+    raw_event_inner = content.get("rawEvent") if isinstance(content, dict) else None
+    if not isinstance(raw_event_inner, dict):
+        raw_event_inner = {}
+    if key == "move":
+        prev_col = prev_col or raw_event_inner.get("from")
+        new_col = new_col or raw_event_inner.get("to")
+
+    # события других сущностей проекта: публичный id карточки не присваивается
+    if key in ("users", "add-user-to-project", "string"):
+        ev.task_public_id = None
+
     ev.previous_column_id = prev_col
     ev.new_column_id = new_col
     pv = raw.get("previousValue", raw.get("oldValue"))
     nv = raw.get("newValue", raw.get("value"))
+    if key == "rename":
+        # rename: старое/новое название из content.rawEvent (ТЗ Y3)
+        pv = pv or raw_event_inner.get("oldName")
+        nv = nv or raw_event_inner.get("newName")
     ev.previous_value = _as_str(pv)
     ev.new_value = _as_str(nv)
     return ev
 
 
+def event_dedupe_key(ev: BoardEvent) -> str:
+    """Стабильный ключ дедупликации события (ТЗ Y3).
+
+    Устойчивый ID в истории отсутствует, поэтому ключ — sha256 (первые 16 hex)
+    по кортежу стабильных полей: карточка, тип, время (мс), колонки от/до,
+    старое/новое значение. Разные реальные действия не сливаются даже при
+    одной метке времени.
+    """
+    ts_ms = str(int(round(ev.timestamp.timestamp() * 1000))) if ev.timestamp else ""
+    parts = (
+        ev.task_uuid or "",
+        str(ev.event_type.value),
+        ts_ms,
+        ev.previous_column_id or "",
+        ev.new_column_id or "",
+        ev.previous_value or "",
+        ev.new_value or "",
+    )
+    payload = "\x1f".join(parts).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
 def normalize_task(
-    raw: dict, *, source_name: str = "", url_builder: Callable[[dict], str] | None = None
+    raw: dict,
+    *,
+    source_name: str = "",
+    url_builder: Callable[[dict], str] | None = None,
+    naive_tz: str | None = None,
 ) -> Task:
     """Нормализация сырой карточки в Task (ТЗ §8.5, §25.3).
 
-    Стикеры собираются в словарь uuid->значение. assignedUserIds сохраняются
-    отдельно от стикера «Ответственный» (не смешиваются). URL строится только
-    переданным url_builder (достоверный контракт), иначе None.
+    Реальная форма (ТЗ Y3): выполненность — ``complete``, публичный id —
+    ``taskId``; старые формы (``completed``, ``publicId``/``title_tag``)
+    остаются поддержанными. Наивные даты источника (createdAt/completeAt)
+    интерпретируются в зоне ``naive_tz`` только если она явно задана,
+    по умолчанию остаются как в источнике (прежнее поведение).
+    stickersInfo сохраняется в raw и не смешивается со stickers.
     """
     t = Task(uuid=raw.get("id") or "", raw=raw)
-    t.public_id = raw.get("publicId") or raw.get("title_tag") or None
+    t.public_id = raw.get("taskId") or raw.get("publicId") or raw.get("title_tag") or None
     t.title = raw.get("title")
     t.description = raw.get("description")
     t.column_id = raw.get("columnId")
-    t.completed = raw.get("completed") if isinstance(raw.get("completed"), bool) else None
+    complete = raw.get("complete")
+    if not isinstance(complete, bool):
+        complete = raw.get("completed")  # старый формат снимков
+    t.completed = complete if isinstance(complete, bool) else None
     t.archived = raw.get("archived") if isinstance(raw.get("archived"), bool) else None
     t.deleted = bool(raw.get("deleted", False))
     au = raw.get("assignedUserIds") or []
@@ -367,20 +450,27 @@ def normalize_task(
                 t.stickers[str(k)] = str(v)
     ca = raw.get("createdAt") or raw.get("timestamp")
     ua = raw.get("updatedAt")
-    # timestamps через общий парсер
+    comp_at = raw.get("completeAt")  # реальная форма (naive, время источника)
+    # timestamps через общий парсер; naive_tz применяется только явно
+    tz = _resolve_tz(naive_tz) if naive_tz else None
 
     def _ts(v):
         if not v:
             return None
         if isinstance(v, datetime):
-            return v if v.tzinfo else v.replace(tzinfo=UTC)
+            # прежнее поведение: наивный datetime трактовался как UTC
+            return v.replace(tzinfo=tz or UTC) if v.tzinfo is None else v
         try:
-            return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
         except ValueError:
             return None
+        if dt.tzinfo is None and tz is not None:
+            dt = dt.replace(tzinfo=tz)
+        return dt
 
     t.created_at = _ts(ca)
     t.updated_at = _ts(ua)
+    t.completed_at = _ts(comp_at)
     if url_builder is not None:
         try:
             t.url = url_builder(raw)

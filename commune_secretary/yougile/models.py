@@ -70,6 +70,7 @@ class BoardEvent:
     new_value: str | None = None
     source: str | None = None  # происхождение события (имя операции/адаптера)
     raw_event: dict | None = None
+    event_key: str | None = None  # стабильный ключ дедупликации (event_dedupe_key)
 
     def sort_key(self) -> tuple:
         """Стабильная сортировка: время фиксации, затем event_id, затем тип.
@@ -107,6 +108,7 @@ class Task:
     stickers: dict[str, str] = field(default_factory=dict)  # uuid стикера -> значение
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    completed_at: datetime | None = None  # из completeAt (реальная форма)
     url: str | None = None  # только достоверно построенная ссылка
     raw: dict | None = None  # сырой ответ источника
 

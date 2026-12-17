@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import contextlib
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
+from commune_secretary.yougile.config import YouGileConfig
 from commune_secretary.yougile.errors import (
     AuthRequiredError,
     ItemUnavailableError,
@@ -945,3 +946,146 @@ def test_y2_repeated_next_cursor_is_incomplete():
     assert res.complete is False
     assert any(isinstance(e, PaginationIncompleteError) for e in res.errors)
     assert len(_tool_calls(t, "search_tasks")) == 2  # повтор курсора остановил обход
+
+
+# ---------------------------------------------------------------------------
+# Y3b: дефекты живого снимка 15.12 — naive-штампы карточек и дедупликация
+# событий без event_id.
+# ---------------------------------------------------------------------------
+
+
+class _NaiveTsTransport(FakeTransport):
+    """Карточка со штампами без зоны (реальная форма 15.12): московское время."""
+
+    CARD = {
+        "id": "u1",
+        "title": "T",
+        "createdAt": "2026-12-15T22:21:01",
+        "completeAt": "2026-12-16T10:00:00",
+        "complete": True,
+    }
+
+    def _tool_result(self, name):
+        if name == "get_task_data":
+            return {"taskFullInfo": dict(self.CARD), "nextCursor": None}
+        if name == "search_tasks":
+            return {"items": [dict(self.CARD)], "totalItems": 1}
+        return super()._tool_result(name)
+
+
+_MSK = timezone(timedelta(hours=3))
+
+
+def test_y3b_get_task_naive_created_at_gets_source_timezone():
+    """Дефект 1: createdAt без зоны становится aware в зоне источника (+03:00)."""
+    s = _src(_NaiveTsTransport())
+    s.initialize()
+    task = s.get_task("u1")
+    assert task.created_at is not None
+    assert task.created_at.tzinfo is not None
+    assert task.created_at.utcoffset() == timedelta(hours=3)
+    assert task.created_at == datetime(2026, 12, 15, 22, 21, 1, tzinfo=_MSK)
+
+
+def test_y3b_get_task_naive_complete_at_gets_source_timezone():
+    """Дефект 1: completeAt без зоны становится aware с +03:00."""
+    s = _src(_NaiveTsTransport())
+    s.initialize()
+    task = s.get_task("u1")
+    assert task.completed_at is not None
+    assert task.completed_at.tzinfo is not None
+    assert task.completed_at.utcoffset() == timedelta(hours=3)
+    assert task.completed_at == datetime(2026, 12, 16, 10, 0, 0, tzinfo=_MSK)
+
+
+def test_y3b_search_tasks_naive_timestamps_get_source_timezone():
+    """Дефект 1: элементы списка search_tasks — то же для created_at."""
+    s = _src(_NaiveTsTransport())
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.complete is True
+    assert res.items
+    for t in res.items:
+        assert t.created_at is not None
+        assert t.created_at.tzinfo is not None
+        assert t.created_at.utcoffset() == timedelta(hours=3)
+
+
+def test_y3b_invalid_naive_timezone_falls_back_to_utc_with_diagnostic():
+    """Дефект 1: невалидная зона — UTC-фолбэк и diagnostic, без падения."""
+    s = MCPSource(
+        lambda: "tok",
+        config=YouGileConfig(naive_timezone="Bogus/Zone"),
+        transport=_NaiveTsTransport(),
+        retry=RetryPolicy(max_attempts=1, sleep=lambda _s: None),
+    )
+    s.initialize()
+    task = s.get_task("u1")
+    assert task.created_at == datetime(2026, 12, 15, 22, 21, 1, tzinfo=UTC)
+    assert any(d["code"] == "yougile_naive_tz_invalid" for d in s.diagnostics.entries)
+
+
+class _EventPagesTransport(FakeTransport):
+    """События реальной формы (без event_id: timestamp мс + changedObjectId +
+    changeType); на второй странице дубликат границы страниц + новое событие."""
+
+    def __init__(self):
+        super().__init__()
+        self.event_requests: list[dict] = []
+
+    def post(self, url, payload, headers, timeout):
+        if (
+            payload.get("method") == "tools/call"
+            and payload["params"]["name"] == "get_event_history"
+        ):
+            self.event_requests.append(payload["params"]["arguments"])
+            cursor = payload["params"]["arguments"].get("cursor")
+            dup = {"timestamp": 1796157737110, "changedObjectId": "u1", "changeType": "created"}
+            new = {"timestamp": 1796157737111, "changedObjectId": "u1", "changeType": "created"}
+            events = [dict(dup)] if cursor is None else [dict(dup), dict(new)]
+            body = {"events": events, "nextCursor": None if cursor is not None else "c2"}
+            return (
+                200,
+                {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}},
+                {},
+                "",
+            )
+        return super().post(url, payload, headers, timeout)
+
+
+def test_y3b_board_events_dedupe_by_stable_key_across_pages():
+    """Дефект 2: без event_id дедуп на границе страниц идёт по event_dedupe_key."""
+    from commune_secretary.yougile.source import event_dedupe_key
+
+    t = _EventPagesTransport()
+    s = _src(t)
+    s.initialize()
+    res = s.get_board_events("board")
+    assert res.complete is True
+    assert t.event_requests[1].get("cursor") == "c2"  # вторая страница запрошена
+    assert len(res.items) == 2  # дубликат границы отброшен (раньше было 3)
+    assert all(e.task_uuid == "u1" for e in res.items)
+    keys = [event_dedupe_key(e) for e in res.items]
+    assert len(set(keys)) == 2  # разные события не слились
+
+
+def test_y3b_task_history_dedupe_by_stable_key():
+    """Дефект 2: get_task_history дедуплицирует события без event_id."""
+    from commune_secretary.yougile.source import event_dedupe_key
+
+    class THist(FakeTransport):
+        def _tool_result(self, name):
+            if name == "get_task_history":
+                ev = {
+                    "timestamp": 1796157737110,
+                    "changedObjectId": "u9",
+                    "changeType": "created",
+                }
+                return {"events": [dict(ev), dict(ev)], "nextCursor": None}
+            return super()._tool_result(name)
+
+    s = _src(THist())
+    s.initialize()
+    res = s.get_task_history("u9")
+    assert len(res.items) == 1
+    assert event_dedupe_key(res.items[0])

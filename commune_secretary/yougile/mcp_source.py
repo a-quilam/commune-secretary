@@ -29,8 +29,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from .config import YouGileConfig
+from .config import SourceDiagnostics, YouGileConfig
 from .errors import (
     AuthRequiredError,
     ItemUnavailableError,
@@ -47,6 +48,7 @@ from .source import (
     Result,
     RetryPolicy,
     classify_http_error,
+    event_dedupe_key,
     normalize_event,
     normalize_task,
 )
@@ -136,6 +138,15 @@ class _UrllibTransport:
         return _post_json(url, payload, headers, timeout)
 
 
+def _event_dedupe_key(raw: dict) -> str:
+    """Стабильный ключ дедупликации сырого события (Y3b, дефект 2).
+
+    Реальные события YouGile не содержат event_id — ключ считается по
+    нормализованному событию (sha256 стабильных полей, source.event_dedupe_key).
+    """
+    return event_dedupe_key(normalize_event(raw, source_name="mcp"))
+
+
 class MCPSource(BaseSource):
     """Источник реальных данных через MCP Streamable HTTP.
 
@@ -180,7 +191,31 @@ class MCPSource(BaseSource):
         self.timeout = timeout
         self.transport = transport or _UrllibTransport()
         self.state = MCPSessionState()
+        self.diagnostics = SourceDiagnostics()
+        # Y3b (дефект 1): naive createdAt/completeAt MCP-карточек — время
+        # источника; зона резолвится один раз. Невалидная строка — UTC и
+        # diagnostic, без падения.
+        self._naive_tz = self._resolve_naive_tz()
         self._reinitializing = False  # защита от рекурсии re-initialize (M2)
+
+    def _resolve_naive_tz(self) -> str:
+        """Валидированное имя зоны для naive-штампов (Y3b); иначе UTC + diagnostic.
+
+        normalize_task принимает строку и резолвит зону сама, поэтому здесь
+        строка только валидируется: фолбэк на UTC фиксируется diagnostic'ом.
+        """
+        spec = self.config.naive_timezone
+        try:
+            ZoneInfo(spec)
+        except (KeyError, ValueError):
+            self.diagnostics.add(
+                "yougile_naive_tz_invalid",
+                f"naive_timezone {spec!r} is not a valid IANA zone; falling back to UTC",
+                impact="naive task timestamps are read as UTC instead of source time",
+                remediation="set naive_timezone to a valid IANA zone (e.g. Europe/Moscow)",
+            )
+            return "UTC"
+        return spec
 
     @classmethod
     def from_env(cls, env: dict | None = None, **kwargs: Any) -> MCPSource:
@@ -399,15 +434,24 @@ class MCPSource(BaseSource):
     # ==== Реализация контракта YouGileSource ====
 
     def _paginate_tool(
-        self, logical: str, args: dict, list_keys: tuple[str, ...], *, id_field: str = "id"
+        self,
+        logical: str,
+        args: dict,
+        list_keys: tuple[str, ...],
+        *,
+        id_field: str = "id",
+        dedupe_key: Callable[[dict], str] | None = None,
     ) -> Result:
         """Обход курсорной пагинации инструмента (ТЗ §10.1).
 
         Следующая страница запрашивается по nextCursor/cursor из ответа.
-        Дубликаты на границах страниц отбрасываются по id_field. При
-        повторяющемся/повреждённом курсоре или превышении лимита страниц
-        результат помечается complete=False (частичные данные не выдаются
-        за полные), ошибки — PaginationIncompleteError через Result.errors.
+        Дубликаты на границах страниц отбрасываются по id_field; если задан
+        dedupe_key (Y3b, дефект 2: реальные события не содержат event_id) —
+        ключ элемента вычисляется им (сырой dict -> normalize_event ->
+        event_dedupe_key). При повторяющемся/повреждённом курсоре или
+        превышении лимита страниц результат помечается complete=False
+        (частичные данные не выдаются за полные), ошибки —
+        PaginationIncompleteError через Result.errors.
         """
         from .errors import PaginationIncompleteError
         from .source import MAX_PAGES
@@ -451,7 +495,10 @@ class MCPSource(BaseSource):
                 )
                 return Result(items=items, complete=False, errors=page_errors, raw_pages=raw_pages)
             for raw in page:
-                eid = str(raw.get(id_field) or "") if isinstance(raw, dict) else ""
+                if dedupe_key is not None and isinstance(raw, dict):
+                    eid = dedupe_key(raw)
+                else:
+                    eid = str(raw.get(id_field) or "") if isinstance(raw, dict) else ""
                 if eid and eid in seen_ids:
                     continue
                 if eid:
@@ -539,7 +586,13 @@ class MCPSource(BaseSource):
             "filters": None,
             "cursor": None,
         }
-        res = self._paginate_tool("get_event_history", args, ("events",), id_field="event_id")
+        res = self._paginate_tool(
+            "get_event_history",
+            args,
+            ("events",),
+            id_field="event_id",
+            dedupe_key=_event_dedupe_key,
+        )
         norm = [normalize_event(e, source_name="mcp") for e in res.items]
         res.items = norm
         return res
@@ -553,6 +606,7 @@ class MCPSource(BaseSource):
                 {"id": task_uuid, "cursor": None},
                 ("events",),
                 id_field="event_id",
+                dedupe_key=_event_dedupe_key,
             )
         except self._TRANSIT_ERRORS:
             raise  # тайм-аут/недоступность/лимит — не «история отсутствует» (M3)
@@ -575,14 +629,16 @@ class MCPSource(BaseSource):
         raw = data.get("taskFullInfo")
         if not isinstance(raw, dict):
             raise SchemaMismatchError("get_task_data: response has no 'taskFullInfo' object")
-        return normalize_task(raw, source_name="mcp")
+        return normalize_task(raw, source_name="mcp", naive_tz=self._naive_tz)
 
     def list_open_tasks(self) -> Result:
         # Y2 (probe15): search_tasks фильтрует по boardId, список — в items.
         res = self._paginate_tool(
             "search_tasks", {"boardId": self.config.tasks_board_uuid}, ("items",)
         )
-        res.items = [normalize_task(raw, source_name="mcp") for raw in res.items]
+        res.items = [
+            normalize_task(raw, source_name="mcp", naive_tz=self._naive_tz) for raw in res.items
+        ]
         return res
 
     def list_stickers(self) -> Result:

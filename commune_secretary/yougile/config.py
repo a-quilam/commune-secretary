@@ -41,6 +41,10 @@ class YouGileConfig:
     tasks_board_uuid: str = "1b889cc6-f953-4697-9e77-80077d24dffa"
     tasks_board_title: str = "Задачи"
 
+    # Y3b (дефект 1): штампы без смещения (createdAt/completeAt MCP-карточек)
+    # интерпретируются в этой IANA-зоне (время источника). Env-переменной нет.
+    naive_timezone: str = "Europe/Moscow"
+
     columns: tuple[Column, ...] = (
         Column("b0927c01-5104-48c3-ae93-46cfb1bdfe60", "Перенос"),
         Column("04f52f1b-3569-4bf6-aaab-6b3d6cd963ed", "Новые вопросы"),

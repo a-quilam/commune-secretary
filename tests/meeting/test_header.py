@@ -77,6 +77,36 @@ def test_unknown_blocks_kept():
     assert any("Совсем неизвестное поле" in b["line"] for b in h.unknown_blocks)
 
 
+def test_bold_markdown_labels_are_recognised():
+    """YouGile — Markdown-вики: метка «**Ведущий собрания:**» обрамлена целиком,
+    двоеточие внутри обрамления. Метка распознаётся, значение дословно."""
+    text = "**Ведущий собрания:** Вед\n**Присутствуют:** А, Б\n**Начало собрания:** 19:00\n**Конец собрания:** 21:00\n"
+    h, _ = _h(text)
+    assert h.host == "Вед"
+    assert h.present == ["А", "Б"]
+    assert h.start_time == "19:00"
+    assert h.end_time == "21:00"
+    assert h.unknown_blocks == []
+
+
+def test_underscore_markdown_labels_are_recognised():
+    h, _ = _h("__Ведущий собрания:__ Вед\nПрисутствуют: А, Б\n")
+    assert h.host == "Вед"
+    assert h.present == ["А", "Б"]
+    assert h.unknown_blocks == []
+
+
+def test_markdown_emphasis_in_value_stays_verbatim():
+    """Обрамление снимается только с метки: значение не переписывается (ТЗ §14)."""
+    h, _ = _h("Ведущий собрания: Вед **(?)**\nПрисутствуют: А, Б\n")
+    assert h.host == "Вед **(?)**"
+
+
+def test_bold_label_with_empty_value_is_not_guessed():
+    h, _ = _h("**Ведущий собрания:**\nПрисутствуют: А, Б\n")
+    assert h.host is None
+
+
 def test_meeting_date_from_title_line():
     text = "Собрание 15.12.2026\nВедущий собрания: X\n"
     h, _ = _h(text)

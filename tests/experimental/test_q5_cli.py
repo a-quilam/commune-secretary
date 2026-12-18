@@ -45,6 +45,7 @@ def isolated_env(monkeypatch, tmp_path):
 
 # ==== §B: capture-tasks ====
 
+
 def _capture(tmp_path, source, monkeypatch, extra=()):
     monkeypatch.setattr(cli, "_open_source", lambda args: source)
     out = tmp_path / "out"
@@ -54,10 +55,26 @@ def _capture(tmp_path, source, monkeypatch, extra=()):
 
 def test_capture_tasks_full_board_and_checksum(isolated_env, monkeypatch):
     tasks = [
-        Task(uuid="t1", public_id="RNDM-1", title="A", column_id=COL_IN_WORK,
-             completed=False, archived=False, raw={}, stickers={SA: "Илья"}),
-        Task(uuid="t2", public_id="RNDM-2", title="B", column_id="other-col",
-             completed=False, archived=False, raw={}, stickers={}),
+        Task(
+            uuid="t1",
+            public_id="RNDM-1",
+            title="A",
+            column_id=COL_IN_WORK,
+            completed=False,
+            archived=False,
+            raw={},
+            stickers={SA: "Борис"},
+        ),
+        Task(
+            uuid="t2",
+            public_id="RNDM-2",
+            title="B",
+            column_id="other-col",
+            completed=False,
+            archived=False,
+            raw={},
+            stickers={},
+        ),
     ]
     src = FakeMCPTasks(tasks, complete=True, total=2, pages=1)
     code, out = _capture(isolated_env, src, monkeypatch)
@@ -79,7 +96,9 @@ def test_capture_tasks_full_board_and_checksum(isolated_env, monkeypatch):
 
 
 def test_capture_tasks_no_overwrite_new_version_new_file(isolated_env, monkeypatch):
-    src = FakeMCPTasks([Task(uuid="t1", column_id=COL_IN_WORK, completed=False, archived=False, raw={})])
+    src = FakeMCPTasks(
+        [Task(uuid="t1", column_id=COL_IN_WORK, completed=False, archived=False, raw={})]
+    )
     code, out = _capture(isolated_env, src, monkeypatch)
     assert code == cli.EXIT_OK
     first = list(out.glob("surveys-tasks-*.json"))
@@ -96,8 +115,16 @@ def test_capture_tasks_snapshot_replay_without_network(isolated_env, monkeypatch
     """Replay без сети: tasks-снимок распознаётся по kind ДО _open_source,
     checksum проверяется, провенанс сохраняется из исходного снимка."""
     tasks = [
-        Task(uuid="t1", public_id="RNDM-1", title="A", column_id=COL_IN_WORK,
-             completed=False, archived=False, raw={}, stickers={SA: "Илья"})
+        Task(
+            uuid="t1",
+            public_id="RNDM-1",
+            title="A",
+            column_id=COL_IN_WORK,
+            completed=False,
+            archived=False,
+            raw={},
+            stickers={SA: "Борис"},
+        )
     ]
     src = FakeMCPTasks(tasks, complete=True, total=1, pages=1)
     code, out = _capture(isolated_env, src, monkeypatch)
@@ -161,6 +188,7 @@ def test_capture_tasks_incomplete_page_marked(isolated_env, monkeypatch):
 
 # ==== §C: строгий реестр ====
 
+
 def _roster_file(tmp_path, members):
     p = tmp_path / "roster.json"
     p.write_text(json.dumps({"members": members}), encoding="utf-8")
@@ -222,10 +250,19 @@ def test_youglie_map_missing_is_empty_no_auto_match(tmp_path):
 
 # ==== §G: simulate-summary ====
 
+
 def test_simulate_summary_scenario_artifact(isolated_env, monkeypatch):
     tasks = [
-        Task(uuid="t1", public_id="RNDM-1", title="A", column_id=COL_IN_WORK,
-             completed=False, archived=False, raw={}, stickers={SA: "Илья"}),
+        Task(
+            uuid="t1",
+            public_id="RNDM-1",
+            title="A",
+            column_id=COL_IN_WORK,
+            completed=False,
+            archived=False,
+            raw={},
+            stickers={SA: "Борис"},
+        ),
     ]
 
     class R:
@@ -237,14 +274,36 @@ def test_simulate_summary_scenario_artifact(isolated_env, monkeypatch):
             self.can_dm = True
 
     roster_path = isolated_env / "roster.json"
-    roster_path.write_text(json.dumps({"members": [{"tg_user_id": 111, "display_name": "Илья",
-                                                    "membership_state": "active", "can_dm": True}]}),
-                           encoding="utf-8")
+    roster_path.write_text(
+        json.dumps(
+            {
+                "members": [
+                    {
+                        "tg_user_id": 111,
+                        "display_name": "Борис",
+                        "membership_state": "active",
+                        "can_dm": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
     monkeypatch.setattr(cli, "_open_source", lambda args: FakeMCPTasks(tasks))
     out = isolated_env / "summ"
     code = cli.main(
-        ["simulate-summary", "--mcp", "--roster", str(roster_path),
-         "--scenario", "s01_dry_run", "--date", "2026-12-15", "--out", str(out)],
+        [
+            "simulate-summary",
+            "--mcp",
+            "--roster",
+            str(roster_path),
+            "--scenario",
+            "s01_dry_run",
+            "--date",
+            "2026-12-15",
+            "--out",
+            str(out),
+        ],
         env={},
     )
     assert code == cli.EXIT_OK
@@ -263,20 +322,48 @@ def test_simulate_summary_scenario_artifact(isolated_env, monkeypatch):
 
 def test_simulate_summary_s02_expected_status(isolated_env, monkeypatch):
     tasks = [
-        Task(uuid="t1", public_id="RNDM-1", title="A", column_id=COL_IN_WORK,
-             completed=False, archived=False, raw={}, stickers={SA: "Илья"}),
+        Task(
+            uuid="t1",
+            public_id="RNDM-1",
+            title="A",
+            column_id=COL_IN_WORK,
+            completed=False,
+            archived=False,
+            raw={},
+            stickers={SA: "Борис"},
+        ),
     ]
     roster_path = isolated_env / "roster.json"
     roster_path.write_text(
-        json.dumps({"members": [{"tg_user_id": 111, "display_name": "Илья",
-                                 "membership_state": "active", "can_dm": True}]}),
+        json.dumps(
+            {
+                "members": [
+                    {
+                        "tg_user_id": 111,
+                        "display_name": "Борис",
+                        "membership_state": "active",
+                        "can_dm": True,
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     monkeypatch.setattr(cli, "_open_source", lambda args: FakeMCPTasks(tasks))
     out = isolated_env / "summ2"
     code = cli.main(
-        ["simulate-summary", "--mcp", "--roster", str(roster_path),
-         "--scenario", "s02_all_answered", "--date", "2026-12-15", "--out", str(out)],
+        [
+            "simulate-summary",
+            "--mcp",
+            "--roster",
+            str(roster_path),
+            "--scenario",
+            "s02_all_answered",
+            "--date",
+            "2026-12-15",
+            "--out",
+            str(out),
+        ],
         env={},
     )
     assert code == cli.EXIT_OK
@@ -287,20 +374,58 @@ def test_simulate_summary_s02_expected_status(isolated_env, monkeypatch):
 
 def test_plan_surveys_artifacts(isolated_env, monkeypatch):
     tasks = [
-        Task(uuid="t1", public_id="RNDM-9", title="A", column_id=COL_IN_WORK,
-             completed=False, archived=False, raw={}, stickers={SA: "Илья"}),
-        Task(uuid="t2", public_id="RNDM-10", title="B", column_id=COL_IN_WORK,
-             completed=False, archived=False, raw={}, stickers={SA: "Незнакомец"}),
+        Task(
+            uuid="t1",
+            public_id="RNDM-9",
+            title="A",
+            column_id=COL_IN_WORK,
+            completed=False,
+            archived=False,
+            raw={},
+            stickers={SA: "Борис"},
+        ),
+        Task(
+            uuid="t2",
+            public_id="RNDM-10",
+            title="B",
+            column_id=COL_IN_WORK,
+            completed=False,
+            archived=False,
+            raw={},
+            stickers={SA: "Незнакомец"},
+        ),
     ]
     roster_path = isolated_env / "roster.json"
-    roster_path.write_text(json.dumps({"members": [{"tg_user_id": 111, "display_name": "Илья",
-                                                    "membership_state": "active", "can_dm": True}]}),
-                           encoding="utf-8")
-    monkeypatch.setattr(cli, "_open_source", lambda args: FakeMCPTasks(tasks, complete=True, total=2))
+    roster_path.write_text(
+        json.dumps(
+            {
+                "members": [
+                    {
+                        "tg_user_id": 111,
+                        "display_name": "Борис",
+                        "membership_state": "active",
+                        "can_dm": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cli, "_open_source", lambda args: FakeMCPTasks(tasks, complete=True, total=2)
+    )
     out = isolated_env / "plan"
     code = cli.main(
-        ["plan-surveys", "--mcp", "--roster", str(roster_path), "--date", "2026-12-15",
-         "--out", str(out)],
+        [
+            "plan-surveys",
+            "--mcp",
+            "--roster",
+            str(roster_path),
+            "--date",
+            "2026-12-15",
+            "--out",
+            str(out),
+        ],
         env={},
     )
     assert code == cli.EXIT_OK
@@ -311,5 +436,5 @@ def test_plan_surveys_artifacts(isolated_env, monkeypatch):
     drafts = sorted(p.name for p in (out / "drafts").glob("*.md"))
     assert drafts == ["recipient-001.md"]  # только доставляемый адресат
     text = (out / "drafts" / "recipient-001.md").read_text(encoding="utf-8")
-    assert "Илья, у тебя 1 открытых поручений." in text
+    assert "Борис, у тебя 1 открытых поручений." in text
     assert "1. A (RNDM-9)" in text and "2. B" not in text  # чужие поручения не подмешиваются

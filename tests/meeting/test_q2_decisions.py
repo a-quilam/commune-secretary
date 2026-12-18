@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from commune_secretary.meeting.decisions import (
     DecisionEvidence,
     classify_decision,
@@ -66,14 +68,16 @@ def test_explicit_decision_with_proven_version_is_confirmed():
 def test_tail_record_linking_rules():
     # без доказанной связи (нет версии в окне) — кандидат
     kind, _ = classify_decision(
-        DecisionEvidence(text="15.12 X", explicit_decision=True, belongs_to_current=True,
-                         existed_by_cutoff=False)
+        DecisionEvidence(
+            text="15.12 X", explicit_decision=True, belongs_to_current=True, existed_by_cutoff=False
+        )
     )
     assert kind is DecisionKind.CANDIDATE_CURRENT
     # с доказанной связью и версией — подтверждённое текущее
     kind, _ = classify_decision(
-        DecisionEvidence(text="15.12 X", explicit_decision=True, belongs_to_current=True,
-                         existed_by_cutoff=True)
+        DecisionEvidence(
+            text="15.12 X", explicit_decision=True, belongs_to_current=True, existed_by_cutoff=True
+        )
     )
     assert kind is DecisionKind.CONFIRMED_CURRENT
 
@@ -118,8 +122,53 @@ def test_candidate_is_not_labeled_as_decision():
     assert not label.startswith("Записанное решение")
 
 
-# Интеграция: датированная запись текущего собрания остаётся confirmed
-def test_dated_current_entry_confirmed():
-    out = _extract("15.12 Назначить Дена дежурным")
+# Интеграция: датированная запись без доказанной версии — кандидат (ТЗ L580)
+def test_dated_current_entry_without_proven_version_is_candidate():
+    out = _extract("15.12 Назначить Антона дежурным")
+    # запись даты сама по себе не доказывает, что версия текста существовала
+    # на 06:00: подтверждение требует доказанной версии
+    assert out.kind is DecisionKind.CANDIDATE_CURRENT
+    assert out.decisions[0].kind is DecisionKind.CANDIDATE_CURRENT
+
+
+# Интеграция: датированная запись с доказанной версией остаётся confirmed
+def test_dated_current_entry_confirmed_with_proven_version():
+    out = _extract("15.12 Назначить Антона дежурным", hist=True, changed=True)
     assert out.kind is DecisionKind.CONFIRMED_CURRENT
     assert out.decisions[0].kind is DecisionKind.CONFIRMED_CURRENT
+
+
+# Датированная запись карточки, созданной в собрание: версия доказана
+def test_dated_entry_on_card_created_in_meeting_is_confirmed():
+    out = _extract("15.12 Назначить Антона дежурным", created=True)
+    assert out.kind is DecisionKind.CONFIRMED_CURRENT
+    assert out.decisions[0].kind is DecisionKind.CONFIRMED_CURRENT
+
+
+# Невозможная календарная дата не роняет сборку (ТЗ §19.4: не угадывать)
+@pytest.mark.parametrize("line", ["31.02 Сделать X", "29.02 Сделать X"])
+def test_impossible_calendar_date_does_not_crash(line):
+    out = extract_from_description(
+        line,
+        meeting_date=date(2025, 3, 4),
+        task_uuid="u",
+        task_public_id="RNDM-X",
+        created_during_meeting=False,
+        historical_version_available=None,
+    )
+    assert out.kind is DecisionKind.DATE_UNKNOWN
+    assert out.decisions[0].belongs_to == "unknown"
+    assert any("DECISION_DATE_AMBIGUOUS" in d for d in out.diagnostics)
+
+
+# Контроль: корректная дата того же месяца обрабатывается штатно
+def test_valid_leap_day_in_non_leap_year_is_unknown_but_feb_28_is_fine():
+    out = extract_from_description(
+        "28.02 Сделать X",
+        meeting_date=date(2025, 3, 4),
+        task_uuid="u",
+        task_public_id="RNDM-X",
+        created_during_meeting=False,
+        historical_version_available=None,
+    )
+    assert out.decisions[0].belongs_to == "historical"

@@ -55,10 +55,22 @@ def test_e2e_meeting_pipeline(tmp_path: Path):
     assert m.header.host == "Тестовый Ведущий"
     assert m.duties  # дежурные пункты дошли до модели
     # SYN-100: колонка на начало недоказуема (переход без previous) —
-    # происхождение честно не доказано (ТЗ Q2 §4.5), вопрос в реестре отчёта
+    # происхождение честно не доказано (ТЗ Q2 §4.5): карточка не исчезает,
+    # остаётся в модели с origin=unknown и видима в протоколе в блоке
+    # «Категория не подтверждена» (ТЗ L503); полнота — partial
     q100 = m.question_by_uuid("task-100")
-    assert q100 is None
-    assert any(e.get("task_uuid") == "task-100" for e in out.excluded)
+    assert q100 is not None
+    assert q100.origin.value == "unknown"
+    assert q100.section is None
+    assert m.completeness.value == "partial"
+    md_probe = render_markdown(out.doc)
+    assert "Категория не подтверждена" in md_probe
+    assert "Старый вопрос из повестки" in md_probe
+    # карточка остаётся и в реестре «вне трёх разделов» — с честной причиной
+    # (происхождение не доказано), а не с исключением по существу
+    reg = [e for e in out.excluded if e.get("task_uuid") == "task-100"]
+    assert len(reg) == 1
+    assert any("ORIGIN_NOT_PROVEN" in str(c) for c in reg[0].get("classification", []))
     # SYN-200: новый вопрос создан во время собрания
     q200 = m.question_by_uuid("task-200")
     assert q200 is not None and q200.origin.value == "new"

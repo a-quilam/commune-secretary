@@ -111,7 +111,12 @@ def _resolve_year(day: int, month: int, year: int | None, meeting_date: date) ->
     if year is not None:
         return year
     y = meeting_date.year
-    candidate = date(y, month, day)
+    try:
+        candidate = date(y, month, day)
+    except ValueError:
+        # невозможная календарная дата (31.02, 29.02 невисокосного): год не
+        # устанавливается — не угадываем и не роняем сборку (ТЗ §19.4)
+        return None
     delta = (meeting_date - candidate).days
     if delta < 0:
         # дата «в будущем» текущего года: прошлогодняя только в окне НГ
@@ -170,16 +175,30 @@ def extract_from_description(
                 belongs = "unknown"
                 diag.append("DECISION_DATE_AMBIGUOUS: year not determinable")
             else:
-                d = date(y, month, day)
-                belongs = "current" if d == meeting_date else "historical"
-            # класс конкретной записи — по нормативному коду Q2 §5.2
+                try:
+                    d = date(y, month, day)
+                except ValueError:
+                    # невозможная календарная дата (31.02, 29.02 невисокосного):
+                    # не угадываем и не роняем сборку — запись недоказуема
+                    belongs = "unknown"
+                    diag.append("DECISION_DATE_AMBIGUOUS: impossible calendar date")
+                else:
+                    belongs = "current" if d == meeting_date else "historical"
+            # класс конкретной записи — по нормативному коду Q2 §5.2.
+            # existed_by_cutoff — доказанная на границе сбора версия текста:
+            # карточка создана в собрание ИЛИ текст менялся в окне и
+            # историческая версия доступна. Запись даты сама по себе не
+            # доказывает, что версия текста существовала на 06:00 (ТЗ L580).
+            version_proven = bool(created_during_meeting) or bool(
+                changed_in_window and historical_version_available
+            )
             kind, reasons = classify_decision(
                 DecisionEvidence(
                     text=para,
                     explicit_decision=True,  # датированный блок — явная запись
                     belongs_to_current=belongs == "current",
                     belongs_to_other=belongs == "historical",
-                    existed_by_cutoff=True,  # датированная запись существовала к сбору
+                    existed_by_cutoff=version_proven,
                 )
             )
             provenance = f"{task_public_id or task_uuid}#p{para_idx}: {para[:60]}"
@@ -279,9 +298,10 @@ def extract_from_description(
             out.diagnostics.append(
                 "DECISION_CONFLICTING_EVIDENCE: dated entries of different meetings"
             )
-        elif currents and any(
-            d.recorded_date or d.kind is DecisionKind.CONFIRMED_CURRENT for d in currents
-        ):
+        elif currents and any(d.kind is DecisionKind.CONFIRMED_CURRENT for d in currents):
+            # итог подтверждён, только если подтверждена сама запись (доказанная
+            # версия текста); дата в записи сама по себе не доказывает версию
+            # на 06:00 (ТЗ L580)
             out.kind = DecisionKind.CONFIRMED_CURRENT
         elif currents and not unknowns:
             # недатированный кандидат текущего решения с доступной историей версий

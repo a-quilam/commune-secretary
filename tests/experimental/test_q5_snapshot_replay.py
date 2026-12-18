@@ -153,7 +153,7 @@ def test_plan_surveys_raw_snapshot_normalized_like_live_source(tmp_path, isolate
     raw_item = {
         "id": "u-141",
         "taskId": "RNDM-141",
-        "title": "Сотрудничество",
+        "title": "Взаимодействие",
         "columnId": COL_IN_WORK,
         "complete": False,
         "archived": False,

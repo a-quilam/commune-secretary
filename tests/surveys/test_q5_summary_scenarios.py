@@ -64,8 +64,8 @@ def _t(uuid, **kw):
     return Task(uuid=uuid, column_id=COL_IN_WORK, **kw)
 
 
-def _plan_one(sticker="Илья"):
-    roster = [M(111, "Илья", can_dm=True)]
+def _plan_one(sticker="Борис"):
+    roster = [M(111, "Борис", can_dm=True)]
     plan, _ = _planner(roster).build_plan(
         [_t("u1", stickers={SA: sticker})], cycle_id="c1", meeting_date="2026-12-15"
     )
@@ -73,6 +73,7 @@ def _plan_one(sticker="Илья"):
 
 
 # ==== §11.2 aggregate_recipient ====
+
 
 def test_aggregate_duplicate_task_raises():
     rows = (
@@ -113,7 +114,9 @@ def test_aggregate_partial_and_failed_and_unknown():
 def test_aggregate_answer_without_delivery_is_invalid():
     """Сценарий 5: RESOLVED/can_dm не доказывают доставку; ответ без доставки
     сохраняется в диагностике, без искусственного receipt."""
-    out = aggregate_recipient((PollFacts(task_uuid="u1", delivery="prepared", answer="complete", invalid=True),))
+    out = aggregate_recipient(
+        (PollFacts(task_uuid="u1", delivery="prepared", answer="complete", invalid=True),)
+    )
     assert out["status"] == "not_polled"
     assert out["invalid"] == 1 and out["completed"] == 1  # факт ответа виден отдельно
 
@@ -148,6 +151,7 @@ def test_aggregate_counters_separate():
 
 # ==== Дедлайн: строго t < вторник 21:30 MSK ====
 
+
 def test_deadline_strict_equality_rejected():
     """t == вторник 21:30 MSK — отвергнуто; за секунду до — принято (§G)."""
     d = surveys_deadline(datetime(2026, 12, 15, 12, 0, tzinfo=MSK))
@@ -167,27 +171,26 @@ def test_deadline_next_tuesday_for_new_cycle():
 
 # ==== Сценарии 8–11: недопуск адресата по причинам допуска/can_dm ====
 
+
 def _roster_plan(roster, sticker):
-    plan, _ = _planner(roster).build_plan(
-        [_t("u1", stickers={SA: sticker})], cycle_id="c1"
-    )
+    plan, _ = _planner(roster).build_plan([_t("u1", stickers={SA: sticker})], cycle_id="c1")
     return plan
 
 
 def test_scenario_8_can_dm_unknown_excluded():
-    plan = _roster_plan([M(111, "Илья", can_dm=None)], "Илья")
+    plan = _roster_plan([M(111, "Борис", can_dm=None)], "Борис")
     a = plan.items[0].assignments[0]
     assert a.excluded_reason == "DM_UNVERIFIED" and not a.delivery_eligible
     assert ready_groups(plan)[0] == {}
 
 
 def test_scenario_9_can_dm_false_excluded():
-    plan = _roster_plan([M(111, "Илья", can_dm=False)], "Илья")
+    plan = _roster_plan([M(111, "Борис", can_dm=False)], "Борис")
     assert plan.items[0].assignments[0].excluded_reason == "DM_UNAVAILABLE"
 
 
 def test_scenario_10_not_admitted_excluded():
-    plan = _roster_plan([M(111, "Илья", MembershipState.PENDING, can_dm=True)], "Илья")
+    plan = _roster_plan([M(111, "Борис", MembershipState.PENDING, can_dm=True)], "Борис")
     assert plan.items[0].assignments[0].excluded_reason == "NOT_ADMITTED"
 
 
@@ -196,12 +199,10 @@ def test_scenario_11_conflicting_assignment_card_excluded_from_delivery():
     целиком не в доставляемом плане; оба множества и значения сохранены."""
     from commune_secretary.surveys.identity import IdentityResolver
 
-    roster = [M(111, "Илья", can_dm=True), M(222, "Гоша", can_dm=True)]
-    planner = SurveyPlanner(
-        resolver=IdentityResolver(roster, yougile_user_map={"yg-9": 222})
-    )
+    roster = [M(111, "Борис", can_dm=True), M(222, "Тимур", can_dm=True)]
+    planner = SurveyPlanner(resolver=IdentityResolver(roster, yougile_user_map={"yg-9": 222}))
     plan, _ = planner.build_plan(
-        [_t("u141", stickers={SA: "Илья"}, assignee_user_ids=("yg-9",))], cycle_id="c1"
+        [_t("u141", stickers={SA: "Борис"}, assignee_user_ids=("yg-9",))], cycle_id="c1"
     )
     item = plan.items[0]
     assert item.merge_code == "CONFLICTING_ASSIGNMENT"
@@ -209,14 +210,15 @@ def test_scenario_11_conflicting_assignment_card_excluded_from_delivery():
     ready, _ = ready_groups(plan)
     assert ready == {}  # ни один из возможных адресатов не в доставляемом плане
     # оба множества сохранены: стикер в sources, native в assigned_user_ids
-    assert item.sources.sticker_names == ["Илья"]
+    assert item.sources.sticker_names == ["Борис"]
     assert item.sources.assigned_user_ids == ["yg-9"]
 
 
 # ==== Сценарии 12–15: приём ответов AnswerAcceptor ====
 
+
 def _acceptor():
-    plan = _roster_plan([M(111, "Илья", can_dm=True)], "Илья")
+    plan = _roster_plan([M(111, "Борис", can_dm=True)], "Борис")
     return plan, AnswerAcceptor(plan)
 
 
@@ -226,8 +228,12 @@ BEFORE = datetime(2026, 12, 10, 12, 0, tzinfo=MSK)  # заведомо до де
 def test_scenario_12_stale_plan_version_rejected():
     plan, acc = _acceptor()
     ok, code = acc.accept(
-        cycle_id="c1", plan_version=plan.version + 1, task_uuid="u1", tg_user_id=111,
-        payload={}, now=BEFORE,
+        cycle_id="c1",
+        plan_version=plan.version + 1,
+        task_uuid="u1",
+        tg_user_id=111,
+        payload={},
+        now=BEFORE,
     )
     assert ok is False and code == "stale_plan_version"
 
@@ -235,13 +241,21 @@ def test_scenario_12_stale_plan_version_rejected():
 def test_scenario_13_foreign_cycle_and_unknown_uuid_rejected():
     plan, acc = _acceptor()
     ok, code = acc.accept(
-        cycle_id="other", plan_version=plan.version, task_uuid="u1", tg_user_id=111,
-        payload={}, now=BEFORE,
+        cycle_id="other",
+        plan_version=plan.version,
+        task_uuid="u1",
+        tg_user_id=111,
+        payload={},
+        now=BEFORE,
     )
     assert (ok, code) == (False, "foreign_cycle")
     ok, code = acc.accept(
-        cycle_id="c1", plan_version=plan.version, task_uuid="ghost", tg_user_id=111,
-        payload={}, now=BEFORE,
+        cycle_id="c1",
+        plan_version=plan.version,
+        task_uuid="ghost",
+        tg_user_id=111,
+        payload={},
+        now=BEFORE,
     )
     assert (ok, code) == (False, "unknown_task")
 
@@ -249,8 +263,12 @@ def test_scenario_13_foreign_cycle_and_unknown_uuid_rejected():
 def test_scenario_14_wrong_recipient_rejected():
     plan, acc = _acceptor()
     ok, code = acc.accept(
-        cycle_id="c1", plan_version=plan.version, task_uuid="u1", tg_user_id=999,
-        payload={}, now=BEFORE,
+        cycle_id="c1",
+        plan_version=plan.version,
+        task_uuid="u1",
+        tg_user_id=999,
+        payload={},
+        now=BEFORE,
     )
     assert (ok, code) == (False, "unknown_recipient")
 
@@ -278,8 +296,9 @@ def test_deadline_in_acceptor_rejects_at_deadline():
 
 # ==== CLI-сценарный конструктор: детерминированность ====
 
+
 def test_scenario_facts_dry_run_and_unknown_scenario():
-    plan = _roster_plan([M(111, "Илья", can_dm=True)], "Илья")
+    plan = _roster_plan([M(111, "Борис", can_dm=True)], "Борис")
     facts, events = build_scenario_facts(plan, "s01_dry_run")
     assert facts[111][0].delivery == "prepared" and events == []
     with pytest.raises(ValueError, match="unknown scenario"):

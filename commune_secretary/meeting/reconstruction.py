@@ -120,8 +120,11 @@ class Reconstruction:
         tl.all_events_during = during
         tl.moves_during_meeting = [ev for ev in during if ev.event_type is EventType.TASK_MOVED]
 
-        # последовательность перемещений внутри собрания
-        tl.column_at_end = self._column_at(during, self.inp.end, history_all)
+        # последовательность перемещений внутри собрания; опирается на ту же
+        # объединённую историю, что и column_at_collection: перемещение,
+        # известное только из истории карточки, не теряется (лента доски может
+        # быть неполной)
+        tl.column_at_end = self._column_at(during + history_all, self.inp.end, history_all)
         tl.column_at_collection = self._column_at(
             during + history_all, self.inp.collection_boundary, history_all
         )
@@ -151,9 +154,7 @@ class Reconstruction:
                 else:
                     tl.existed_at_start = True
             else:
-                tl.reconstruction_notes.append(
-                    f"{hv.reason}: before-state not reconstructed"
-                )
+                tl.reconstruction_notes.append(f"{hv.reason}: before-state not reconstructed")
                 if hv.reason == "HISTORY_CHAIN_CONFLICT":
                     tl.reconstruction_possible = False
         else:
@@ -166,7 +167,13 @@ class Reconstruction:
                 "MEETING_HISTORICAL_STATE_UNKNOWN: no column anchor before meeting"
             )
         elif not history_all and not during:
-            tl.reconstruction_notes.append("TASK_HISTORY_INCOMPLETE: no events available")
+            # неполнота истории — только когда источник неполный; при полном
+            # покрытии пустая история есть доказанное отсутствие событий
+            # (ТЗ §18.5 п.3), а не дефект источника
+            if not self.inp.coverage_complete:
+                tl.reconstruction_notes.append("TASK_HISTORY_INCOMPLETE: no events available")
+            else:
+                tl.reconstruction_notes.append("TASK_HISTORY_EMPTY: no events in available history")
             tl.reconstruction_possible = False
         return tl
 
@@ -175,20 +182,68 @@ class Reconstruction:
             return ev.new_column_id
         return col
 
+    @staticmethod
+    def resolve_same_ts(events: list[BoardEvent]) -> list[BoardEvent]:
+        """Детерминированный порядок перемещений с одинаковым временем.
+
+        При равных timestamp порядок не должен зависеть от входа (инвариант 6,
+        ТЗ §31.12) и должен следовать цепочке переходов: событие X→Y идёт после
+        того, которое привело карточку в X. Ничья внутри одного «уровня»
+        разрешается сортировкой по содержанию (sort_key полностью упорядочивает).
+        """
+        if len(events) < 2:
+            return list(events)
+        # один и тот же переход может прийти из двух источников (лента доски и
+        # история карточки) с разными event_id: это одно перемещение, а не
+        # возврат в прежнюю колонку — дубликат перехода не переупорядочивается
+        seen: set[tuple] = set()
+        deduped: list[BoardEvent] = []
+        for e in sorted(events, key=BoardEvent.sort_key):
+            key = (
+                e.timestamp.timestamp() if e.timestamp is not None else None,
+                e.previous_column_id,
+                e.new_column_id,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(e)
+        remaining = deduped
+        ordered: list[BoardEvent] = []
+        current: str | None = None
+        while remaining:
+            # продолжение цепочки: событие, стартующее из текущей колонки
+            nxt = next(
+                (e for e in remaining if current is not None and e.previous_column_id == current),
+                None,
+            )
+            if nxt is None:
+                # цепочка ещё не начата либо разорвана: берём минимальный по sort_key
+                nxt = remaining[0]
+            ordered.append(nxt)
+            remaining.remove(nxt)
+            current = nxt.new_column_id or current
+        return ordered
+
     def _column_at(
         self,
         events: list[BoardEvent],
         at: datetime | None,
         full_history: list[BoardEvent],
     ) -> str | None:
-        """Колонка на момент `at` — последнее перемещение до момента."""
+        """Колонка на момент `at` — последнее перемещение до момента.
+
+        При равных временах порядок детерминирован по цепочке переходов
+        (resolve_same_ts), а не по входу: перестановка событий с той же
+        хронологией не меняет результат (инвариант 6, ТЗ §31.12).
+        """
         if at is None:
             return None
         pool = [
             e for e in events if e.timestamp is not None and e.timestamp <= at and e.new_column_id
         ]
         if pool:
-            return pool[-1].new_column_id
+            return self.resolve_same_ts(pool)[-1].new_column_id
         # обратное воспроизведение от последующего состояния (ТЗ §16.4)
         later = [
             e
@@ -196,8 +251,7 @@ class Reconstruction:
             if e.timestamp is not None and e.timestamp > at and e.previous_column_id
         ]
         if later:
-            later.sort(key=BoardEvent.sort_key)
-            return later[0].previous_column_id
+            return self.resolve_same_ts(later)[0].previous_column_id
         return None
 
     def _column_before(
@@ -215,8 +269,8 @@ class Reconstruction:
             if e.timestamp is not None and e.timestamp < start and e.new_column_id
         ]
         if prior:
-            prior.sort(key=BoardEvent.sort_key)
-            return prior[-1].new_column_id
+            # порядок при равных временах — по цепочке, не по входу
+            return self.resolve_same_ts(prior)[-1].new_column_id
         # без предшествующих перемещений: обратное воспроизведение от первого
         # последующего перемещения (previous_column_id = колонка до собрания)
         later = [
@@ -225,8 +279,7 @@ class Reconstruction:
             if e.timestamp is not None and e.timestamp >= start and e.previous_column_id
         ]
         if later:
-            later.sort(key=BoardEvent.sort_key)
-            return later[0].previous_column_id
+            return self.resolve_same_ts(later)[0].previous_column_id
         return None
 
     # ==== Множество кандидатов (ТЗ §17.1) ====

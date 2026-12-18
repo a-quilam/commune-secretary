@@ -36,7 +36,14 @@ def _base_parts_ok(parts) -> bool:
         return False
     if parts.username is not None or parts.password is not None:
         return False
-    if parts.port is not None:
+    try:
+        port = parts.port
+    except ValueError:
+        # urlsplit не валидирует порт при разборе: нечисловой или вне 0-65535
+        # порт падает при обращении; невалидный base — это «не подтверждено»,
+        # а не исключение (договорённость: иначе None)
+        return False
+    if port is not None:
         return False
     return not parts.query
 

@@ -153,6 +153,13 @@ class Classifier:
         self.recon = recon
         self.config: YouGileConfig = recon.config
 
+    def _agenda_column(self, task_uuid: str) -> str | None:
+        """Колонка карточки в срезе повестки на момент сбора (Q2 §4.2)."""
+        info = self.recon.inp.agenda_at_start.get(task_uuid)
+        if isinstance(info, dict):
+            return info.get("column_id") or info.get("column")
+        return None
+
     def _first_ever_agenda_appearance(
         self, task_uuid: str, histories: dict[str, list[BoardEvent]]
     ) -> datetime | None:
@@ -226,20 +233,31 @@ class Classifier:
         ]
         # «В работе», «Ждут», «Свободные» до начала — признак старого поручения
         active_exec_before = col_before in (COL_IN_WORK, COL_WAITING, COL_FREE_TASKS)
-        old_before = bool(
-            (bool(disposition_events) or active_exec_before) and not carried_before
-        )
+        old_before = bool((bool(disposition_events) or active_exec_before) and not carried_before)
 
         # prior_disposition: False — доказанное отсутствие содержательных
         # событий до собрания; None — неполная история или неизвестное начало
-        if start is None or not history:
+        if start is None:
             prior_disposition: bool | None = None
+        elif not history:
+            # событий нет: при полной истории это доказанное отсутствие
+            # содержательной предыстории (False — ТЗ §18.5 п.3: «полная
+            # доступная история не показывает…»); при неполной истории
+            # отсутствие не доказано (None)
+            prior_disposition = False if self.recon.inp.coverage_complete else None
         elif disposition_events:
             prior_disposition = True
         else:
             prior_disposition = False
 
-        new_column_at_start = col_before == COL_NEW_QUESTIONS
+        # Колонка на начало собрания: приоритет у восстановленной по событиям;
+        # если события состояния не доказали (пустая история) — прямой срез
+        # повестки на момент сбора: факт «эта карточка была в «Новых вопросах»
+        # верен и при неполном срезе (неполнота среза означает, что видны не
+        # все карточки, а не то, что эта карточка там не была) — ТЗ Q2 §4.2.
+        new_column_at_start = col_before == COL_NEW_QUESTIONS or (
+            col_before is None and self._agenda_column(card.task_uuid) == COL_NEW_QUESTIONS
+        )
 
         # явный конфликт доказательств: цепочка переходов не восстанавливается
         conflict = any(
@@ -404,9 +422,7 @@ class Classifier:
         moved_to_newq = any(m.new_column_id == COL_NEW_QUESTIONS for m in moves)
         came_from_transfer = any(m.previous_column_id == COL_TRANSFER for m in moves)
         substantive = [
-            ev
-            for ev in timeline.all_events_during
-            if ev.event_type in MEMBERSHIP_EVENT_TYPES
+            ev for ev in timeline.all_events_during if ev.event_type in MEMBERSHIP_EVENT_TYPES
         ]
 
         # --- происхождение: доказательства → нормативный код (Q2 §4.5) ---

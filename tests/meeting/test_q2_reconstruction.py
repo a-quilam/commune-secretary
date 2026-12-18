@@ -17,6 +17,7 @@ from commune_secretary.meeting.models import (
     Section,
 )
 from commune_secretary.meeting.protocol import BuildInput, MeetingBuilder
+from commune_secretary.meeting.rendering import render_markdown
 from commune_secretary.yougile.config import (
     COL_DONE,
     COL_IN_WORK,
@@ -125,7 +126,9 @@ def test_old_task_completed_at_meeting():
 # 3. Новая до собрания без исхода: PENDING_NEW_AGENDA + agenda_only
 def test_new_pending_before_meeting_without_outcome():
     u = "u-pend"
-    prior = [_ev("p1", u, ts("2026-12-14T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_NEW_QUESTIONS)]
+    prior = [
+        _ev("p1", u, ts("2026-12-14T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_NEW_QUESTIONS)
+    ]
     out = _build([], {u: _task(u)}, {u: prior})
     q = _q(out, u)
     assert q.origin is QuestionOrigin.NEW
@@ -148,10 +151,26 @@ def test_new_created_during_meeting():
 # 5. Предыдущий перенос и временный заход в новые: carried
 def test_prior_transfer_with_temporary_new_questions_visit():
     u = "u-carry"
-    prior = [_ev("p1", u, ts("2026-12-09T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_TRANSFER)]
+    prior = [
+        _ev("p1", u, ts("2026-12-09T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_TRANSFER)
+    ]
     events = [
-        _ev("e1", u, ts("2026-12-16T00:23:00+03:00"), EventType.TASK_MOVED, COL_TRANSFER, COL_NEW_QUESTIONS),
-        _ev("e2", u, ts("2026-12-16T00:25:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_TRANSFER),
+        _ev(
+            "e1",
+            u,
+            ts("2026-12-16T00:23:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_TRANSFER,
+            COL_NEW_QUESTIONS,
+        ),
+        _ev(
+            "e2",
+            u,
+            ts("2026-12-16T00:25:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_NEW_QUESTIONS,
+            COL_TRANSFER,
+        ),
     ]
     out = _build(events, {u: _task(u, column_id=COL_TRANSFER)}, {u: prior + events})
     q = _q(out, u)
@@ -166,7 +185,14 @@ def test_new_question_deferred_keeps_new_origin():
     u = "u-newdef"
     events = [
         _ev("e1", u, ts("2026-12-15T22:00:00+03:00"), EventType.TASK_CREATED),
-        _ev("e2", u, ts("2026-12-16T00:25:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_TRANSFER),
+        _ev(
+            "e2",
+            u,
+            ts("2026-12-16T00:25:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_NEW_QUESTIONS,
+            COL_TRANSFER,
+        ),
     ]
     out = _build(
         events,
@@ -186,7 +212,14 @@ def test_completion_in_technical_tail():
     u = "u-tail"
     prior = [_ev("p1", u, ts("2026-12-10T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_IN_WORK)]
     events = [
-        _ev("e1", u, ts("2026-12-15T23:00:00+03:00"), EventType.TASK_MOVED, COL_IN_WORK, COL_NEW_QUESTIONS),
+        _ev(
+            "e1",
+            u,
+            ts("2026-12-15T23:00:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_IN_WORK,
+            COL_NEW_QUESTIONS,
+        ),
         # завершение после окончания, до 06:00 — только хвост
         _ev("e2", u, ts("2026-12-16T00:40:00+03:00"), EventType.TASK_COMPLETED),
     ]
@@ -231,7 +264,14 @@ def test_deleted_after_substantive_action_uncertain():
     u = "u-delafter"
     prior = [_ev("p1", u, ts("2026-12-10T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_IN_WORK)]
     events = [
-        _ev("e1", u, ts("2026-12-15T23:00:00+03:00"), EventType.TASK_MOVED, COL_IN_WORK, COL_NEW_QUESTIONS),
+        _ev(
+            "e1",
+            u,
+            ts("2026-12-15T23:00:00+03:00"),
+            EventType.TASK_MOVED,
+            COL_IN_WORK,
+            COL_NEW_QUESTIONS,
+        ),
         _ev("e2", u, ts("2026-12-16T00:25:00+03:00"), EventType.TASK_DELETED),
     ]
     t = Task(uuid=u, public_id="RNDM-7", title="X", deleted=True, column_id=None)
@@ -245,10 +285,18 @@ def test_deleted_after_substantive_action_uncertain():
 # 11. Неполная история: rewind неизвестен, partial, код диагностики
 def test_incomplete_history_partial_and_unknown_before_state():
     u = "u-inc"
-    events = [_ev("e1", u, ts("2026-12-15T23:00:00+03:00"), EventType.TASK_MOVED, None, COL_NEW_QUESTIONS)]
+    events = [
+        _ev("e1", u, ts("2026-12-15T23:00:00+03:00"), EventType.TASK_MOVED, None, COL_NEW_QUESTIONS)
+    ]
     out = _build(events, {u: _task(u)}, {u: events}, coverage_complete=False)
-    assert _q(out, u) is None
+    # ТЗ §18.6 / Q2 §4.2: неоднозначные не исчезают — карточка остаётся видимой
+    # в «Категория не подтверждена» и в реестре, полнота не притворяется полной
+    q = _q(out, u)
+    assert q is not None
+    assert q.origin is QuestionOrigin.UNKNOWN
+    assert q.section is None
     assert _in_registry(out, u)
+    assert "Категория не подтверждена" in render_markdown(out.doc)
     codes = build_diagnostics_json(out)["diagnostic_codes"]
     assert "HISTORY_COVERAGE_UNKNOWN" in codes
     assert out.model.completeness is Completeness.PARTIAL
@@ -290,7 +338,14 @@ def test_other_board_event_excluded():
 # 14. Дубликаты событий: один вопрос, один раз
 def test_duplicate_events_deduplicated():
     u = "u-dup"
-    ev = _ev("e1", u, ts("2026-12-15T23:00:00+03:00"), EventType.TASK_MOVED, COL_NEW_QUESTIONS, COL_IN_WORK)
+    ev = _ev(
+        "e1",
+        u,
+        ts("2026-12-15T23:00:00+03:00"),
+        EventType.TASK_MOVED,
+        COL_NEW_QUESTIONS,
+        COL_IN_WORK,
+    )
     out = _build([ev, ev], {u: _task(u, column_id=COL_IN_WORK)}, {u: [ev]})
     qs = [q for q in out.model.questions if q.card.task_uuid == u]
     assert len(qs) == 1
@@ -306,8 +361,14 @@ def test_transition_chain_conflict_not_guessed():
         _ev(None, u, t, EventType.TASK_MOVED, COL_IN_WORK, COL_WAITING),
     ]
     out = _build([], {u: _task(u, column_id=COL_WAITING)}, {u: chain})
-    assert _q(out, u) is None
+    # не угадывается: остаётся видимой в «Категория не подтверждена»
+    # (ТЗ §18.6), в реестре, с диагностикой конфликта и partial
+    q = _q(out, u)
+    assert q is not None
+    assert q.origin is QuestionOrigin.UNKNOWN
+    assert q.section is None
     assert _in_registry(out, u)
+    assert "Категория не подтверждена" in render_markdown(out.doc)
     codes = build_diagnostics_json(out)["diagnostic_codes"]
     assert "HISTORY_CHAIN_CONFLICT" in codes
     assert out.model.completeness is Completeness.PARTIAL
@@ -317,7 +378,9 @@ def test_transition_chain_conflict_not_guessed():
 def test_history_after_cutoff_ignored():
     u = "u-late"
     prior = [_ev("p1", u, ts("2026-12-10T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_IN_WORK)]
-    events = [_ev("e1", u, ts("2026-12-17T12:00:00+03:00"), EventType.TASK_MOVED, COL_IN_WORK, COL_DONE)]
+    events = [
+        _ev("e1", u, ts("2026-12-17T12:00:00+03:00"), EventType.TASK_MOVED, COL_IN_WORK, COL_DONE)
+    ]
     out = _build(events, {u: _task(u, column_id=COL_IN_WORK)}, {u: prior + events})
     q = _q(out, u)
     assert q is not None
@@ -331,8 +394,7 @@ def test_unknown_start_and_end_partial():
         page_uuid="p2",
         title="Собрание 15.12.2026",
         content_markdown=(
-            "Ведущий собрания: Илья\n\nПрисутствуют: Влад\n\n"
-            "Начало собрания:\nКонец собрания:\n"
+            "Ведущий собрания: Илья\n\nПрисутствуют: Влад\n\nНачало собрания:\nКонец собрания:\n"
         ),
     )
     out = MeetingBuilder().build(
@@ -409,26 +471,46 @@ def test_current_text_with_historical_uncertainty():
     assert all(d.belongs_to == "unknown" for d in q.decisions)
 
 
-# 22. Карточка без события в повестке не исчезает из реестра
-def test_agenda_card_without_events_stays_in_registry():
+# 22. Карточка без событий в повестке остаётся в протоколе (ТЗ §18.5, L419–420)
+def test_agenda_card_without_events_stays_in_protocol():
+    # ТЗ §18.5 L419–420, L428: карточка была в повестке на начало собрания,
+    # содержательных событий нет → new + agenda_only, видима в разделе
+    # «Новые вопросы» (подраздел «В повестке без зафиксированной обработки»)
     u = "u-agenda"
     out = _build(
         [],
         {u: _task(u, pid="RNDM-99", title="Из повестки", created="2026-12-14T10:00:00+03:00")},
         {},
-        agenda_at_start={u: {"public_id": "RNDM-99", "title": "Из повестки", "column_id": COL_NEW_QUESTIONS}},
+        agenda_at_start={
+            u: {"public_id": "RNDM-99", "title": "Из повестки", "column_id": COL_NEW_QUESTIONS}
+        },
     )
-    assert _q(out, u) is None  # в протокол не попадает: происхождение не доказано
-    entry = next(e for e in out.excluded if e.get("task_uuid") == u)
-    assert entry["membership"] == "agenda_only"
-    assert any("ORIGIN_NOT_PROVEN" in c for c in entry["classification"])
+    q = _q(out, u)
+    assert q is not None  # не исчезает из протокола
+    assert q.origin is QuestionOrigin.NEW
+    assert q.membership is Membership.AGENDA_ONLY
+    assert q.section is Section.NEW_QUESTIONS
+    assert not _in_registry(out, u)  # не исключена — в основном протоколе
+    text = render_markdown(out.doc)
+    assert "## IV. Новые вопросы" in text
+    assert "В повестке без зафиксированной обработки" in text
+    assert "Из повестки" in text
 
 
 # Дополнительно §4.6: agenda_only упорядочены по публичному ID (не по времени)
 def test_agenda_only_sorted_by_public_id_naturally():
     cards = {}
     for pid, uid in (("RNDM-10", "ua"), ("RNDM-9", "ub")):
-        prior = [_ev(f"p-{uid}", uid, ts("2026-12-10T12:00:00+03:00"), EventType.TASK_MOVED, None, COL_IN_WORK)]
+        prior = [
+            _ev(
+                f"p-{uid}",
+                uid,
+                ts("2026-12-10T12:00:00+03:00"),
+                EventType.TASK_MOVED,
+                None,
+                COL_IN_WORK,
+            )
+        ]
         cards[uid] = (pid, prior)
     tasks = {uid: _task(uid, pid=pid, column_id=COL_IN_WORK) for uid, (pid, _) in cards.items()}
     histories = {uid: prior for uid, (_, prior) in cards.items()}

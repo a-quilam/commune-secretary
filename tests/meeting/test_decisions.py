@@ -10,7 +10,7 @@ from commune_secretary.meeting.models import DecisionKind
 D15 = date(2026, 12, 15)
 
 
-def _extract(desc, *, created=False, hist=None):
+def _extract(desc, *, created=False, hist=None, changed=False):
     return extract_from_description(
         desc,
         meeting_date=D15,
@@ -18,25 +18,38 @@ def _extract(desc, *, created=False, hist=None):
         task_public_id="RNDM-X",
         created_during_meeting=created,
         historical_version_available=hist,
+        changed_in_window=changed,
     )
 
 
+def _extract_proven(desc):
+    """Датированная запись с доказанной версией текста (история + правка в окне)."""
+    return _extract(desc, hist=True, changed=True)
+
+
 def test_decision_dated_current_meeting():
-    out = _extract("15.12 Купить новый насос")
+    out = _extract_proven("15.12 Купить новый насос")
     assert out.kind is DecisionKind.CONFIRMED_CURRENT
     assert out.decisions[0].text == "15.12 Купить новый насос"
     assert out.decisions[0].belongs_to == "current"
 
 
+def test_decision_dated_current_meeting_without_version_is_candidate():
+    """ТЗ L580: запись даты сама по себе не доказывает версию текста на 06:00."""
+    out = _extract("15.12 Купить новый насос")
+    assert out.kind is DecisionKind.CANDIDATE_CURRENT
+    assert out.decisions[0].belongs_to == "current"  # дата распознана
+
+
 def test_decision_dated_previous_meeting_is_historical():
-    out = _extract("24.11 Леша спросит у всех и сделает сводку")
+    out = _extract("24.11 Борис спросит у всех и сделает сводку")
     assert out.kind is DecisionKind.HISTORICAL
     assert out.decisions[0].belongs_to == "historical"
     assert out.decisions[0].recorded_date == "24.11"
 
 
 def test_decision_with_colon_format():
-    out = _extract("15.12: Ден дежурит на следующем собрании")
+    out = _extract_proven("15.12: Антон дежурит на следующем собрании")
     assert out.kind is DecisionKind.CONFIRMED_CURRENT
 
 
@@ -47,7 +60,7 @@ def test_decision_full_date_format():
 
 
 def test_bold_date_format():
-    out = _extract("**15.12** Проверить кешбек")
+    out = _extract_proven("**15.12** Проверить кешбек")
     assert out.kind is DecisionKind.CONFIRMED_CURRENT
 
 
@@ -85,7 +98,7 @@ def test_date_inside_content_is_not_date_header():
 
 
 def test_undated_new_card_is_candidate():
-    out = _extract("Забанили. Илья напишет.", created=True, hist=False)
+    out = _extract("Забанили. Борис напишет.", created=True, hist=False)
     assert out.kind is DecisionKind.CANDIDATE_CURRENT
     assert any("DECISION_VERSION_UNKNOWN" in c for c in out.diagnostics)
 
@@ -102,11 +115,11 @@ def test_empty_description():
 
 
 def test_verbatim_text_preserved_no_paraphrase():
-    text = "15.12 Ден дежурит   с  нечетными   пробелами"
+    text = "15.12 Антон дежурит   с  нечетными   пробелами"
     out = _extract(text)
     assert out.decisions[0].text == text  # дословно, включая пробелы
 
 
 def test_list_item_date_entry():
-    out = _extract("- 15.12 Назначить следующего дежурного")
+    out = _extract_proven("- 15.12 Назначить следующего дежурного")
     assert out.kind is DecisionKind.CONFIRMED_CURRENT

@@ -156,11 +156,15 @@ class MeetingBuilder:
             tl = recon.timeline_for(uid)
             cc = classifier.classify(card, tl, reasons, inp.task_histories)
             classified_all.append(cc)
-            for note_code in ("HISTORY_CHAIN_CONFLICT", "HISTORY_COVERAGE_UNKNOWN"):
-                if any(n.startswith(note_code) for n in tl.reconstruction_notes):
-                    diags.add(note_code, f"{uid}: {note_code}", entity="task", entity_id=uid)
+            for note in tl.reconstruction_notes:
+                note_code = note.split(":")[0].strip()
+                if note_code in COVERAGE_BREAKING_CODES or note_code in {
+                    "HISTORY_CHAIN_CONFLICT",
+                    "HISTORY_COVERAGE_UNKNOWN",
+                }:
+                    diags.add(note_code, f"{uid}: {note}", entity="task", entity_id=uid)
 
-            if cc.membership.value == "excluded" or cc.section is None:
+            if cc.section is None:
                 # неоднозначные не исчезают: остаются в отчёте (ТЗ §18.6, Q2 §4.2)
                 excluded.append(
                     {
@@ -174,6 +178,11 @@ class MeetingBuilder:
                         "classification": cc.classification_reasons,
                     }
                 )
+            if cc.membership.value == "excluded":
+                # исключённые — только в реестре исключений (ТЗ §4.4);
+                # карточка без раздела остаётся в модели: рендер показывает её
+                # в «Категория не подтверждена» / «Не удалось подтвердить
+                # принадлежность» (ТЗ §18.6, L734), полнота не притворяется полной
                 continue
 
             # --- решения (ТЗ §19, Q2 §5.2) ---
@@ -233,9 +242,7 @@ class MeetingBuilder:
         )
 
         # --- полнота (ТЗ §21.4, Q2 §4.7) ---
-        completeness, source_complete, hist_version = _assess_completeness(
-            diags, boundaries, inp
-        )
+        completeness, source_complete, hist_version = _assess_completeness(diags, boundaries, inp)
 
         model = MeetingModel(
             page_uuid=inp.page.page_uuid,

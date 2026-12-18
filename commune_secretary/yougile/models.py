@@ -80,12 +80,18 @@ class BoardEvent:
         События с одинаковыми timestamps получают детерминированный порядок
         (инвариант 6 ТЗ §31.12: перестановка входных событий с той же
         фактической хронологией не меняет результат реконструкции).
+
+        При равных (ts, event_id, type) порядок доопределяется содержанием
+        (previous/new column), чтобы кортеж был полностью упорядочивающим:
+        иначе порядок решал бы вход, а не хронология (см. resolve_same_ts).
         """
         ts = self.timestamp.timestamp() if self.timestamp is not None else float("inf")
         return (
             ts,
             self.event_id or "",
             str(self.event_type),
+            self.previous_column_id or "",
+            self.new_column_id or "",
         )
 
 

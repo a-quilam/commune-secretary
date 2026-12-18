@@ -72,6 +72,10 @@ def parse_clock(text: str | None) -> time | None:
         return None
 
 
+# метка с двоеточием, обрамлённая в Markdown целиком: «**Ведущий собрания:**»
+_MD_LABEL_COLON_RE = re.compile(r"^\s*(?:\*\*|__)\s*([^:*_]+?)\s*:\s*(?:\*\*|__)\s*(.*)$")
+
+
 def _norm_label(s: str) -> str:
     return s.strip().lower().replace("ё", "е")
 
@@ -135,7 +139,15 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
             break
 
         if ":" in line:
-            label, _, value = line.partition(":")
+            # Markdown-обрамлённая метка с двоеточием («**Ведущий собрания:**»):
+            # двоеточие стоит внутри обрамления, поэтому обычный partition
+            # разрезал бы метку. Обрамление снимается только с метки; значение
+            # остаётся дословным (ТЗ §14)
+            md = _MD_LABEL_COLON_RE.match(line)
+            if md:
+                label, value = md.group(1), md.group(2).strip()
+            else:
+                label, _, value = line.partition(":")
             name = field_map.get(_norm_label(label))
             if name:
                 value = value.strip()

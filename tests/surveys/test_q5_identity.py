@@ -25,23 +25,25 @@ class M:
 
 # ==== §D normalize_name ====
 
+
 def test_normalize_name_nfc_casefold_spaces():
-    assert normalize_name("  Илья   Петров ") == "илья петров"
+    assert normalize_name("  Борис   Петров ") == "борис петров"
     assert normalize_name("Ёлка") == "ёлка"  # ё сохраняется
-    assert normalize_name("Илья,") == "илья,"  # пунктуация сохраняется
+    assert normalize_name("Борис,") == "борис,"  # пунктуация сохраняется
     assert normalize_name("A\u0301B") == normalize_name("ÁB")  # NFC
 
 
 def test_split_only_plus():
     """Разделитель нескольких ответственных — только «+» (Q5 §D)."""
-    assert split_assignees("Илья + Гоша") == ["Илья", "Гоша"]
-    assert split_assignees("Илья, Гоша / Яся и Влад") == ["Илья, Гоша / Яся и Влад"]
-    assert split_assignees("Илья-Гоша") == ["Илья-Гоша"]
+    assert split_assignees("Борис + Тимур") == ["Борис", "Тимур"]
+    assert split_assignees("Борис, Тимур / Кира и Глеб") == ["Борис, Тимур / Кира и Глеб"]
+    assert split_assignees("Борис-Тимур") == ["Борис-Тимур"]
     # пустая часть после «+» отбрасывается при разбиении (диагностика в planner)
-    assert split_assignees("Илья + ") == ["Илья"]
+    assert split_assignees("Борис + ") == ["Борис"]
 
 
 # ==== §D build_name_index ====
+
 
 def test_name_index_name_to_set_not_single_winner():
     idx = build_name_index([M(1, "Саша"), M(2, "Саша")])
@@ -50,14 +52,14 @@ def test_name_index_name_to_set_not_single_winner():
 
 def test_name_index_two_names_one_person_merged():
     """Два разных имени одного человека объединяются по tg_user_id (Q5 §D)."""
-    idx = build_name_index([M(1, "Алексей", names=["Лёша"])])
-    assert idx["алексей"] == {1} and idx["лёша"] == {1}
+    idx = build_name_index([M(1, "Сергей", names=["Серёжа"])])
+    assert idx["сергей"] == {1} and idx["серёжа"] == {1}
 
 
 def test_alias_to_missing_record_not_creates_member():
-    idx = build_name_index([M(1, "Илья")], explicit_aliases={"Призрак": 999})
+    idx = build_name_index([M(1, "Борис")], explicit_aliases={"Призрак": 999})
     assert "призрак" not in idx  # псевдоним на отсутствующую запись не создаёт участника
-    idx2 = build_name_index([M(1, "Илья")], explicit_aliases={"Кот": 1})
+    idx2 = build_name_index([M(1, "Борис")], explicit_aliases={"Кот": 1})
     assert idx2["кот"] == {1}
 
 
@@ -90,8 +92,14 @@ INCOMPLETE = IdentitySet(ids=frozenset({1}), present=True, complete=False)
 
 
 def test_merge_incomplete_source_first():
-    assert merge_assignment_sources(INCOMPLETE, ID1) == (frozenset(), "ASSIGNMENT_SOURCE_INCOMPLETE")
-    assert merge_assignment_sources(ABSENT, INCOMPLETE) == (frozenset(), "ASSIGNMENT_SOURCE_INCOMPLETE")
+    assert merge_assignment_sources(INCOMPLETE, ID1) == (
+        frozenset(),
+        "ASSIGNMENT_SOURCE_INCOMPLETE",
+    )
+    assert merge_assignment_sources(ABSENT, INCOMPLETE) == (
+        frozenset(),
+        "ASSIGNMENT_SOURCE_INCOMPLETE",
+    )
 
 
 def test_merge_both_present():
@@ -99,7 +107,8 @@ def test_merge_both_present():
     assert merge_assignment_sources(ID1, ID2) == (frozenset(), "CONFLICTING_ASSIGNMENT")
     assert merge_assignment_sources(ID1, UNRES) == (frozenset(), "CONFLICTING_ASSIGNMENT")
     assert merge_assignment_sources(EMPTY_PRESENT, EMPTY_PRESENT) == (
-        frozenset(), "ASSIGNMENT_UNRESOLVED",
+        frozenset(),
+        "ASSIGNMENT_UNRESOLVED",
     )
 
 

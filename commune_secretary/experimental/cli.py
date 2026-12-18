@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from commune_secretary.meeting.diagnostics import build_diagnostics_json, build_diagnostics_markdown
-from commune_secretary.meeting.models import Completeness
+from commune_secretary.meeting.models import Completeness, Membership, QuestionOrigin
 from commune_secretary.meeting.protocol import BuildInput, MeetingBuilder
 from commune_secretary.meeting.rendering import (
     _card_label,
@@ -288,7 +288,9 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
             "publication_boundary": until.isoformat(),
             # ТЗ Q2 §4.2: снимок повестки/активных колонок на момент сбора
             "agenda_at_start": payload.get("agenda_at_start") or {},
-            "agenda_at_start_complete": bool(collected.completeness.get("agenda_at_start_complete")),
+            "agenda_at_start_complete": bool(
+                collected.completeness.get("agenda_at_start_complete")
+            ),
         }
         try:
             extra["board_structure"] = src.get_project_structure()
@@ -515,7 +517,10 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
         # артефакты качества и сопоставления представлений (ТЗ Q3 §D)
         quality = _quality_report(out, _cfg(args))
         comparison = _comparison_report(out)
-        _write(outdir / "quality.json", json.dumps(quality, ensure_ascii=False, indent=1, allow_nan=False))
+        _write(
+            outdir / "quality.json",
+            json.dumps(quality, ensure_ascii=False, indent=1, allow_nan=False),
+        )
         _write(outdir / "candidates.tsv", _candidates_tsv(out))
         _write(outdir / "comparison.md", _comparison_markdown(comparison))
         print(f"completeness: {comp.value}")
@@ -739,10 +744,16 @@ def _comparison_report(out) -> dict:
             for name, s in link_views:
                 if q.card.url not in s:
                     issues.append(f"link missing in {name}: {q.card.url}")
-        for line in _decision_lines(q):
-            for name, s in views:
-                if line not in s:
-                    issues.append(f"decision line missing in {name}: {line}")
+        # строки решений рендерятся только для полноценных карточек; карточки
+        # в компактных блоках (не подтверждённые происхождение/принадлежность,
+        # ТЗ Q3 §B) выводятся одной строкой — печатать их «Решение» было бы
+        # утверждением о недоказанном, поэтому оракул их здесь не ждёт
+        compact = q.origin is QuestionOrigin.UNKNOWN or q.membership is Membership.UNCERTAIN
+        if not compact:
+            for line in _decision_lines(q):
+                for name, s in views:
+                    if line not in s:
+                        issues.append(f"decision line missing in {name}: {line}")
     return {"questions": len(out.model.questions), "identical": not issues, "issues": issues}
 
 
@@ -962,7 +973,11 @@ def _task_from_tasks_snapshot(raw: dict) -> Task:
         completed=raw.get("completed"),
         archived=raw.get("archived"),
         assignee_user_ids=tuple(
-            (raw.get("assignee_user_ids") if "assignee_user_ids" in raw else raw.get("assigned_user_ids"))
+            (
+                raw.get("assignee_user_ids")
+                if "assignee_user_ids" in raw
+                else raw.get("assigned_user_ids")
+            )
             or ()
         ),
         stickers=dict(raw.get("stickers") or {}),
@@ -1095,7 +1110,9 @@ def cmd_capture_tasks(args: argparse.Namespace) -> int:
         outdir = Path(outdir_arg)
         outdir.mkdir(parents=True, exist_ok=True)
         os.chmod(outdir, 0o700)
-        ts = (payload["collected_at"] or "").replace("-", "").replace(":", "").replace("+00:00", "Z")
+        ts = (
+            (payload["collected_at"] or "").replace("-", "").replace(":", "").replace("+00:00", "Z")
+        )
         name = f"surveys-tasks-{ts}.json"
         path = _validate_out_path(outdir, name)
         if path.exists():
@@ -1104,7 +1121,9 @@ def cmd_capture_tasks(args: argparse.Namespace) -> int:
             return EXIT_VALIDATION
         _write(path, json.dumps(payload, ensure_ascii=False, indent=1))
         print(f"tasks captured: {tasks_count}; origin: {origin}")
-        print(f"page_complete: {payload['page_complete']}; total: {payload['total']}; pages: {payload['pages']}")
+        print(
+            f"page_complete: {payload['page_complete']}; total: {payload['total']}; pages: {payload['pages']}"
+        )
         print(f"checksum: {payload['checksum']}")
         print(f"artifacts: {path}")
         return EXIT_OK
@@ -1402,9 +1421,8 @@ def _load_roster(args: argparse.Namespace):
                 conflict_fields = [
                     f
                     for f in ("display_name", "membership_state", "can_dm", "name_variants")
-                    if prev[f] != mv.get(f) and not (
-                        f == "name_variants" and prev[f] == raw_variants
-                    )
+                    if prev[f] != mv.get(f)
+                    and not (f == "name_variants" and prev[f] == raw_variants)
                 ]
                 if conflict_fields:
                     # конфликт не разрешается выбором последнего: получатель

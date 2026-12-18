@@ -28,11 +28,11 @@ class M:
 
 
 ROSTER = [
-    M(111, "Илья", can_dm=True),
-    M(222, "Гоша", can_dm=True),
-    M(333, "Яся", can_dm=True),
-    M(555, "Аля", MembershipState.PENDING, can_dm=True),
-    M(444, "Влад", can_dm=None),  # нет свидетельства can_dm
+    M(111, "Борис", can_dm=True),
+    M(222, "Тимур", can_dm=True),
+    M(333, "Кира", can_dm=True),
+    M(555, "Лера", MembershipState.PENDING, can_dm=True),
+    M(444, "Глеб", can_dm=None),  # нет свидетельства can_dm
     M(666, "Федя", can_dm=False),
 ]
 
@@ -69,6 +69,7 @@ def eligible_ids(plan):
 
 # ==== §E: один item на отобранное поручение, даже без адресата ====
 
+
 def test_item_even_without_addressee():
     plan, _ = _plan([_t("u1")])
     assert len(plan.items) == 1
@@ -88,10 +89,10 @@ def test_unassigned_when_no_evidence_at_all():
 
 def test_assignment_reasons_matrix():
     tasks = [
-        _t("ok", stickers={SA: "Илья"}),
-        _t("nover", stickers={SA: "Влад"}),  # can_dm None
+        _t("ok", stickers={SA: "Борис"}),
+        _t("nover", stickers={SA: "Глеб"}),  # can_dm None
         _t("nodm", stickers={SA: "Федя"}),  # can_dm False
-        _t("pending", stickers={SA: "Аля"}),
+        _t("pending", stickers={SA: "Лера"}),
         _t("stranger", stickers={SA: "Незнакомец"}),
         _t("ambig", stickers={SA: "Двое"}),  # не в реестре -> unresolved
     ]
@@ -113,18 +114,18 @@ def test_conflicting_sources_no_deliverable_addressee():
     без доставляемого плана, оба множества сохранены (Q5 §D)."""
     from commune_secretary.surveys.models import AssigneeSource
 
-    plan, _ = _plan([_t("u141", stickers={SA: "Илья + Гоша"}, assignee_user_ids=("yg-x",))])
+    plan, _ = _plan([_t("u141", stickers={SA: "Борис + Тимур"}, assignee_user_ids=("yg-x",))])
     # карта yougile отсутствует: native incomplete -> ASSIGNMENT_SOURCE_INCOMPLETE
     item = plan.items[0]
     assert not any(a.delivery_eligible for a in item.assignments)
     src = item.sources
     assert isinstance(src, AssigneeSource)
-    assert src.sticker_names == ["Илья", "Гоша"]  # оба источника сохранены
+    assert src.sticker_names == ["Борис", "Тимур"]  # оба источника сохранены
     assert src.assigned_user_ids == ["yg-x"]
 
 
 def test_merge_code_incomplete_preserved_on_item():
-    plan, _ = _plan([_t("u141", stickers={SA: "Илья + Гоша"}, assignee_user_ids=("yg-x",))])
+    plan, _ = _plan([_t("u141", stickers={SA: "Борис + Тимур"}, assignee_user_ids=("yg-x",))])
     assert plan.items[0].merge_code == "ASSIGNMENT_SOURCE_INCOMPLETE"
     assert plan.items[0].selection_code == "ACTIVE_COLUMN"  # отбор по колонке не зависим
 
@@ -133,7 +134,7 @@ def test_row_key_and_grouping_by_numeric_id():
     """Ключ строки (cycle_id, plan_version, task_uuid, tg_user_id); группировка
     только по числовому tg id (Q5 §E)."""
     assert poll_row_key("c1", 3, "u1", 111) == ("c1", 3, "u1", 111)
-    plan, _ = _plan([_t("u1", stickers={SA: "Илья + Гоша"})])
+    plan, _ = _plan([_t("u1", stickers={SA: "Борис + Тимур"})])
     ready, conflicts = ready_groups(plan)
     assert set(ready) == {111, 222}  # числовые ключи, два опроса
     assert not conflicts
@@ -141,8 +142,9 @@ def test_row_key_and_grouping_by_numeric_id():
 
 # ==== §E: ready_groups ====
 
+
 def test_ready_groups_identical_duplicate_one_row():
-    plan, _ = _plan([_t("u1", stickers={SA: "Илья"})])
+    plan, _ = _plan([_t("u1", stickers={SA: "Борис"})])
     plan.items.append(plan.items[0])  # идентичный дубль
     ready, conflicts = ready_groups(plan)
     assert len(ready[111]) == 1
@@ -150,11 +152,13 @@ def test_ready_groups_identical_duplicate_one_row():
 
 
 def test_ready_groups_conflicting_duplicate_excluded_with_diagnostic():
-    plan, _ = _plan([_t("u1", title="A", stickers={SA: "Илья"})])
-    clone = _t("u1", title="ДРУГОЕ", stickers={SA: "Илья"})
+    plan, _ = _plan([_t("u1", title="A", stickers={SA: "Борис"})])
+    clone = _t("u1", title="ДРУГОЕ", stickers={SA: "Борис"})
     assignments, code = _planner()._build_assignments(clone, plan.items[0].sources)
     plan.items.append(
-        type(plan.items[0])(**{**plan.items[0].__dict__, "title": "ДРУГОЕ", "assignments": assignments})
+        type(plan.items[0])(
+            **{**plan.items[0].__dict__, "title": "ДРУГОЕ", "assignments": assignments}
+        )
     )
     ready, conflicts = ready_groups(plan)
     assert 111 not in ready  # карточка исключена из готового плана
@@ -170,8 +174,8 @@ def test_ready_groups_empty_key_not_allowed():
 def test_two_tasks_same_person_one_group_sorted():
     plan, _ = _plan(
         [
-            _t("u10", public_id="RNDM-10", stickers={SA: "Илья"}),
-            _t("u9", public_id="RNDM-9", stickers={SA: "Илья"}),
+            _t("u10", public_id="RNDM-10", stickers={SA: "Борис"}),
+            _t("u9", public_id="RNDM-9", stickers={SA: "Борис"}),
         ]
     )
     ready, _ = ready_groups(plan)
@@ -180,9 +184,10 @@ def test_two_tasks_same_person_one_group_sorted():
 
 # ==== §E: провенанс плана ====
 
+
 def test_plan_provenance_and_dry_run():
     plan, _ = _plan(
-        [_t("u1", stickers={SA: "Илья"})],
+        [_t("u1", stickers={SA: "Борис"})],
         snapshot_checksum="abc123",
         roster_version="r7",
         page_complete=False,
@@ -200,20 +205,21 @@ def test_plan_provenance_and_dry_run():
 def test_selection_row_for_every_card():
     from commune_secretary.yougile.config import COL_TRANSFER
 
-    plan, _ = _plan([_t("u1", stickers={SA: "Илья"}), _t("u2", col=COL_TRANSFER, completed=False)])
+    plan, _ = _plan([_t("u1", stickers={SA: "Борис"}), _t("u2", col=COL_TRANSFER, completed=False)])
     assert len(plan.selection_rows) == 2
 
 
 # ==== §F: нормативный черновик ====
 
+
 def test_draft_exact_normative_shape():
-    plan, _ = _plan([_t("u1", public_id="RNDM-141", title="Починить кран", stickers={SA: "Илья"})])
+    plan, _ = _plan([_t("u1", public_id="RNDM-141", title="Починить кран", stickers={SA: "Борис"})])
     planner = _planner()
     docs, ready = planner.build_recipient_documents(plan)
     assert list(docs) == ["recipient-001.md"]
     text = docs["recipient-001.md"]
     assert text.startswith("Опрос по поручениям к собранию 15.12.2026\n")
-    assert "Илья, у тебя 1 открытых поручений." in text
+    assert "Борис, у тебя 1 открытых поручений." in text
     assert "1. Починить кран (RNDM-141)" in text
     assert "   Состояние в YouGile: В работе" in text
     # ссылка не подтверждена: PUBLIC-ID без выдуманного URL
@@ -225,7 +231,15 @@ def test_draft_exact_normative_shape():
 
 def test_draft_verified_link_used_when_present():
     plan, _ = _plan(
-        [_t("u1", public_id="RNDM-1", title="A", stickers={SA: "Илья"}, url="https://yougile.example/#RNDM-1")]
+        [
+            _t(
+                "u1",
+                public_id="RNDM-1",
+                title="A",
+                stickers={SA: "Борис"},
+                url="https://yougile.example/#RNDM-1",
+            )
+        ]
     )
     planner = _planner()
     docs, _ = planner.build_recipient_documents(plan)
@@ -235,7 +249,7 @@ def test_draft_verified_link_used_when_present():
 def test_no_docs_for_unconfirmed_addressees_private_report_only():
     """Недоставляемые документы не создаются; общий приватный отчёт о
     несопоставленных назначениях (Q5 §F)."""
-    plan, _ = _plan([_t("u1", stickers={SA: "Незнакомец"}), _t("u2", stickers={SA: "Аля"})])
+    plan, _ = _plan([_t("u1", stickers={SA: "Незнакомец"}), _t("u2", stickers={SA: "Лера"})])
     planner = _planner()
     docs, ready = planner.build_recipient_documents(plan)
     assert docs == {} and ready == {}
@@ -245,7 +259,7 @@ def test_no_docs_for_unconfirmed_addressees_private_report_only():
 
 
 def test_recipient_filenames_no_names_no_traversal():
-    plan, _ = _plan([_t("u1", stickers={SA: "Илья"}), _t("u2", stickers={SA: "Гоша"})])
+    plan, _ = _plan([_t("u1", stickers={SA: "Борис"}), _t("u2", stickers={SA: "Тимур"})])
     planner = _planner()
     docs, _ = planner.build_recipient_documents(plan)
     assert sorted(docs) == ["recipient-001.md", "recipient-002.md"]
@@ -263,6 +277,6 @@ def test_actions_only_answerstate_enum():
 
 
 def test_conflicting_assignment_item_has_selection_code():
-    plan, _ = _plan([_t("u141", stickers={SA: "Илья"}, assignee_user_ids=("yg-x",))])
+    plan, _ = _plan([_t("u141", stickers={SA: "Борис"}, assignee_user_ids=("yg-x",))])
     assert plan.items[0].selection_code == "ACTIVE_COLUMN"
     assert plan.items[0].merge_code == "ASSIGNMENT_SOURCE_INCOMPLETE"

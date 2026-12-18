@@ -28,6 +28,14 @@ def test_verified_team_base_without_trailing_slash_path():
     )
 
 
+def test_task_url_invalid_port_degrades_to_none():
+    """Невалидный порт в base не роняет сборку: urlsplit валидирует порт лениво,
+    поэтому доступ к .port падает уже вне try вызывающего (ТЗ §6.1: иначе None)."""
+    for bad in ("https://yougile.com:bad/team/x/", "https://yougile.com:99999/team/x/"):
+        assert task_url(bad, "RNDM-1") is None
+        assert verified_team_base(f"{bad}#RNDM-1", "RNDM-1") is None
+
+
 def test_verified_team_base_rejects_bad_cases():
     cases = [
         None,
@@ -35,6 +43,8 @@ def test_verified_team_base_rejects_bad_cases():
         "http://yougile.com/team/x/#RNDM-100",  # не https
         "https://evil.example/team/x/#RNDM-100",  # чужой host
         "https://yougile.com:8443/team/x/#RNDM-100",  # port
+        "https://yougile.com:bad/team/x/#RNDM-100",  # нечисловой порт
+        "https://yougile.com:99999/team/x/#RNDM-100",  # порт вне диапазона
         "https://user:pass@yougile.com/team/x/#RNDM-100",  # userinfo
         "https://yougile.com/team/x/?token=1#RNDM-100",  # query
         "https://yougile.com/board/x/#RNDM-100",  # чужой path
@@ -103,7 +113,7 @@ def test_same_card_url_in_protocol_and_survey():
     t = normalize_task({"id": "u1", "taskId": "RNDM-100"}, url_builder=builder)
     assert t.url == "https://yougile.com/team/example-team/#RNDM-100"
     # опрос получает ту же ссылку через ту же Task.url (planning.py не строит URL сам)
-    person = PersonRef(raw_name="Влад")
+    person = PersonRef(raw_name="Глеб")
     item = SurveyPlanItem(
         task_uuid=t.uuid,
         public_id=t.public_id,
@@ -113,12 +123,14 @@ def test_same_card_url_in_protocol_and_survey():
         assignees=[person],
         sources=None,
     )
-    draft = SurveyPlanner.draft_for_person(person, [item], SurveyPlan(cycle_id="c", meeting_date=None, collected_at=None))
+    draft = SurveyPlanner.draft_for_person(
+        person, [item], SurveyPlan(cycle_id="c", meeting_date=None, collected_at=None)
+    )
     assert "https://yougile.com/team/example-team/#RNDM-100" in draft
 
 
 def test_survey_draft_neutral_label_without_link():
-    person = PersonRef(raw_name="Влад")
+    person = PersonRef(raw_name="Глеб")
     item = SurveyPlanItem(
         task_uuid="u1",
         public_id="RNDM-101",
@@ -128,7 +140,9 @@ def test_survey_draft_neutral_label_without_link():
         assignees=[person],
         sources=None,
     )
-    draft = SurveyPlanner.draft_for_person(person, [item], SurveyPlan(cycle_id="c", meeting_date=None, collected_at=None))
+    draft = SurveyPlanner.draft_for_person(
+        person, [item], SurveyPlan(cycle_id="c", meeting_date=None, collected_at=None)
+    )
     assert f"YouGile: RNDM-101 ({NO_LINK_LABEL})" in draft
     assert "ссылка недоступна" not in draft
     item2 = SurveyPlanItem(
@@ -140,7 +154,9 @@ def test_survey_draft_neutral_label_without_link():
         assignees=[person],
         sources=None,
     )
-    draft2 = SurveyPlanner.draft_for_person(person, [item2], SurveyPlan(cycle_id="c", meeting_date=None, collected_at=None))
+    draft2 = SurveyPlanner.draft_for_person(
+        person, [item2], SurveyPlan(cycle_id="c", meeting_date=None, collected_at=None)
+    )
     assert f"YouGile: {NO_LINK_LABEL}" in draft2
 
 

@@ -141,13 +141,24 @@ class App:
             self.bot_username = me.get("username")
         except TelegramError as exc:
             log.error("get_me не удался: %s", exc)
-        await self._restore_ui_screens()
-        await self.handle_scheduled(self.clock.now())
-        # незавершённые обновления очереди (приняты до падения) — обработать снова
+        if self.yougile is not None:
+            try:
+                # sending от упавшего процесса -> delivery_unknown (без слепого повтора)
+                self.yougile.recover(self.clock.now())
+            except Exception:
+                log.exception("восстановление ledger пилота не удалось")
+        # незавершённые обновления очереди обрабатываются ДО расписания: иначе
+        # ответы, принятые до падения, не войдут в сводку дедлайна
         try:
             self._resume_pending_updates()
         except Exception:
             log.exception("возобновление очереди updates не удалось")
+        if self.yougile is not None and self._pending:
+            pending = list(self._pending)
+            with contextlib.suppress(Exception):
+                await asyncio.wait(pending, timeout=20)
+        await self._restore_ui_screens()
+        await self.handle_scheduled(self.clock.now())
         log.info("recovery завершён: bot_id=%s", self.bot_id)
 
     async def _restore_ui_screens(self) -> None:
@@ -431,18 +442,26 @@ class App:
         """
         rows = self.repo.list_pending_updates()
         n = 0
-        for row in rows:
-            try:
-                update = json.loads(row["payload"])
-            except (TypeError, ValueError):
-                self.repo.fail_update(
-                    int(row["update_id"]), "некорректный payload", self.MAX_UPDATE_ATTEMPTS
-                )
-                continue
-            with contextlib.suppress(Exception):
-                self.repo.unclaim_update(int(row["update_id"]))  # устаревший claim -> повтор
-            self._schedule_update(update)
-            n += 1
+        after_id: int | None = None
+        while True:
+            rows = self.repo.list_pending_updates(limit=500, after_id=after_id)
+            if not rows:
+                break
+            for row in rows:
+                after_id = int(row["update_id"])
+                try:
+                    update = json.loads(row["payload"])
+                except (TypeError, ValueError):
+                    self.repo.fail_update(
+                        int(row["update_id"]), "некорректный payload", self.MAX_UPDATE_ATTEMPTS
+                    )
+                    continue
+                with contextlib.suppress(Exception):
+                    self.repo.unclaim_update(int(row["update_id"]))  # устаревший claim -> повтор
+                self._schedule_update(update)
+                n += 1
+            if len(rows) < 500:
+                break
         if n:
             log.info("возобновлена обработка %d незавершённых updates", n)
             self.repo.log("updates_resumed", f"count={n}")
@@ -716,6 +735,8 @@ class App:
         text = msg.get("text") or msg.get("caption") or ""
         user_id = user.get("id")
         user_msg_id = msg.get("message_id")
+        if self.yougile is not None and user_id is not None and text.startswith("/"):
+            self.yougile.reset_focus(int(user_id))
         if text.startswith("/start"):
             # prev_mid читаем ДО handle_start: тот вызывает set_ui_state(..., None),
             # затирая прежний message_id — после него edit-цель уже потеряна.
@@ -800,7 +821,8 @@ class App:
                 with contextlib.suppress(Exception):
                     self.repo.release_callback(cq_id)
                 await self._answer(cq_id, "Ошибка, попробуйте ещё раз")
-                return
+                # update не должен стать done: очередь повторит его после рестарта
+                raise
             self.repo.finish_callback(cq_id)
             return
         try:

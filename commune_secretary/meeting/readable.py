@@ -7,7 +7,16 @@
 
 from __future__ import annotations
 
+import re
 from html.parser import HTMLParser
+
+# Разметкой считаем только известные HTML-теги. Обычный текст с угловыми
+# скобками (<ID>, <https://...>, "A < B") не должен исчезать как «тег».
+_HTML_TAG_RE = re.compile(
+    r"</?(?:p|div|section|article|br|li|ul|ol|tr|td|th|table|b|strong|i|em|u|s|span|a|"
+    r"h[1-6]|blockquote|pre|code|script|style)\b[^<>]*>",
+    re.IGNORECASE,
+)
 
 _BLOCK_TAGS = {
     "p",
@@ -76,7 +85,7 @@ def html_to_readable(text: str | None) -> str:
     """
     if not text:
         return ""
-    if "<" not in text and "&" not in text:
+    if not _HTML_TAG_RE.search(text):
         return text
     p = _ReadableParser()
     p.feed(text)

@@ -63,7 +63,10 @@ def main() -> None:
     # read-only проверка шапки: сколько страниц видно источнику
     pages_res = src.list_meeting_pages()
     pages = list(pages_res.items)
-    date_matches = [p.title for p in pages if p.title and "22.12.2026" in p.title]
+    from datetime import date as _date
+
+    pilot_day = _date.fromisoformat(s.yougile_pilot_date).strftime("%d.%m.%Y")
+    date_matches = [p.title for p in pages if p.title and pilot_day in p.title]
     diag_codes: dict[str, int] = {}
     for d in payload.get("diagnostics", []):
         code = str(d.get("code") or d.get("merge_code") or "DIAG")
@@ -72,7 +75,9 @@ def main() -> None:
         "checked_at_utc": datetime.now(tz=UTC).isoformat(),
         "auth": "AUTH_OK" if init is not None and src.state.initialized else "NO",
         "tools": len(src.state.tools),
-        "tasks_source_complete": bool(payload.get("snapshot_checksum")),
+        "tasks_source_complete": bool(
+            payload.get("source_complete", payload.get("snapshot_checksum"))
+        ),
         "counters": payload["counters"],
         "diagnostics_codes": diag_codes,
         "pages_count": len(pages),

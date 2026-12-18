@@ -1,0 +1,528 @@
+"""Регрессия находок независимой ревизии G4 (Codex, 19.12.2026).
+
+Каждый тест воспроизводит конкретный дефект из отчёта G4 и фиксирует
+безопасное поведение. Синтетика, FakeClock/FakeApi, без сети.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from commune_secretary.domain import MembershipState
+from commune_secretary.meeting.header import parse_header
+from commune_secretary.meeting.protocol import BuildInput, MeetingBuilder
+from commune_secretary.meeting.readable import html_to_readable
+from commune_secretary.meeting.rendering import build_rich_message
+from commune_secretary.surveys.identity import IdentityResolver
+from commune_secretary.surveys.models import AnswerState, Response
+from commune_secretary.surveys.planning import SurveyPlanner
+from commune_secretary.surveys.summary import SummaryBuilder
+from commune_secretary.yougile.models import MeetingPage
+from commune_secretary.yougile_pilot import action_key
+from tests.fake_env import TelegramError
+from tests.test_s_release import make_app
+from tests.test_yougile_pilot import (
+    U1,
+    U2,
+    FakeSource,
+    make_pilot,
+    msk,
+    task,
+)
+
+
+def _poll(repo, tid=U1):
+    return repo.conn.execute("SELECT * FROM yougile_polls WHERE tg_user_id=?", (tid,)).fetchone()
+
+
+def _answer_cb(p, repo, tid, idx=0, code="d", when=None):
+    poll = _poll(repo, tid)
+    return p.handle_callback(
+        f"cq-{tid}-{idx}-{code}",
+        tid,
+        tid,
+        int(poll["message_id"]),
+        f"yg:s:{p._cycle_tag()}:{idx}:1:{code}",
+        when or msk(2026, 12, 22, 12, 5),
+    )
+
+
+# G4-01: shadow не публикует готовый protocol payload
+@pytest.mark.asyncio
+async def test_g4_01_shadow_never_sends_protocol(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_cycles SET protocol_rich_json=?, protocol_state='ready'"
+            " WHERE cycle_date=?",
+            ('{"blocks": []}', p.cycle_date_str()),
+        )
+    p.mode = "shadow"
+    await p._run_protocol(msk(2026, 12, 23, 6, 0))
+    await p._send_protocol(msk(2026, 12, 23, 6, 0))
+    assert not [c for c in api.calls if c.method == "sendRichMessage"]
+    assert p._cycle_row()["protocol_state"] == "ready"
+
+
+# G4-02: 500 -> unknown; последующий tick/отзыв допуска не перезаписывает unknown
+@pytest.mark.asyncio
+async def test_g4_02_unknown_poll_not_overwritten_by_later_tick(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    api.fail("sendMessage", TelegramError(500, "boom"))
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    assert _poll(repo, U1)["state"] == "delivery_unknown"
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_delivery SET state='delivery_unknown' WHERE action_key=?",
+            (action_key("survey", p.pilot_date, str(U1)),),
+        )
+    before = len(api.messages(U1, "sendMessage"))
+    repo.set_member_state(U1, MembershipState.PENDING, msk(2026, 12, 22, 12, 1))
+    await p.tick(msk(2026, 12, 22, 12, 1))
+    assert _poll(repo, U1)["state"] == "delivery_unknown"
+    row = repo.conn.execute(
+        "SELECT state FROM yougile_delivery WHERE action_key=?",
+        (action_key("survey", p.pilot_date, str(U1)),),
+    ).fetchone()
+    assert row["state"] == "delivery_unknown"
+    assert len(api.messages(U1, "sendMessage")) == before
+
+
+# G4-03: исчерпание 429 попыток финализирует и ledger, и poll
+@pytest.mark.asyncio
+async def test_g4_03_429_exhausted_marks_ledger_not_delivered(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    akey = action_key("survey", p.pilot_date, str(U1))
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_delivery SET state='prepared', attempts=2 WHERE action_key=?",
+            (akey,),
+        )
+        c.execute("UPDATE yougile_polls SET state='prepared' WHERE tg_user_id=?", (U1,))
+    assert p._claim_action(akey, msk(2026, 12, 22, 12, 2)) is True
+    outcome = p._retry_or_fail(
+        akey,
+        msk(2026, 12, 22, 12, 2),
+        TelegramError(429, "retry_after 5"),
+        p.bounds["deadline"],
+    )
+    assert outcome == "not_delivered"
+    assert (
+        repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (akey,)
+        ).fetchone()["state"]
+        == "not_delivered"
+    )
+    assert _poll(repo, U1)["state"] == "not_delivered"
+
+
+# G4-04: пересечение дедлайна между отправками останавливает следующую
+@pytest.mark.asyncio
+async def test_g4_04_deadline_crossed_mid_send_stops_next_recipient(tmp_path):
+    p, repo, api, clock, *_ = make_pilot(tmp_path, clock_now=msk(2026, 12, 22, 21, 29, 59))
+    orig = api.send_message
+
+    async def slow_send(chat_id, text, **kw):
+        msg = await orig(chat_id, text, **kw)
+        clock.set(msk(2026, 12, 22, 21, 30, 1))
+        return msg
+
+    api.send_message = slow_send
+    await p.tick(msk(2026, 12, 22, 21, 29, 59))
+    total = len(api.messages(U1, "sendMessage")) + len(api.messages(U2, "sendMessage"))
+    assert total == 1
+    states = {
+        r["tg_user_id"]: r["state"]
+        for r in repo.conn.execute("SELECT tg_user_id, state FROM yougile_polls").fetchall()
+    }
+    assert states[U1] == "delivered" and states[U2] == "prepared"
+
+
+# G4-05: сбой pilot callback не помечает update done (остаётся pending для повтора)
+@pytest.mark.asyncio
+async def test_g4_05_callback_exception_leaves_update_pending(tmp_path):
+    app, repo, *_ = make_app(
+        tmp_path,
+        yougile_mode="pilot",
+        yougile_artifacts_dir=str(tmp_path / "art"),
+    )
+    assert app.yougile is not None
+
+    async def boom(*a, **kw):
+        raise RuntimeError("boom")
+
+    app.yougile.handle_callback = boom
+    upd = {
+        "update_id": 99001,
+        "callback_query": {
+            "id": "cb-99001",
+            "from": {"id": U1},
+            "data": "yg:s:221226:0:1:d",
+            "message": {"message_id": 1, "chat": {"id": U1, "type": "private"}},
+        },
+    }
+    repo.enqueue_update(99001, json.dumps(upd, ensure_ascii=False))
+    await app.handle_update(upd)
+    row = repo.get_update_row(99001)
+    assert row["status"] == "pending" and row["attempts"] == 1
+
+
+# G4-06: delivery_hold принимает комментарий, но не шлёт подтверждений
+@pytest.mark.asyncio
+async def test_g4_06_hold_accepts_comment_without_external_send(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await _answer_cb(p, repo, U1, idx=0)
+    p.mode = "delivery_hold"
+    before = len(api.calls)
+    ok = await p.handle_text(U1, U1, "комментарий в hold", msk(2026, 12, 22, 12, 10))
+    assert ok is True
+    assert len(api.calls) == before
+    row = repo.conn.execute(
+        "SELECT comment FROM yougile_answers WHERE tg_user_id=?", (U1,)
+    ).fetchone()
+    assert row["comment"] == "комментарий в hold"
+
+
+# G4-09: дубль-конфликт вне замороженных опросов не считается доставленным
+@pytest.mark.asyncio
+async def test_g4_09_summary_only_counts_frozen_poll_pairs(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    plan = json.loads(p._cycle_row()["plan_json"])
+    item = dict(plan["items"][0])
+    item["task_uuid"] = "dup-1"
+    item["public_id"] = "DUP-1"
+    item["title"] = "Дубль"
+    item["assignments"] = [
+        {
+            **item["assignments"][0],
+            "tg_user_id": U1,
+            "delivery_eligible": True,
+            "admitted": True,
+            "excluded_reason": None,
+        }
+    ]
+    plan["items"] = plan["items"] + [item, dict(item)]
+    snap = p._build_summary(msk(2026, 12, 22, 21, 30), plan)
+    dup_rows = [r for r in snap["rows"] if r["task_uuid"] == "dup-1"]
+    assert len(dup_rows) == 1
+    assert dup_rows[0]["person_key"] is None
+    assert dup_rows[0]["status_code"] == "not_polled"
+    assert snap["counters"]["tasks_without_address"] == 1
+
+
+# G4-10: без нажатия текст не комментарий; /start и ошибка edit не двигают фокус
+@pytest.mark.asyncio
+async def test_g4_10_comment_requires_explicit_focus(tmp_path):
+    tasks = [task("t1", "T-1", "Аня"), task("t2", "T-2", "Аня"), task("t3", "T-3", "Боря")]
+    p, repo, api, *_ = make_pilot(tmp_path, source=FakeSource(tasks=tasks))
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    assert _poll(repo, U1)["focus_idx"] is None
+    ok = await p.handle_text(U1, U1, "привет", msk(2026, 12, 22, 12, 5))
+    assert ok is True
+    assert (
+        repo.conn.execute(
+            "SELECT COUNT(*) AS n FROM yougile_answers WHERE tg_user_id=?", (U1,)
+        ).fetchone()["n"]
+        == 0
+    )
+    # /start не сохраняется комментарием и снимает фокус
+    await _answer_cb(p, repo, U1, idx=0)
+    assert _poll(repo, U1)["focus_idx"] == 0
+    assert await p.handle_text(U1, U1, "/start", msk(2026, 12, 22, 12, 6)) is False
+    p.reset_focus(U1)
+    assert _poll(repo, U1)["focus_idx"] is None
+    # ошибка edit при навигации не меняет фокус
+    await _answer_cb(p, repo, U1, idx=0)
+    assert _poll(repo, U1)["focus_idx"] == 0
+    api.fail("editMessageText", TelegramError(500, "edit failed"))
+    poll = _poll(repo, U1)
+    await p.handle_callback(
+        "cq-nav",
+        U1,
+        U1,
+        int(poll["message_id"]),
+        f"yg:n:{p._cycle_tag()}:1:1",
+        msk(2026, 12, 22, 12, 7),
+    )
+    assert _poll(repo, U1)["focus_idx"] == 0
+
+
+# G4-11: reconcile не обрывает свежий sending; recover — принудительно
+@pytest.mark.asyncio
+async def test_g4_11_reconcile_respects_fresh_sending_and_recover_force(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    akey = action_key("survey", p.pilot_date, str(U1))
+    with repo.tx() as c:
+        c.execute("UPDATE yougile_delivery SET state='sending' WHERE action_key=?", (akey,))
+        c.execute("UPDATE yougile_polls SET state='sending' WHERE tg_user_id=?", (U1,))
+
+    def ledger():
+        return repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (akey,)
+        ).fetchone()["state"]
+
+    p._reconcile_unknown(msk(2026, 12, 22, 12, 1), stale_seconds=120)
+    assert ledger() == "sending"
+    p._reconcile_unknown(msk(2026, 12, 22, 12, 3), stale_seconds=120)
+    assert ledger() == "delivery_unknown"
+    assert _poll(repo, U1)["state"] == "delivery_unknown"
+    with repo.tx() as c:
+        c.execute("UPDATE yougile_delivery SET state='sending' WHERE action_key=?", (akey,))
+        c.execute("UPDATE yougile_polls SET state='sending' WHERE tg_user_id=?", (U1,))
+    p.recover(msk(2026, 12, 22, 12, 1))
+    assert ledger() == "delivery_unknown"
+
+
+# G4-12 + G4-13: owns_scheduler только в окне; shadow создаёт durable ledger
+@pytest.mark.asyncio
+async def test_g4_12_13_owns_scheduler_window_and_shadow_ledger(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path, mode="shadow")
+    assert p.owns_scheduler(msk(2026, 12, 21, 12, 0)) is False
+    assert p.owns_scheduler(msk(2026, 12, 22, 0, 0)) is True
+    assert p.owns_scheduler(msk(2026, 12, 29, 21, 59)) is True
+    assert p.owns_scheduler(msk(2026, 12, 29, 22, 0)) is False
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    rows = repo.conn.execute("SELECT state FROM yougile_delivery WHERE kind='survey'").fetchall()
+    assert len(rows) == 2 and all(r["state"] == "prepared" for r in rows)
+    assert not api.calls
+    p.mode = "pilot"
+    await p.tick(msk(2026, 12, 22, 12, 1))
+    assert len(api.messages(U1, "sendMessage")) == 1
+    assert len(api.messages(U2, "sendMessage")) == 1
+
+
+# G4-14: can_dm строг (строка "0"/2 не считаются разрешением)
+@pytest.mark.asyncio
+async def test_g4_14_can_dm_is_strict(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    with repo.tx() as c:
+        c.execute("UPDATE members SET can_dm='0' WHERE tg_user_id=?", (U1,))
+    assert p._may_send(U1) is False
+    with repo.tx() as c:
+        c.execute("UPDATE members SET can_dm=2 WHERE tg_user_id=?", (U1,))
+    assert p._may_send(U1) is False
+    with repo.tx() as c:
+        c.execute("UPDATE members SET can_dm=1 WHERE tg_user_id=?", (U1,))
+    assert p._may_send(U1) is True
+
+
+# G4-15: callback требует message_id, актуальную версию; навигация после дедлайна no-op
+@pytest.mark.asyncio
+async def test_g4_15_callback_strict_message_version_deadline(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "cq-no-mid", U1, U1, None, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5)
+    )
+    assert repo.conn.execute("SELECT COUNT(*) AS n FROM yougile_answers").fetchone()["n"] == 0
+    await p.handle_callback(
+        "cq-bad-ver", U1, U1, int(poll["message_id"]), f"yg:s:{tag}:0:2:d", msk(2026, 12, 22, 12, 5)
+    )
+    assert repo.conn.execute("SELECT COUNT(*) AS n FROM yougile_answers").fetchone()["n"] == 0
+    await _answer_cb(p, repo, U1, idx=0)
+    before = len(api.calls)
+    await p.handle_callback(
+        "cq-nav-late",
+        U1,
+        U1,
+        int(poll["message_id"]),
+        f"yg:n:{tag}:1:1",
+        msk(2026, 12, 22, 21, 30, 0),
+    )
+    assert len(api.calls) == before + 1  # только answerCallbackQuery отказа
+    assert _poll(repo, U1)["focus_idx"] == 0
+
+
+# G4-16: два получателя с одинаковым именем не сливаются в тексте сводки
+def test_g4_16_same_display_name_not_collapsed():
+    snap = {
+        "cycle_date": "2026-12-22",
+        "counters": {
+            "recipients": 2,
+            "recipients_by_status": {"answered": 2},
+            "tasks": 1,
+        },
+        "rows": [
+            {
+                "task_uuid": "t1",
+                "public_id": "T-1",
+                "title": "Задача",
+                "assignee": "Аня",
+                "person_key": "tg:1",
+                "status_code": "answered",
+                "status_label": "Готово",
+                "comment": None,
+            },
+            {
+                "task_uuid": "t1",
+                "public_id": "T-1",
+                "title": "Задача",
+                "assignee": "Аня",
+                "person_key": "tg:2",
+                "status_code": "answered",
+                "status_label": "Готово",
+                "comment": None,
+            },
+        ],
+    }
+    text = p_render(snap)
+    assert text.count("Ответственный: Аня") == 2
+
+
+def p_render(snap):
+    from commune_secretary.yougile_pilot import YougilePilot
+
+    return YougilePilot._render_summary(snap)
+
+
+# G4-17: явный NO_RESPONSE без доказанной доставки — not_polled, не no_response
+def test_g4_17_explicit_no_response_requires_delivery():
+    from tests.surveys.test_surveys import COL_IN_WORK, ROSTER, SA, _t
+
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    tasks = [_t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})]
+    plan, _ = pl.build_plan(tasks, cycle_id="c")
+    person = next(p for i in plan.items for p in i.assignees)
+    responses = [Response("u1", person, AnswerState.NO_RESPONSE, None)]
+    s = SummaryBuilder().build(plan, responses)
+    assert s.no_response == []
+    assert s.not_polled == ["u1"]
+
+
+# G4-18 + G4-24: сводка ограничена лимитом Telegram и берёт дату из цикла
+def test_g4_18_24_summary_bounded_and_date_from_cycle():
+    rows = []
+    for i in range(200):
+        rows.append(
+            {
+                "task_uuid": f"t{i}",
+                "public_id": f"RNDM-{i}",
+                "title": "Очень длинное название " * 20,
+                "assignee": "Участник",
+                "person_key": f"tg:{i}",
+                "status_code": "answered",
+                "status_label": "Готово",
+                "comment": "длинный комментарий " * 100,
+            }
+        )
+    snap = {
+        "cycle_date": "2026-12-29",
+        "counters": {
+            "recipients": 200,
+            "recipients_by_status": {"answered": 200},
+            "tasks": 200,
+        },
+        "rows": rows,
+    }
+    text = p_render(snap)
+    assert len(text) <= 4096
+    assert "29.12.2026" in text
+    assert "Показаны не все строки" in text
+
+
+# G4-19: угловые скобки в обычном тексте не стирают содержимое
+def test_g4_19_plain_angle_brackets_preserved():
+    raw = "Проверить <ID> и <https://example.test/a>, если A < B"
+    assert html_to_readable(raw) == raw
+    assert html_to_readable("<p>абзац</p>") == "абзац"
+
+
+# G4-20: строка-чеклист после шапки не съедается парсером
+def test_g4_20_header_keeps_checklist_line():
+    h, rest = parse_header("Ведущий собрания: Вед\nНачало собрания: 21:00\n- [ ] Дежурный пункт\n")
+    assert h.host == "Вед"
+    assert rest.startswith("- [ ] Дежурный пункт")
+
+
+# G4-21: Rich-протокол несёт тот же блок ограничений, что и текст
+def test_g4_21_rich_has_completeness_footer():
+    page = MeetingPage(
+        page_uuid="p1",
+        title="Собрание 22.12.2026",
+        content_markdown="Ведущий собрания: Вед\nНачало собрания: 21:00\n",
+    )
+    out = MeetingBuilder().build(
+        BuildInput(page=page, meeting_date="2026-12-22", board_events=[], tasks={})
+    )
+    rich = str(build_rich_message(out.doc).rich_message)
+    assert "Ограничения документа" in rich
+
+
+# G4-22: source_complete плана следует полноте источника, а не checksum
+@pytest.mark.asyncio
+async def test_g4_22_plan_source_complete_reflects_source(tmp_path):
+    class IncompleteSource(FakeSource):
+        def list_open_tasks(self):
+            from commune_secretary.yougile.source import Result
+
+            return Result(items=list(self.tasks), complete=False)
+
+    p, *_ = make_pilot(tmp_path, source=IncompleteSource(tasks=[task("t1", "T-1", "Аня")]))
+    _, payload = p._build_plan(msk(2026, 12, 22, 12, 0))
+    assert payload["source_complete"] is False
+    assert payload["checksum"]
+
+
+# G4-23: догон pending updates не ограничен первыми 500
+def test_g4_23_pending_updates_pagination(tmp_path):
+    from commune_secretary.storage import Repo, connect
+
+    repo = Repo(connect(str(tmp_path / "s.db")))
+    for i in range(1, 6):
+        repo.enqueue_update(i, "{}")
+    page1 = repo.list_pending_updates(limit=2)
+    page2 = repo.list_pending_updates(limit=2, after_id=int(page1[-1]["update_id"]))
+    page3 = repo.list_pending_updates(limit=2, after_id=int(page2[-1]["update_id"]))
+    assert [r["update_id"] for r in page1 + page2 + page3] == [1, 2, 3, 4, 5]
+
+
+# G4-26: запоздалая сводка логируется один раз
+@pytest.mark.asyncio
+async def test_g4_26_summary_missed_logged_once(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await p.tick(msk(2026, 12, 23, 10, 0))
+    await p.tick(msk(2026, 12, 23, 10, 1))
+    n = repo.conn.execute(
+        "SELECT COUNT(*) AS n FROM event_log WHERE kind='yougile_summary_missed'"
+    ).fetchone()["n"]
+    assert n == 1
+
+
+# T03b (end-to-end): отзыв допуска между замороженным планом и отправкой
+@pytest.mark.asyncio
+async def test_t03b_revoked_after_plan_not_sent(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 11, 59))
+    await p._freeze_plan(msk(2026, 12, 22, 12, 0))
+    repo.set_member_state(U2, MembershipState.PENDING, msk(2026, 12, 22, 12, 1))
+    await p.tick(msk(2026, 12, 22, 12, 5))
+    assert len(api.messages(U1, "sendMessage")) == 1
+    assert api.messages(U2, "sendMessage") == []
+    assert _poll(repo, U2)["state"] == "not_delivered"
+    row = repo.conn.execute(
+        "SELECT state FROM yougile_delivery WHERE action_key=?",
+        (action_key("survey", p.pilot_date, str(U2)),),
+    ).fetchone()
+    assert row["state"] == "not_delivered"
+
+
+# T21: рестарт после окна цикла не запускает повторный/исторический цикл
+@pytest.mark.asyncio
+async def test_t21_restart_after_cycle_cutoff_no_actions(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    p2, repo2, api2, *_ = make_pilot(tmp_path)
+    await p2.tick(msk(2026, 12, 23, 12, 1))  # после protocol_retry_until
+    await p2.tick(msk(2026, 12, 29, 12, 0))  # не пилотная дата
+    assert api2.calls == []

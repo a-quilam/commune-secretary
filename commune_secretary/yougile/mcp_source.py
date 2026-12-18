@@ -431,6 +431,13 @@ class MCPSource(BaseSource):
                 )
             if _sc_has_error(sc):
                 raise SchemaMismatchError(f"{logical}: error in structuredContent: {sc!r}"[:500])
+            if isinstance(sc, dict):
+                # structuredContent-only: поднимаем поля на верхний уровень,
+                # чтобы курсор/список читались одинаково с текстовым JSON-ответом
+                out = dict(sc)
+                out["structuredContent"] = sc
+                out["_raw"] = result
+                return out
             return {"_raw": result, "structuredContent": sc}
         try:
             parsed = json.loads(joined)
@@ -439,7 +446,10 @@ class MCPSource(BaseSource):
                 raise SchemaMismatchError(
                     f"{logical}: MCP tool returned non-JSON text instead of result: {_clip(joined)}"
                 ) from None
-            return {"text": joined, "structuredContent": sc}
+            out = dict(sc) if isinstance(sc, dict) else {}
+            out["text"] = joined
+            out["structuredContent"] = sc
+            return out
         if isinstance(parsed, dict):
             if _sc_has_error(parsed) or _sc_has_error(sc):
                 raise SchemaMismatchError(f"{logical}: error in tool response: {_clip(joined)}")
@@ -475,6 +485,8 @@ class MCPSource(BaseSource):
         items: list = []
         raw_pages: list[dict] = []
         seen_ids: set[str] = set()
+        seen_raw: dict[str, Any] = {}
+        conflict_ids: set[str] = set()
         seen_cursors: set[str] = set()
         cursor: str | None = None
         complete = True
@@ -521,19 +533,57 @@ class MCPSource(BaseSource):
                     )
                 )
                 return Result(items=items, complete=False, errors=page_errors, raw_pages=raw_pages)
+            conflict_found = False
             for raw in page:
                 if dedupe_key is not None and isinstance(raw, dict):
                     eid = dedupe_key(raw)
                 else:
                     eid = str(raw.get(id_field) or "") if isinstance(raw, dict) else ""
+                if eid and eid in conflict_ids:
+                    continue
                 if eid and eid in seen_ids:
+                    if seen_raw.get(eid) == raw:
+                        continue  # идентичный дубль на границе страниц
+                    # конфликтующий дубль (например, изменился исполнитель):
+                    # не выбираем молча одно из значений — исключаем id и
+                    # помечаем результат неполным
+                    conflict_ids.add(eid)
+                    conflict_found = True
+                    items = [
+                        x
+                        for x in items
+                        if not (
+                            isinstance(x, dict)
+                            and (
+                                dedupe_key(x)
+                                if dedupe_key is not None
+                                else str(x.get(id_field) or "")
+                            )
+                            == eid
+                        )
+                    ]
+                    page_errors.append(
+                        PaginationIncompleteError(
+                            f"{logical}: conflicting duplicate id {eid}",
+                            pages_read=len(raw_pages),
+                            last_cursor=str(nxt),
+                        )
+                    )
+                    complete = False
                     continue
                 if eid:
                     seen_ids.add(eid)
+                    seen_raw[eid] = raw
                 items.append(raw)
+            if conflict_found:
+                break
             if nxt in ("", None):
                 return Result(
-                    items=items, complete=True, raw_pages=raw_pages, total=total, pages=len(raw_pages)
+                    items=items,
+                    complete=True,
+                    raw_pages=raw_pages,
+                    total=total,
+                    pages=len(raw_pages),
                 )
             if nxt in seen_cursors:
                 complete = False  # повторяющийся курсор — полнота не гарантируется

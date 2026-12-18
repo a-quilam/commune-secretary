@@ -550,6 +550,10 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
     extra = _extra_blocks(m)
     for line in extra:
         block("paragraph", text=_esc(line))
+    footer = _completeness_footer(m)
+    for line in footer.splitlines():
+        if line.strip():
+            block("paragraph", text=_esc(line))
 
     chars = sum(len(json.dumps(b, ensure_ascii=False)) for b in blocks)
     exceeds = chars > RICH_LIMIT_CHARS or len(blocks) > RICH_LIMIT_BLOCKS

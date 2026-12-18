@@ -372,6 +372,16 @@ def test_no_secret_in_result_objects():
         assert "tok" not in json.dumps(item.raw or {}, ensure_ascii=False)
 
 
+class StructuredOnlyTransport(FakeTransport):
+    """structuredContent-only ответ search_tasks (без content[].text)."""
+
+    def post(self, url, payload, headers, timeout):
+        if payload.get("method") == "tools/call" and payload["params"]["name"] == "search_tasks":
+            body = {"items": [{"id": "u1", "title": "T", "completed": False}], "totalItems": 1}
+            return 200, {"result": {"structuredContent": body}}, {}, ""
+        return super().post(url, payload, headers, timeout)
+
+
 def test_pagination_follows_cursor_and_dedupes():
     """High-дефект ревизии: list-операции ходят по nextCursor, дубликаты границ отбрасываются."""
     t = PagedTransport()
@@ -379,11 +389,24 @@ def test_pagination_follows_cursor_and_dedupes():
     s.initialize()
     res = s.list_open_tasks()
     ids = [x.uuid for x in res.items]
-    assert ids == ["t1", "t2"]  # дубликат t1 со второй страницы отброшен
-    assert res.complete is True
+    # G4-07: конфликтующий дубль (t1 с иным содержимым) не выбирается молча —
+    # id исключён, результат помечен неполным; второй t2 остаётся.
+    assert ids == ["t2"]
+    assert res.complete is False
+    assert any("conflicting duplicate id t1" in str(e) for e in res.errors)
     # вторая страница запрошена со строковой числовой меткой (ТЗ Y2)
     assert t.page_requests[1].get("cursor") == "1796157737110"
     assert len(t.page_requests) == 2  # nextCursor: null — последняя страница
+
+
+def test_list_open_tasks_reads_structured_content_only():
+    """G4-08: ответ только со structuredContent не должен выглядеть пустым списком."""
+    t = StructuredOnlyTransport()
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert [x.uuid for x in res.items] == ["u1"]
+    assert res.complete is True
 
 
 # ---------------------------------------------------------------------------

@@ -133,8 +133,10 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
                 break
             continue
 
-        # заголовки дежурных пунктов заканчивают шапку
+        # заголовки дежурных пунктов заканчивают шапку (эта строка остаётся
+        # в remaining, поэтому consumed указывает на неё, а не за неё)
         if re.match(r"^#{1,6}\s", raw_line) or re.match(r"^[-*]\s*\[", line):
+            consumed = i
             header_ended = True
             break
 

@@ -292,7 +292,7 @@ CREATE TABLE IF NOT EXISTS yougile_polls (
     items_json TEXT NOT NULL,
     message_id INTEGER,
     state TEXT NOT NULL DEFAULT 'prepared',
-    focus_idx INTEGER NOT NULL DEFAULT 0,
+    focus_idx INTEGER,
     delivered_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -860,12 +860,26 @@ class Repo:
         ).fetchone()
         return dict(row) if row else None
 
-    def list_pending_updates(self, limit: int = 500) -> list[dict]:
-        """Незавершённые обновления в порядке поступления (для догона после рестарта)."""
-        rows = self.conn.execute(
-            "SELECT * FROM update_queue WHERE status='pending' ORDER BY update_id LIMIT ?",
-            (limit,),
-        ).fetchall()
+    def list_pending_updates(
+        self, limit: int = 500, after_id: int | None = None
+    ) -> list[dict]:
+        """Незавершённые обновления в порядке поступления (для догона после рестарта).
+
+        ``after_id`` — курсор пагинации: возвращаются строки с update_id > after_id,
+        чтобы догон не ограничивался первыми 500 событиями.
+        """
+        if after_id is None:
+            rows = self.conn.execute(
+                "SELECT * FROM update_queue WHERE status='pending'"
+                " ORDER BY update_id LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM update_queue WHERE status='pending' AND update_id > ?"
+                " ORDER BY update_id LIMIT ?",
+                (after_id, limit),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def finish_update(self, update_id: int) -> None:

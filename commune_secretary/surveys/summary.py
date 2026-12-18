@@ -260,8 +260,11 @@ class SummaryBuilder:
         elif row["state"] == AnswerState.PARTIALLY_ANSWERED.value:
             if pid not in s.partially:
                 s.partially.append(pid)
-        elif row["state"] == AnswerState.NO_RESPONSE.value:
-            # явно переданный ответ «нет ответа» не теряется
+        elif (
+            row["state"] == AnswerState.NO_RESPONSE.value
+            and row["delivery"] == DeliveryState.DELIVERED.value
+        ):
+            # явный no-response учитывается только при доказанной доставке
             if pid not in s.no_response:
                 s.no_response.append(pid)
         elif row["delivery"] == DeliveryState.DELIVERED.value and row["state"] is None:

@@ -25,7 +25,6 @@ FIELD_PATTERNS = [
     ("end", "Конец собрания"),
 ]
 
-TIME_RE = re.compile(r"^\d{1,2}:\d{2}$")
 DATE_RE = re.compile(r"(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})")
 
 # Точное название страницы собрания (ТЗ Q1 §D): «Собрание D.M.YYYY»,
@@ -152,14 +151,16 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
                     header.absent_field_present = True
                     header.absent = _split_names(value)
                 elif name == "start":
-                    header.start_time = value if TIME_RE.match(value) else None
-                    if value and not TIME_RE.match(value):
+                    ok = parse_clock(value) is not None
+                    header.start_time = value if ok else None
+                    if value and not ok:
                         header.conflicts.append(
                             f"MEETING_HEADER_CONFLICT: unparseable start time {value!r}"
                         )
                 elif name == "end":
-                    header.end_time = value if TIME_RE.match(value) else None
-                    if value and not TIME_RE.match(value):
+                    ok = parse_clock(value) is not None
+                    header.end_time = value if ok else None
+                    if value and not ok:
                         header.conflicts.append(
                             f"MEETING_HEADER_CONFLICT: unparseable end time {value!r}"
                         )

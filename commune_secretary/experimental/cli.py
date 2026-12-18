@@ -26,6 +26,7 @@ from commune_secretary.meeting.diagnostics import build_diagnostics_json, build_
 from commune_secretary.meeting.models import Completeness
 from commune_secretary.meeting.protocol import BuildInput, MeetingBuilder
 from commune_secretary.meeting.rendering import (
+    _card_label,
     _decision_lines,
     build_rich_message,
     render_markdown,
@@ -482,17 +483,17 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
             return err
         _write(
             outdir / "meeting_model.json",
-            json.dumps(_model_json(out), ensure_ascii=False, indent=1),
+            json.dumps(_model_json(out), ensure_ascii=False, indent=1, allow_nan=False),
         )
         _write(outdir / "protocol.txt", render_strict_text(out.doc))
         _write(outdir / "protocol.md", render_markdown(out.doc))
         _write(
             outdir / "rich_payload.json",
-            json.dumps(render_rich_json(out.doc), ensure_ascii=False, indent=1),
+            json.dumps(render_rich_json(out.doc), ensure_ascii=False, indent=1, allow_nan=False),
         )
         _write(
             outdir / "diagnostics.json",
-            json.dumps(build_diagnostics_json(out), ensure_ascii=False, indent=1),
+            json.dumps(build_diagnostics_json(out), ensure_ascii=False, indent=1, allow_nan=False),
         )
         _write(outdir / "diagnostics.md", build_diagnostics_markdown(out))
         # машиночитаемый отчёт полноты (ТЗ Q2 §4.7)
@@ -508,12 +509,13 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
                 },
                 ensure_ascii=False,
                 indent=1,
+                allow_nan=False,
             ),
         )
         # артефакты качества и сопоставления представлений (ТЗ Q3 §D)
         quality = _quality_report(out, _cfg(args))
         comparison = _comparison_report(out)
-        _write(outdir / "quality.json", json.dumps(quality, ensure_ascii=False, indent=1))
+        _write(outdir / "quality.json", json.dumps(quality, ensure_ascii=False, indent=1, allow_nan=False))
         _write(outdir / "candidates.tsv", _candidates_tsv(out))
         _write(outdir / "comparison.md", _comparison_markdown(comparison))
         print(f"completeness: {comp.value}")
@@ -548,6 +550,7 @@ def _model_json(out) -> dict:
     from dataclasses import asdict, is_dataclass
     from datetime import datetime as _dt
     from enum import Enum as _Enum
+    from math import isfinite
 
     def conv(o):
         if isinstance(o, _Enum):
@@ -560,6 +563,10 @@ def _model_json(out) -> dict:
             return {str(k): conv(v) for k, v in o.items()}
         if isinstance(o, (list, tuple)):
             return [conv(v) for v in o]
+        if isinstance(o, float) and not isfinite(o):
+            # order_key agenda_only (protocol._order_key): время не установлено.
+            # Infinity — не JSON (RFC 8259); в модели это отсутствие значения.
+            return None
         return o
 
     return conv(out.model)
@@ -719,7 +726,7 @@ def _comparison_report(out) -> dict:
     link_views = (("protocol.txt", txt), ("protocol.md", md), ("rich_payload.json", rich_raw))
     issues: list[str] = []
     for q in out.model.questions:
-        title = q.card.title or q.card.public_id or q.card.task_uuid
+        title = _card_label(q.card)
         for name, s in views:
             if title not in s:
                 issues.append(f"question title missing in {name}: {title}")

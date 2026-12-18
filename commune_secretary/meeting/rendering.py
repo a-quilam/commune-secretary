@@ -59,6 +59,19 @@ def _format_date_human(meeting_date: str | None) -> str:
     return f"{d} {MONTHS_RU[m - 1]} {y} г."
 
 
+UNAVAILABLE_CARD_LABEL = "Карточка недоступна (идентификатор источника скрыт)"
+
+
+def _card_label(card) -> str:
+    """Человекочитаемая метка карточки: название → публичный ID → пометка.
+
+    ТЗ §7.1: UUID не выводится в пользовательском тексте. Если у карточки нет
+    ни названия, ни публичного ID (тело карточки недоступно источником), вместо
+    UUID — явная пометка; сам UUID остаётся в модели и диагностике.
+    """
+    return card.title or card.public_id or UNAVAILABLE_CARD_LABEL
+
+
 def _link_or_id(card) -> str:
     """Ссылка на карточку либо идентификатор с нейтральной подписью (ТЗ §21.3, Q3 §A).
 
@@ -67,8 +80,9 @@ def _link_or_id(card) -> str:
     """
     if card.url:
         return card.url
-    pid = card.public_id or card.task_uuid
-    return f"{pid} — {NO_LINK_LABEL}"
+    if not card.public_id:
+        return UNAVAILABLE_CARD_LABEL
+    return f"{card.public_id} — {NO_LINK_LABEL}"
 
 
 def questions_by_section(model: MeetingModel) -> dict[Section, list]:
@@ -91,7 +105,7 @@ def _split_agenda(qs: list[Question]) -> tuple[list[Question], list[Question]]:
 
 def _compact_line(q: Question) -> str:
     """Компактная строка карточки: название + видимый ID/ссылка (ТЗ Q3 §B)."""
-    return f"- {q.card.title or q.card.public_id or q.card.task_uuid} — {_link_or_id(q.card)}"
+    return f"- {_card_label(q.card)} — {_link_or_id(q.card)}"
 
 
 def _extra_blocks(m: MeetingModel) -> list[str]:
@@ -217,7 +231,7 @@ def render_strict_text(doc: ProtocolDoc) -> str:
         main_qs, agenda_qs = _split_agenda(qs)
         for q in main_qs:
             out.append("")
-            out.append(q.card.title or q.card.public_id or q.card.task_uuid)
+            out.append(_card_label(q.card))
             pid = q.card.public_id
             if pid:
                 out.append(f"[{pid}] {_link_or_id(q.card)}")
@@ -282,7 +296,7 @@ def render_markdown(doc: ProtocolDoc) -> str:
             continue
         main_qs, agenda_qs = _split_agenda(qs)
         for q in main_qs:
-            out.append(f"### {q.card.title or q.card.public_id or q.card.task_uuid}")
+            out.append(f"### {_card_label(q.card)}")
             pid = q.card.public_id
             if pid:
                 if q.card.url:
@@ -466,7 +480,7 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
         main_qs, agenda_qs = _split_agenda(qs)
         for q in main_qs:
             block(
-                "heading", text=_esc(q.card.title or q.card.public_id or q.card.task_uuid), size=3
+                "heading", text=_esc(_card_label(q.card)), size=3
             )
             pid = q.card.public_id
             if pid:

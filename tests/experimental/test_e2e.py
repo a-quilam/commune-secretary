@@ -54,13 +54,15 @@ def test_e2e_meeting_pipeline(tmp_path: Path):
     assert m.meeting_date == "2026-12-15"
     assert m.header.host == "Тестовый Ведущий"
     assert m.duties  # дежурные пункты дошли до модели
-    # SYN-100: датированное решение 14.12 — историческое
+    # SYN-100: колонка на начало недоказуема (переход без previous) —
+    # происхождение честно не доказано (ТЗ Q2 §4.5), вопрос в реестре отчёта
     q100 = m.question_by_uuid("task-100")
-    assert q100 is not None
-    assert q100.decision_kind.value == "historical_decision"
+    assert q100 is None
+    assert any(e.get("task_uuid") == "task-100" for e in out.excluded)
     # SYN-200: новый вопрос создан во время собрания
     q200 = m.question_by_uuid("task-200")
     assert q200 is not None and q200.origin.value == "new"
+    assert q200.reason_code == "CREATED_IN_MEETING"
     # все три представления
     txt = render_strict_text(out.doc)
     md = render_markdown(out.doc)

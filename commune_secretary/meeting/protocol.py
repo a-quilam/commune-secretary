@@ -7,13 +7,15 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 
 from commune_secretary.yougile.config import SourceDiagnostics, YouGileConfig
 from commune_secretary.yougile.models import BoardEvent, EventType, MeetingPage, Task
 
-from .classification import ClassifiedCard, Classifier
+from .classification import SUBSTANTIVE_EVENT_TYPES, ClassifiedCard, Classifier
+from .diagnostics import AcceptanceFacts, historical_version_of, reconstruction_completeness
 from .duties import parse_duty_blocks
 from .header import parse_header
 from .models import (
@@ -29,6 +31,24 @@ from .timeline import build_boundaries
 
 CORE_ALGORITHM_VERSION = "0.2.0-alpha1"
 
+# Значимые неопределённости реконструкции (ТЗ Q2 §4.7)
+SIGNIFICANT_UNKNOWN_CODES = {
+    "MEETING_END_UNKNOWN",
+    "MEETING_START_UNKNOWN",
+    "BOUNDARY_CONFLICT",
+    "MEETING_DURATION_ANOMALY",
+    "HISTORY_CHAIN_CONFLICT",
+    "HISTORY_COVERAGE_UNKNOWN",
+}
+# Неполнота получения данных: страницы/истории/метаданные (Q2 §4.7)
+COVERAGE_BREAKING_CODES = {
+    "TASK_HISTORY_INCOMPLETE",
+    "SOURCE_ITEM_UNAVAILABLE",
+    "SOURCE_UNAVAILABLE",
+    "PREHISTORY_UNAVAILABLE",
+    "DECISION_SOURCE_UNAVAILABLE",
+}
+
 
 @dataclass
 class BuildInput:
@@ -40,6 +60,14 @@ class BuildInput:
     tasks: dict[str, Task] = field(default_factory=dict)
     task_histories: dict[str, list[BoardEvent]] = field(default_factory=dict)
     data_origin: str = "synthetic"
+    # Q2 §4.2/§4.7: происхождение снимка и его полнота
+    agenda_at_start: dict[str, dict] = field(default_factory=dict)
+    agenda_at_start_complete: bool | None = None
+    captured_at: datetime | None = None
+    coverage_complete: bool = True  # истории/страницы получены полностью
+    source_complete: bool = True  # страницы/истории/метаданные получены
+    snapshot_valid: bool = True  # снимок прошёл проверку целостности
+    page_updated_at: datetime | None = None  # для historical_version шапки
 
 
 @dataclass
@@ -105,10 +133,16 @@ class MeetingBuilder:
                 board_events=inp.board_events,
                 tasks=inp.tasks,
                 task_histories=inp.task_histories,
+                agenda_at_start=inp.agenda_at_start,
+                agenda_at_start_complete=inp.agenda_at_start_complete,
+                captured_at=inp.captured_at,
+                coverage_complete=inp.coverage_complete,
             ),
             self.config,
         )
         candidates = recon.candidate_uuids()
+        for code in recon.diagnostics:
+            diags.add(code.split(":")[0], code, entity="reconstruction")
         classifier = Classifier(recon)
 
         questions: list[Question] = []
@@ -117,60 +151,23 @@ class MeetingBuilder:
 
         for uid, reasons in candidates.items():
             card = recon.card_for(uid)
-            if card is None:
-                # карточка недоступна в снимке (удалена/не получена): сохраняем в диагностике
-                excluded.append(
-                    {
-                        "task_uuid": uid,
-                        "exists_in_snapshot": False,
-                        "reason": "TASK_HISTORY_INCOMPLETE: card body not in snapshot",
-                    }
-                )
-                diags.add(
-                    "TASK_HISTORY_INCOMPLETE",
-                    f"candidate {uid} has events but no card body in snapshot",
-                    entity="task",
-                    entity_id=uid,
-                )
+            if card is None:  # pragma: no cover - card_for больше не возвращает None
                 continue
             tl = recon.timeline_for(uid)
             cc = classifier.classify(card, tl, reasons, inp.task_histories)
             classified_all.append(cc)
-
-            # ТЗ §17.4/§23.3–23.5: карточка, созданная и удалённая в ходе одного
-            # собрания, не включается автоматически как полноценный вопрос —
-            # сохраняется в диагностическом наборе без выдуманной причины.
-            deleted_during = any(
-                ev.event_type is EventType.TASK_DELETED and recon._during_meeting(ev.timestamp)
-                for ev in tl.all_events_during
-            )
-            created_during_flag = any(
-                ev.event_type is EventType.TASK_CREATED and recon._during_meeting(ev.timestamp)
-                for ev in tl.all_events_during
-            )
-            if deleted_during and created_during_flag:
-                excluded.append(
-                    {
-                        "task_uuid": uid,
-                        "public_id": card.public_id,
-                        "title": card.title,
-                        "membership": "excluded",
-                        "reasons": [
-                            "TASK_DELETED: card created and deleted during meeting interval"
-                        ],
-                        "diagnostics": ["TASK_DELETED"],
-                        "classification": cc.classification_reasons,
-                    }
-                )
-                continue
+            for note_code in ("HISTORY_CHAIN_CONFLICT", "HISTORY_COVERAGE_UNKNOWN"):
+                if any(n.startswith(note_code) for n in tl.reconstruction_notes):
+                    diags.add(note_code, f"{uid}: {note_code}", entity="task", entity_id=uid)
 
             if cc.membership.value == "excluded" or cc.section is None:
-                # неоднозначные не исчезают: остаются в отчёте (ТЗ §18.6)
+                # неоднозначные не исчезают: остаются в отчёте (ТЗ §18.6, Q2 §4.2)
                 excluded.append(
                     {
                         "task_uuid": uid,
                         "public_id": card.public_id,
                         "title": card.title,
+                        "exists_in_snapshot": card.exists_now,
                         "membership": cc.membership.value,
                         "reasons": cc.membership_reasons,
                         "diagnostics": cc.diagnostics,
@@ -179,14 +176,25 @@ class MeetingBuilder:
                 )
                 continue
 
-            # --- решения (ТЗ §19) ---
+            # --- решения (ТЗ §19, Q2 §5.2) ---
             created_during = any(
                 ev.event_type is EventType.TASK_CREATED and recon._during_meeting(ev.timestamp)
                 for ev in tl.all_events_during
             )
+            changed_in_window = any(
+                ev.event_type is EventType.TASK_DESCRIPTION_CHANGED
+                and recon._during_meeting(ev.timestamp)
+                for ev in tl.all_events_during
+            )
             hist_available = _history_version_signal(inp.task_histories.get(uid, []))
             dec = _extract_decisions(
-                card.description, mdate, uid, card.public_id, created_during, hist_available
+                card.description,
+                mdate,
+                uid,
+                card.public_id,
+                created_during,
+                hist_available,
+                changed_in_window,
             )
             for code in dec.diagnostics:
                 diags.add(code.split(":")[0], code, entity="task", entity_id=uid)
@@ -196,8 +204,11 @@ class MeetingBuilder:
                 section=cc.section,
                 origin=cc.origin,
                 membership=cc.membership,
+                disposition=cc.disposition,
                 membership_reasons=cc.membership_reasons,
                 classification_reasons=cc.classification_reasons,
+                reason_code=cc.reason_code,
+                evidence_refs=list(cc.evidence_refs),
                 carried_note=cc.carried_note,
                 decisions=dec.decisions,
                 decision_kind=dec.kind,
@@ -205,11 +216,12 @@ class MeetingBuilder:
             )
             questions.append(q)
 
-        # --- порядок вопросов внутри раздела (ТЗ §18.8): стабильный технический ---
-        # Разделы НЕ сортируются алфавитно: порядок задаётся каноном протокола §21
-        # (старые → перенесённые → новые) через SECTION_ORDER.
+        # --- порядок вопросов (ТЗ §18.8, Q2 §4.6): разделы каноном протокола
+        # §21 (старые → перенесённые → новые); внутри — первый существенный
+        # технический порядок в окне; agenda_only — стабильный публичный ID
+        # с натуральной сортировкой («-9» перед «-10»), UUID tie-breaker.
         for q in questions:
-            q.order_key = _order_key(q, inp.task_histories)
+            q.order_key = _order_key(q, inp.task_histories, recon)
         section_rank = {s.value: i for i, s in enumerate(SECTION_ORDER)}
         questions.sort(
             key=lambda q: (
@@ -220,8 +232,10 @@ class MeetingBuilder:
             )
         )
 
-        # --- полнота (ТЗ §21.4) ---
-        completeness = _assess_completeness(diags, boundaries, inp)
+        # --- полнота (ТЗ §21.4, Q2 §4.7) ---
+        completeness, source_complete, hist_version = _assess_completeness(
+            diags, boundaries, inp
+        )
 
         model = MeetingModel(
             page_uuid=inp.page.page_uuid,
@@ -234,6 +248,8 @@ class MeetingBuilder:
             data_origin=inp.data_origin,
             ambiguities=diags.codes(),
             reconstruction_limits=_limits(boundaries),
+            source_complete=source_complete,
+            historical_version=hist_version,
         )
         doc = ProtocolDoc(meeting=model, generated_from_version=CORE_ALGORITHM_VERSION)
         return BuildOutput(model, doc, diags, classified_all, excluded, completeness=completeness)
@@ -269,6 +285,7 @@ def _extract_decisions(
     public_id: str | None,
     created_during: bool,
     hist_available: bool | None,
+    changed_in_window: bool = False,
 ):
     from .decisions import extract_from_description
 
@@ -279,49 +296,79 @@ def _extract_decisions(
         task_public_id=public_id,
         created_during_meeting=created_during,
         historical_version_available=hist_available,
+        changed_in_window=changed_in_window,
     )
 
 
-def _order_key(q: Question, histories: dict[str, list[BoardEvent]]) -> tuple:
-    """ТЗ §18.8: повестка (недоступна) -> первое появление в повестке ->
-    дата создания -> идентификатор."""
-    from commune_secretary.yougile.config import COL_NEW_QUESTIONS, COL_TRANSFER
+def _natural_pid_key(pid: str | None) -> tuple:
+    """Натуральный ключ публичного ID: «-9» перед «-10» (ТЗ Q2 §4.6)."""
+    parts = [p for p in re.split(r"(\d+)", pid or "") if p != ""]
+    return tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts)
 
-    first_agenda = None
-    for e in histories.get(q.card.task_uuid, []):
+
+def _order_key(
+    q: Question,
+    histories: dict[str, list[BoardEvent]],
+    recon: Reconstruction,
+) -> tuple:
+    """ТЗ Q2 §4.6: подтверждённая историческая позиция на начало, если источник
+    даёт; иначе первое существенное действие в окне (технический порядок);
+    agenda_only — стабильный публичный ID (натуральная сортировка,
+    UUID tie-breaker). Не по словарю, участнику или текущему положению.
+    """
+    pid_key = _natural_pid_key(q.card.public_id)
+    uuid_key = q.card.task_uuid
+    if q.membership.value == "agenda_only":
+        # позиция на начало событиями окна не доказывается; публичный ID
+        return (float("inf"), pid_key, uuid_key)
+    first_action = None
+    for ev in sorted(histories.get(q.card.task_uuid, []), key=lambda e: e.sort_key()):
         if (
-            e.event_type is EventType.TASK_MOVED
-            and e.new_column_id in (COL_NEW_QUESTIONS, COL_TRANSFER)
-            and e.timestamp is not None
+            ev.event_type in SUBSTANTIVE_EVENT_TYPES
+            and ev.timestamp is not None
+            and recon._during_meeting(ev.timestamp)
         ):
-            first_agenda = e.timestamp
+            first_action = ev.timestamp
             break
-    created = q.card.created_at
-    ts = (first_agenda or created) if (first_agenda or created) else None
-    ts_key = ts.timestamp() if ts else float("inf")
-    pid = q.card.public_id or ""
-    return (ts_key, pid, q.card.task_uuid)
+    if first_action is None:
+        first_action = q.card.created_at
+    ts_key = first_action.timestamp() if first_action else float("inf")
+    return (ts_key, pid_key, uuid_key)
 
 
 def _assess_completeness(
     diags: SourceDiagnostics, boundaries: TimeBoundaries, inp: BuildInput
-) -> Completeness:
-    """Техническая полнота vs достоверность реконструкции раздельно (ТЗ §21.4).
+) -> tuple[Completeness, bool, str]:
+    """Три независимые характеристики полноты (ТЗ Q2 §4.7).
 
-    Неизвестное время окончания — значимая неопределённость реконструкции
-    (интервал опирается на техническую границу) -> partial даже при чистой
-    технической полноте получения данных.
+    reconstruction_completeness — по нормативному коду AcceptanceFacts;
+    source_complete — получены ли страницы/истории/метаданные
+    (board_events_complete — свойство одного запроса, не всего протокола,
+    поэтому tasks_incomplete игнорировать нельзя);
+    historical_version — as_of_verified|current_version|unknown для шапки.
     """
-    if not inp.board_events:
-        diags.add("TASK_HISTORY_INCOMPLETE", "no board events in input", entity="reconstruction")
-    has_start = boundaries.start is not None
-    if not has_start:
-        return Completeness.PARTIAL  # неизвестное начало — ограниченная реконструкция
-    if boundaries.end is None:
-        return Completeness.PARTIAL  # неизвестный конец — черновик полезен, полноты нет
-    if diags.has_errors():
-        return Completeness.PARTIAL
-    return Completeness.COMPLETE
+    hist_version = historical_version_of(inp.page_updated_at, boundaries.collection_boundary)
+    codes = set(diags.codes())
+    coverage = (
+        inp.source_complete
+        and inp.coverage_complete
+        and inp.agenda_at_start_complete is not False
+        and not (codes & COVERAGE_BREAKING_CODES)
+    )
+    facts = AcceptanceFacts(
+        valid_snapshot=inp.snapshot_valid,
+        unique_page=True,  # сборщик получает ровно одну страницу собрания
+        has_meaningful_draft=True,  # модель построена из полученных данных
+        required_coverage_complete=coverage,
+        historical_header_verified=(hist_version == "as_of_verified"),
+        boundaries_verified=(
+            boundaries.start is not None
+            and boundaries.end is not None
+            and not (codes & {"BOUNDARY_CONFLICT"})
+        ),
+        significant_unknowns=bool(codes & SIGNIFICANT_UNKNOWN_CODES),
+    )
+    return reconstruction_completeness(facts), coverage, hist_version
 
 
 def _limits(boundaries: TimeBoundaries) -> list[str]:

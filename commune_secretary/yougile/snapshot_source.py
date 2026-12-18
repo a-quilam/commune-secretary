@@ -159,8 +159,26 @@ class SnapshotSource(BaseSource):
         return self._tasks[task_uuid]
 
     def list_open_tasks(self) -> Result:
+        # Q2 §4.2: снимок повестки на момент сбора, если он сохранён
+        extra = self.snapshot.get("extra") or {}
+        agenda = extra.get("agenda_at_start")
+        if isinstance(agenda, dict) and agenda:
+            items = [
+                Task(
+                    uuid=uid,
+                    public_id=v.get("public_id"),
+                    title=v.get("title"),
+                    column_id=v.get("column_id"),
+                    completed=v.get("completed"),
+                    archived=v.get("archived"),
+                )
+                for uid, v in agenda.items()
+                if isinstance(v, dict)
+            ]
+            # флаг полноты: отсутствующий флаг не считается полным списком
+            return Result(items=items, complete=bool(extra.get("agenda_at_start_complete")))
         items = [t for t in self._tasks.values() if t.completed is False and t.archived is not True]
-        return Result(items=items, complete=True, raw_pages=[])
+        return Result(items=items, complete=False, raw_pages=[])
 
     def list_stickers(self) -> Result:
         items = [

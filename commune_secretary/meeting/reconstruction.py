@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 
 from commune_secretary.yougile.config import (
     COL_FREE_TASKS,
@@ -20,8 +20,11 @@ from commune_secretary.yougile.config import (
     YouGileConfig,
 )
 from commune_secretary.yougile.models import BoardEvent, EventType, Task
+from commune_secretary.yougile.source import event_dedupe_key
 
+from .decisions import DATE_LINE_RE, EXPLICIT_DECISION_RE, _resolve_year
 from .models import TaskCard, Timeline
+from .timeline import rewind_field
 
 # Кандидатские колонки перед собранием (ТЗ §17.1 п.1; ТЗ §18.1)
 CANDIDATE_COLUMNS_BEFORE = {
@@ -47,6 +50,12 @@ class ReconstructionInput:
     agenda_mentions: dict[str, list[str]] = field(
         default_factory=dict
     )  # uuid -> ссылки из материалов
+    # Q2 §4.2: снимок повестки/активных колонок на момент сбора (agenda_at_start)
+    # с флагом полноты; частично полученный источник не считается полным
+    agenda_at_start: dict[str, dict] = field(default_factory=dict)
+    agenda_at_start_complete: bool | None = None
+    captured_at: datetime | None = None  # момент получения снимка
+    coverage_complete: bool = True  # страницы/истории получены полностью
 
 
 class Reconstruction:
@@ -56,8 +65,16 @@ class Reconstruction:
         self.inp = inp
         self.config = config or YouGileConfig()
         self.diagnostics: list[str] = []
-        # сортировка событий: стабильная (инвариант 6, ТЗ §31.12)
-        self._events = sorted(inp.board_events, key=BoardEvent.sort_key)
+        # сортировка событий: стабильная (инвариант 6, ТЗ §31.12);
+        # дубликаты событий отбрасываются по стабильному ключу (ТЗ Q2 §4.3)
+        self._events = []
+        seen: set[str] = set()
+        for ev in sorted(inp.board_events, key=BoardEvent.sort_key):
+            key = event_dedupe_key(ev)
+            if key in seen:
+                continue
+            seen.add(key)
+            self._events.append(ev)
         self._by_task: dict[str, list[BoardEvent]] = {}
         for ev in self._events:
             if ev.task_uuid:
@@ -110,9 +127,35 @@ class Reconstruction:
         )
         tl.column_now = self.inp.tasks[task_uuid].column_id if task_uuid in self.inp.tasks else None
 
-        # колонка до начала собрания: из полной истории (до start)
+        # колонка до начала собрания: исторический срез rewind_field (ТЗ Q2 §4.3).
+        # Актуальный card.column_id как прошлым состоянием не используется:
+        # rewind идёт по цепочке переходов с доказательностью.
         if self.inp.start is not None:
-            tl.column_before_meeting = self._column_before(self.inp.start, task_uuid, history_all)
+            current_col = tl.column_now
+            captured_at = self.inp.captured_at or self.inp.collection_boundary
+            hv = rewind_field(
+                current_col,
+                history_all,
+                self.inp.start,
+                captured_at=captured_at,
+                coverage_complete=self.inp.coverage_complete,
+                value_of=lambda e: e.new_column_id,
+            )
+            if hv.proven:
+                tl.column_before_meeting = hv.value
+                if hv.reason == "OBJECT_NOT_EXISTING_AT_CUT":
+                    tl.reconstruction_notes.append(
+                        "OBJECT_NOT_EXISTING_AT_CUT: card did not exist before meeting start"
+                    )
+                    tl.existed_at_start = False
+                else:
+                    tl.existed_at_start = True
+            else:
+                tl.reconstruction_notes.append(
+                    f"{hv.reason}: before-state not reconstructed"
+                )
+                if hv.reason == "HISTORY_CHAIN_CONFLICT":
+                    tl.reconstruction_possible = False
         else:
             tl.reconstruction_notes.append("MEETING_START_UNKNOWN: before-state not reconstructed")
             tl.reconstruction_possible = False
@@ -242,14 +285,76 @@ class Reconstruction:
         for uid in self.inp.agenda_mentions:
             add(uid, "mentioned_in_meeting_materials")
 
+        # 9) карточки в повестке/активных колонках на момент сбора (Q2 §4.2):
+        # «Новые вопросы», «Перенос», открытые старые поручения — кандидаты
+        # на проверку, не автоматически обсуждённые
+        for uid, info in self.inp.agenda_at_start.items():
+            if isinstance(info, dict) and info.get("foreign_board") is True:
+                continue  # соседние проекты не включаются
+            add(uid, "in_agenda_or_active_column_at_collection")
+        if self.inp.agenda_at_start_complete is False and self.inp.agenda_at_start:
+            # частично недоступный источник: полученное сохранено, но полный
+            # список повестки не выдаётся за полный
+            self.diagnostics.append("AGENDA_AT_START_INCOMPLETE")
+
+        # 10) технический хвост (end, cutoff] — только при независимой связи
+        # с вопросом, уже подтверждённым в окне (ТЗ Q2 §4.2)
+        if (
+            self.inp.end is not None
+            and self.inp.collection_boundary is not None
+            and self.inp.end < self.inp.collection_boundary
+        ):
+            window_uuids = set(reasons)
+            for ev in self._events:
+                ts = ev.timestamp
+                if (
+                    ts is not None
+                    and ev.task_uuid
+                    and self.inp.end < ts <= self.inp.collection_boundary
+                    and ev.task_uuid in window_uuids
+                ):
+                    add(ev.task_uuid, "linked_event_in_technical_tail")
+
+        # 11) явно датированная запись решения/обсуждения этого собрания (Q2 §4.2)
+        for uid, t in self.inp.tasks.items():
+            desc = t.description or ""
+            if not desc.strip():
+                continue
+            if EXPLICIT_DECISION_RE.search(desc):
+                add(uid, "explicit_decision_record_in_description")
+                continue
+            if self._desc_dates_this_meeting(desc):
+                add(uid, "dated_decision_record_of_this_meeting")
+
         return {k: v for k, v in reasons.items() if k}
+
+    def _desc_dates_this_meeting(self, desc: str) -> bool:
+        """Есть ли в тексте датированная запись именно этого собрания."""
+        if not self.inp.meeting_date:
+            return False
+        y, m, d = (int(x) for x in self.inp.meeting_date.split("-"))
+        meeting_day = date(y, m, d)
+        for line in desc.splitlines():
+            m2 = DATE_LINE_RE.match(line.strip())
+            if not m2:
+                continue
+            day, month = int(m2.group(1)), int(m2.group(2))
+            year_raw = int(m2.group(3)) if m2.group(3) else None
+            if not (1 <= day <= 31 and 1 <= month <= 12):
+                continue
+            resolved = _resolve_year(day, month, year_raw, meeting_day)
+            if resolved is not None and date(resolved, month, day) == meeting_day:
+                return True
+        return False
 
     # ==== Карточки ====
 
     def card_for(self, task_uuid: str) -> TaskCard | None:
         t = self.inp.tasks.get(task_uuid)
         if t is None:
-            return None
+            # недоступная карточка (удалена/не получена): unknown-кандидат
+            # с причиной вместо выбрасывания (ТЗ Q2 §4.2)
+            return TaskCard(task_uuid=task_uuid, exists_now=False, title=None)
         card = TaskCard(
             task_uuid=task_uuid,
             public_id=t.public_id,

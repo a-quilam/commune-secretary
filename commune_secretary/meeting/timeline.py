@@ -172,3 +172,105 @@ def find_meeting_page(pages: list[MeetingPage], meeting_date: str) -> PageMatch:
     return PageMatch(
         None, candidates, "MEETING_PAGE_AMBIGUOUS", f"{len(candidates)} pages match {meeting_date}"
     )
+
+
+# ==== Исторический срез поля (ТЗ Q2 §4.3) ====
+
+
+@dataclass
+class HistoricalValue:
+    """Результат rewind_field: значение поля в прошлом с доказательностью.
+
+    proven=False — значение не доказано (конфликт цепочки или неполный
+    охват истории); reason — стабильный код основания.
+    """
+
+    value: object | None = None
+    proven: bool = False
+    reason: str = "HISTORY_COVERAGE_UNKNOWN"
+
+
+def event_chain_key(ev) -> tuple:
+    """Порядок событий цепочки (ТЗ Q2 §4.3): абсолютное время, затем
+    подтверждённый порядковый id при наличии, затем стабильный технический
+    ключ (event_dedupe_key — исправления 6566a76 сохранены).
+
+    Технический ключ различает дубликаты, но истинную последовательность
+    неразличимых по времени переходов не доказывает — rewind_field это учитывает.
+    """
+    from commune_secretary.yougile.source import event_dedupe_key
+
+    ts = ev.timestamp.timestamp() if ev.timestamp is not None else float("inf")
+    ordinal = ev.event_id or ""  # подтверждённый порядковый id источника
+    try:
+        dedupe = event_dedupe_key(ev)
+    except Exception:  # noqa: BLE001 - несериализуемый raw: стабильный резерв
+        dedupe = ev.event_key or ordinal
+    return (ts, ordinal, dedupe)
+
+
+def rewind_field(
+    current,
+    transitions,
+    cut,
+    captured_at=None,
+    coverage_complete: bool = True,
+    value_of=None,
+) -> HistoricalValue:
+    """Значение поля на момент `cut` по цепочке переходов (ТЗ Q2 §4.3).
+
+    - строго ``t < cut`` для среза (start-ε и любые прошлые точки);
+    - охват истории неполный → HISTORY_COVERAGE_UNKNOWN (не угадываем);
+    - два неразличимых по времени перехода без порядкового id и с разными
+      значениями → HISTORY_CHAIN_CONFLICT (технический ключ — не доказательство
+      истинного порядка);
+    - доказанное создание (add) позже cut → объект ещё не существовал;
+    - успех → REWIND_VERIFIED (последний переход до cut, либо
+      previous-значение первого перехода после cut, либо отсутствие
+      изменений между cut и captured_at при полном охвате).
+    """
+    if value_of is None:
+
+        def value_of(ev):  # noqa: F811 - локальное значение по умолчанию
+            return ev.new_column_id or ev.new_value
+
+    if not coverage_complete or cut is None:
+        return HistoricalValue(None, False, "HISTORY_COVERAGE_UNKNOWN")
+    timed = [t for t in transitions if t.timestamp is not None]
+    ordered = sorted(timed, key=event_chain_key)
+    # конфликт: неразличимые по времени переходы без порядкового id
+    by_ts: dict[float, list] = {}
+    for ev in ordered:
+        by_ts.setdefault(ev.timestamp.timestamp(), []).append(ev)
+    for same in by_ts.values():
+        if len(same) > 1 and any(not e.event_id for e in same):
+            values = {value_of(e) for e in same}
+            # неразличимые переходы одного поля (оба задают значение);
+            # переходы без значения (например создание) порядок не задают
+            if len(values - {None}) > 1 or (len(values) > 1 and None not in values):
+                return HistoricalValue(None, False, "HISTORY_CHAIN_CONFLICT")
+
+    before = [ev for ev in ordered if ev.timestamp < cut and value_of(ev) is not None]
+    if before:
+        return HistoricalValue(value_of(before[-1]), True, "REWIND_VERIFIED")
+
+    after = [
+        ev
+        for ev in ordered
+        if ev.timestamp >= cut and (captured_at is None or ev.timestamp <= captured_at)
+    ]
+    if after:
+        first = after[0]
+        prev = first.previous_column_id or first.previous_value
+        if prev is not None:
+            return HistoricalValue(prev, True, "REWIND_VERIFIED")
+        from commune_secretary.yougile.models import EventType
+
+        if first.event_type is EventType.TASK_CREATED:
+            # доказанный add после cut: объект ещё не существовал
+            return HistoricalValue(None, True, "OBJECT_NOT_EXISTING_AT_CUT")
+        # переход после cut без известного прежнего значения:
+        # значение на cut недоказуемо (неполнота цепочки, не догадка)
+        return HistoricalValue(None, False, "HISTORY_COVERAGE_UNKNOWN")
+    # между cut и captured_at переходов нет: при полном охвате значение = текущее
+    return HistoricalValue(current, True, "REWIND_VERIFIED")

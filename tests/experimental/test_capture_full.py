@@ -187,7 +187,9 @@ def test_capture_full_snapshot_steps_1_3(fake, tmp_path, capsys):
     assert snap["content_sha256"] in o
     assert "meeting events: 2" in o and "prehistory events: 1" in o
     assert "cards: 2" in o and "histories: 2" in o
-    assert "board_events_complete" in o and "diagnostics: none" in o
+    # ТЗ Q2 §4.2: у фиктивного источника нет среза открытых задач — это
+    # честная диагностика неполноты, снимок не выдаётся за полный
+    assert "board_events_complete" in o and "diagnostics: agenda_at_start" in o
     assert "fake-token" not in o
 
 

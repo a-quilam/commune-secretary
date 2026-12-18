@@ -49,6 +49,23 @@ class Completeness(StrEnum):
     FAILED = "failed"
 
 
+class Disposition(StrEnum):
+    """Итоговое состояние задачи по итогам собрания (ТЗ Q2 §4.1, §5.1).
+
+    Состояние задачи не смешивается с формулировкой решения: это независимая
+    ось кандидата. Неизвестно — явный unknown, не догадка.
+    """
+
+    COMPLETED = "completed"
+    DEFERRED = "deferred"
+    IN_PROGRESS = "in_progress"
+    WAITING = "waiting"
+    FREE = "free"
+    DISCUSSED = "discussed"
+    UNCHANGED = "unchanged"
+    UNKNOWN = "unknown"
+
+
 @dataclass
 class Evidence:
     """Ссылка на доказательство производного значения (ТЗ §12)."""
@@ -87,6 +104,8 @@ class Timeline:
     moves_during_meeting: list[BoardEvent] = field(default_factory=list)
     all_events_during: list[BoardEvent] = field(default_factory=list)
     first_seen_in_agenda: datetime | None = None
+    # Q2 §4.3: ось существования (создание/удаление) — отдельно от положения
+    existed_at_start: bool | None = None
     reconstruction_possible: bool = True
     reconstruction_notes: list[str] = field(default_factory=list)
 
@@ -103,6 +122,12 @@ class Decision:
     belongs_to: str = "unknown"  # 'current' | 'historical' | 'unknown'
     evidence: Evidence | None = None
     historical_version_available: bool | None = None
+    # Q2 §5.2: класс конкретной записи (не агрегат карточки) и стабильный
+    # ключ происхождения записи (событие/версия) для дедупликации по факту
+    # записи, а не только по строке
+    kind: DecisionKind | None = None
+    provenance_key: str | None = None
+    reason_codes: list[str] = field(default_factory=list)
 
 
 class DecisionKind(StrEnum):
@@ -125,8 +150,12 @@ class Question:
     section: Section | None = None
     origin: QuestionOrigin = QuestionOrigin.UNKNOWN
     membership: Membership = Membership.UNCERTAIN
+    disposition: Disposition = Disposition.UNKNOWN
     membership_reasons: list[str] = field(default_factory=list)
     classification_reasons: list[str] = field(default_factory=list)
+    # Q2 §4.1: причина классификации (стабильный код) и ссылки на доказательства
+    reason_code: str | None = None
+    evidence_refs: list[str] = field(default_factory=list)
     carried_note: bool = False  # отметка о переносе (ТЗ §18.4)
     decisions: list[Decision] = field(default_factory=list)
     decision_kind: DecisionKind = DecisionKind.NOT_RECORDED
@@ -194,6 +223,9 @@ class MeetingModel:
     data_origin: str = DataSourceKind.SYNTHETIC.value
     ambiguities: list[str] = field(default_factory=list)  # диагностические коды
     reconstruction_limits: list[str] = field(default_factory=list)
+    # Q2 §4.7: три независимые характеристики полноты
+    source_complete: bool | None = None  # страницы/истории/метаданные получены
+    historical_version: str = "unknown"  # as_of_verified | current_version | unknown
 
     def question_by_uuid(self, uuid: str) -> Question | None:
         for q in self.questions:

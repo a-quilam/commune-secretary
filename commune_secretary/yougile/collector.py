@@ -83,6 +83,10 @@ class CollectedData:
     # происхождение времени снимка (ТЗ Q1 §C)
     time_metadata: dict = field(default_factory=dict)
     source_kind: str = DataSourceKind.REAL_YOUGILE.value
+    # Q2 §4.2: повестка/активные колонки на момент сбора + флаг полноты.
+    # Отсутствующий флаг не считается полным списком (пустое ≠ полное).
+    agenda_at_start: dict = field(default_factory=dict)
+    agenda_at_start_complete: bool | None = None
 
     def mark_incomplete(self, code: str, message: str, **kw) -> None:
         self.completeness[code] = {"message": message, **kw}
@@ -217,6 +221,37 @@ class MeetingCollector:
                 f"stickers unavailable: {e}",
             )
 
+        # 6) повестка/активные колонки на момент сбора (ТЗ Q2 §4.2):
+        # «Новые вопросы», «Перенос», открытые старые поручения — кандидаты
+        # на проверку. Частично недоступный источник сохраняет полученное
+        # и не считается полным.
+        list_open = getattr(self.source, "list_open_tasks", None)
+        if list_open is None:
+            out.completeness["agenda_at_start_complete"] = False
+        else:
+            try:
+                ores = list_open()
+                out.agenda_at_start = {
+                    t.uuid: {
+                        "public_id": t.public_id,
+                        "title": t.title,
+                        "column_id": t.column_id,
+                        "completed": t.completed,
+                        "archived": t.archived,
+                    }
+                    for t in ores.items
+                }
+                out.agenda_at_start_complete = bool(ores.complete)
+                out.completeness["agenda_at_start_complete"] = out.agenda_at_start_complete
+                if not ores.complete:
+                    out.completeness.setdefault("agenda_at_start_incomplete", True)
+            except SourceError as e:
+                out.agenda_at_start = {}
+                out.agenda_at_start_complete = False
+                out.completeness["agenda_at_start_complete"] = False
+                out.completeness.setdefault("agenda_at_start_incomplete", True)
+                out.mark_incomplete("agenda_at_start", str(e))
+
         return out
 
     def to_snapshot_payload(self, out: CollectedData) -> dict:
@@ -239,4 +274,5 @@ class MeetingCollector:
             "completeness": out.completeness,
             "errors": errors_payload,
             "time_metadata": dict(out.time_metadata),
+            "agenda_at_start": dict(out.agenda_at_start),
         }

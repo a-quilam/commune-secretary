@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from commune_secretary.meeting.diagnostics import build_diagnostics_json, build_diagnostics_markdown
+from commune_secretary.meeting.models import Completeness
 from commune_secretary.meeting.protocol import BuildInput, MeetingBuilder
 from commune_secretary.meeting.rendering import (
     render_markdown,
@@ -272,6 +273,9 @@ def cmd_capture_meeting(args: argparse.Namespace) -> int:
         extra: dict = {
             "capture_window": {"since": since.isoformat(), "until": until.isoformat()},
             "publication_boundary": until.isoformat(),
+            # ТЗ Q2 §4.2: снимок повестки/активных колонок на момент сбора
+            "agenda_at_start": payload.get("agenda_at_start") or {},
+            "agenda_at_start_complete": bool(collected.completeness.get("agenda_at_start_complete")),
         }
         try:
             extra["board_structure"] = src.get_project_structure()
@@ -412,6 +416,33 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
             origin = getattr(src, "source_kind", "synthetic")
 
         builder = MeetingBuilder()
+        if isinstance(src, MCPSource):
+            # живой источник: срез повестки на момент сбора не получен,
+            # полнота ограничена одним запросом событий (ТЗ Q2 §4.7)
+            agenda: dict = {}
+            agenda_complete: bool | None = False
+            # полнота одного запроса событий не есть полнота протокола (Q2 §4.7),
+            # но это единственный полученный источник в живом режиме
+            source_complete = bool(board.complete)
+            captured_at = None
+        else:
+            snap = src.snapshot
+            compl = snap.get("completeness") or {}
+            extra_snap = snap.get("extra") or {}
+            agenda = extra_snap.get("agenda_at_start") or {}
+            agenda_complete = compl.get("agenda_at_start_complete")
+            source_complete = (
+                compl.get("board_events_complete", True) is True
+                and not compl.get("tasks_incomplete")
+                and not compl.get("task_histories_incomplete")
+                and page is not None
+                and agenda_complete is True
+            )
+            created_raw = snap.get("created_at_utc")
+            try:
+                captured_at = datetime.fromisoformat(created_raw) if created_raw else None
+            except ValueError:
+                captured_at = None
         out = builder.build(
             BuildInput(
                 page=page,
@@ -420,6 +451,11 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
                 tasks=tasks,
                 task_histories=histories,
                 data_origin=origin,
+                agenda_at_start=agenda,
+                agenda_at_start_complete=agenda_complete,
+                captured_at=captured_at,
+                source_complete=source_complete,
+                page_updated_at=page.updated_at if page is not None else None,
             )
         )
         if out.model is None or out.doc is None:
@@ -444,8 +480,31 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
             json.dumps(build_diagnostics_json(out), ensure_ascii=False, indent=1),
         )
         _write(outdir / "diagnostics.md", build_diagnostics_markdown(out))
-        print(f"completeness: {out.model.completeness.value}")
+        # машиночитаемый отчёт полноты (ТЗ Q2 §4.7)
+        comp = out.model.completeness
+        _write(
+            outdir / "report.json",
+            json.dumps(
+                {
+                    "draft_generated": True,
+                    "reconstruction_completeness": comp.value,
+                    "source_complete": bool(out.model.source_complete),
+                    "historical_version": out.model.historical_version,
+                },
+                ensure_ascii=False,
+                indent=1,
+            ),
+        )
+        print(f"completeness: {comp.value}")
+        print(f"source_complete: {bool(out.model.source_complete)}")
+        print(f"historical_version: {out.model.historical_version}")
         print(f"artifacts: {outdir}")
+        if comp is Completeness.FAILED:
+            print("ERROR RECONSTRUCTION_FAILED: draft is written but completeness failed")
+            return EXIT_SOURCE_ERROR
+        if getattr(args, "require_complete", False) and comp is not Completeness.COMPLETE:
+            print(f"ERROR VALIDATION: reconstruction is {comp.value}, --require-complete requested")
+            return EXIT_VALIDATION
         return EXIT_OK
     except Exception as e:  # noqa: BLE001
         print(f"reconstruct failed: {_safe_err(e)}")
@@ -791,6 +850,13 @@ def build_parser(env: dict) -> argparse.ArgumentParser:
     common(sp)
     sp = sub.add_parser("reconstruct-meeting", help="full meeting experiment (TZ 29.1)")
     common(sp)
+    # ТЗ Q2 §4.7: partial при --require-complete — код валидационной ошибки;
+    # failed — всегда ненулевой код
+    sp.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="exit with validation error unless reconstruction is complete",
+    )
     sp = sub.add_parser("validate-snapshot", help="checksum/schema/secrets validation")
     sp.add_argument("snapshot")
     sp = sub.add_parser("plan-surveys", help="survey plan from open tasks (TZ 27)")

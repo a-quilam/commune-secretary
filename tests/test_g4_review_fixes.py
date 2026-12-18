@@ -864,3 +864,18 @@ async def test_g4r2_shadow_does_not_log_summary_missed(tmp_path):
         "SELECT COUNT(*) AS n FROM event_log WHERE kind='yougile_summary_missed'"
     ).fetchone()["n"]
     assert n == 0
+
+
+@pytest.mark.asyncio
+async def test_g4r2_freeze_plan_refuses_incomplete_source(tmp_path):
+    class IncompleteSource(FakeSource):
+        def list_open_tasks(self):
+            from commune_secretary.yougile.source import Result
+
+            return Result(items=list(self.tasks), complete=False)
+
+    p, repo, *_ = make_pilot(tmp_path, source=IncompleteSource(tasks=[task("t1", "T-1", "Аня")]))
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    row = p._cycle_row()
+    assert row is not None and not row["plan_json"]
+    assert "SOURCE_INCOMPLETE" in (row["protocol_meta"] or "")

@@ -390,3 +390,98 @@ def test_completeness_partial_marked_not_complete():
 
 def test_rich_limits_constants_match_verified_api():
     assert RICH_LIMIT_CHARS == 32768
+
+
+def test_decision_line_with_html_tags_equivalent_in_rich():
+    """Q3.1: строка решения (candidate с HTML-тегами в дословном тексте)
+    присутствует во всех трёх представлениях одинаково (RNDM-149)."""
+    tasks = {
+        "u1": Task(
+            uuid="u1",
+            public_id="RNDM-149",
+            title="Бан марины",
+            description="<p>Забанили. Илья напишет.</p>",
+            column_id=COL_NEW_QUESTIONS,
+            created_at=ts("2026-12-16T00:21:00+03:00"),
+        ),
+    }
+    events = [
+        BoardEvent(
+            event_id="e1",
+            timestamp=ts("2026-12-16T00:21:00+03:00"),
+            task_uuid="u1",
+            event_type=EventType.TASK_CREATED,
+        ),
+        BoardEvent(
+            event_id="e2",
+            timestamp=ts("2026-12-16T00:27:00+03:00"),
+            task_uuid="u1",
+            event_type=EventType.TASK_DESCRIPTION_CHANGED,
+        ),
+    ]
+    out = MeetingBuilder().build(
+        BuildInput(
+            page=PAGE,
+            meeting_date="2026-12-15",
+            board_events=events,
+            tasks=tasks,
+            task_histories={"u1": events[:1]},  # история без сигнала версий описания
+            data_origin="synthetic",
+        )
+    )
+    assert out.model.questions[0].decision_kind.name == "CANDIDATE_CURRENT"
+    line = "Запись в карточке (датировка не подтверждена): <p>Забанили. Илья напишет.</p>"
+    from commune_secretary.experimental.cli import _comparison_report, _flat_rich_text
+
+    txt = render_strict_text(out.doc)
+    md = render_markdown(out.doc)
+    rich_flat = _flat_rich_text(render_rich_json(out.doc))
+    for s in (txt, md, rich_flat):
+        assert line in s  # дословно, HTML-теги не искажены и не потеряны
+    assert "&lt;p&gt;" not in rich_flat
+    rep = _comparison_report(out)
+    assert rep["identical"] is True, rep["issues"]
+
+
+def test_not_recorded_decision_present_in_all_views():
+    """Q3.1: класс not_recorded — метка «Решение не зафиксировано» во всех
+    трёх представлениях (полный источник)."""
+    tasks = {
+        "u1": Task(
+            uuid="u1",
+            public_id="RNDM-150",
+            title="Без записи решения",
+            column_id=COL_NEW_QUESTIONS,
+            created_at=ts("2026-12-16T00:21:00+03:00"),
+        ),
+    }
+    events = [
+        BoardEvent(
+            event_id="e1",
+            timestamp=ts("2026-12-16T00:21:00+03:00"),
+            task_uuid="u1",
+            event_type=EventType.TASK_CREATED,
+        ),
+    ]
+    out = MeetingBuilder().build(
+        BuildInput(
+            page=PAGE,
+            meeting_date="2026-12-15",
+            board_events=events,
+            tasks=tasks,
+            task_histories={"u1": events},
+            data_origin="synthetic",
+        )
+    )
+    assert out.model.questions[0].decision_kind.name == "NOT_RECORDED"
+    label = "Решение не зафиксировано"
+    from commune_secretary.experimental.cli import _comparison_report, _flat_rich_text
+
+    for s in (
+        render_strict_text(out.doc),
+        render_markdown(out.doc),
+        _flat_rich_text(render_rich_json(out.doc)),
+    ):
+        assert label in s
+    rep = _comparison_report(out)
+    assert rep["identical"] is True, rep["issues"]

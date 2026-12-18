@@ -477,8 +477,12 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
                     )
                 else:
                     block("paragraph", text=_esc(f"{pid} — {NO_LINK_LABEL}"))
+            # Строки решений — дословно, без HTML-экранирования: узлы RichText
+            # это литеральный текст (Q3 §C), экранирование искажало видимый
+            # текст и рвало эквивалентность трёх представлений (Q3.1: строка
+            # решения candidate с «<p>…</p>» терялась в rich_payload.json).
             for line in _decision_lines(q):
-                block("paragraph", text=_esc(line))
+                block("paragraph", text=line)
         if agenda_qs:
             block(
                 "paragraph",

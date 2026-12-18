@@ -147,9 +147,7 @@ class YougilePilot:
         self.settings = settings
         self.clock = clock
         self.mode = getattr(settings, "yougile_mode", "legacy")
-        self.pilot_date = date.fromisoformat(
-            getattr(settings, "yougile_pilot_date", "2026-12-22")
-        )
+        self.pilot_date = date.fromisoformat(getattr(settings, "yougile_pilot_date", "2026-12-22"))
         self.bounds = cycle_bounds(self.pilot_date)
         self.artifacts_dir = Path(getattr(settings, "yougile_artifacts_dir", "data/yougile"))
         self.source_factory = source_factory
@@ -247,9 +245,7 @@ class YougilePilot:
         if not isinstance(data, dict):
             return {}
         return {
-            str(k): v
-            for k, v in data.items()
-            if isinstance(v, int) and not isinstance(v, bool)
+            str(k): v for k, v in data.items() if isinstance(v, int) and not isinstance(v, bool)
         }
 
     def _build_plan(self, now: datetime) -> tuple[Any, dict]:
@@ -282,9 +278,7 @@ class YougilePilot:
         for cf in conflicts:
             plan.diagnostics.append(cf)
         payload = self._plan_payload(plan, ready, now)
-        payload["checksum"] = content_sha256(
-            {k: v for k, v in payload.items() if k != "checksum"}
-        )
+        payload["checksum"] = content_sha256({k: v for k, v in payload.items() if k != "checksum"})
         return plan, payload
 
     @staticmethod
@@ -606,9 +600,7 @@ class YougilePilot:
             self._finish_action(akey, now, state="not_delivered", error=f"{status}:{desc_short}")
             return "not_delivered"
         # таймаут, сеть, 5xx: исход неизвестен, слепой повтор запрещён
-        self._finish_action(
-            akey, now, state="delivery_unknown", error=f"{status}:{desc_short}"
-        )
+        self._finish_action(akey, now, state="delivery_unknown", error=f"{status}:{desc_short}")
         return "delivery_unknown"
 
     # ==== допуск и экран опроса ====
@@ -633,7 +625,9 @@ class YougilePilot:
     def _cycle_tag(self) -> str:
         return self.pilot_date.strftime("%d%m%y")
 
-    def _poll_screen(self, items: list[dict], idx: int, answers: dict[str, dict]) -> tuple[str, dict]:
+    def _poll_screen(
+        self, items: list[dict], idx: int, answers: dict[str, dict]
+    ) -> tuple[str, dict]:
         idx = max(0, min(idx, len(items) - 1))
         it = items[idx]
         pid = it.get("public_id") or it.get("task_uuid")
@@ -695,8 +689,12 @@ class YougilePilot:
             akey = action_key("survey", self.pilot_date, str(tid))
             if not self._may_send(tid):
                 self._finish_action(
-                    akey, now, state="not_delivered", error="not_admitted_or_no_dm",
-                    kind="survey", tg_user_id=tid,
+                    akey,
+                    now,
+                    state="not_delivered",
+                    error="not_admitted_or_no_dm",
+                    kind="survey",
+                    tg_user_id=tid,
                 )
                 continue
             if not self._claim_action(akey, now):
@@ -709,8 +707,12 @@ class YougilePilot:
                 self._retry_or_fail(akey, now, exc, self.bounds["deadline"])
                 continue
             self._finish_action(
-                akey, now, state="delivered", message_id=int(msg["message_id"]),
-                kind="survey", tg_user_id=tid,
+                akey,
+                now,
+                state="delivered",
+                message_id=int(msg["message_id"]),
+                kind="survey",
+                tg_user_id=tid,
             )
             sent.append(tid)
         return sent
@@ -760,9 +762,7 @@ class YougilePilot:
             except Exception as exc:
                 self._retry_or_fail(akey, now, exc, self.bounds["deadline"])
                 continue
-            self._finish_action(
-                akey, now, state="delivered", message_id=int(msg["message_id"])
-            )
+            self._finish_action(akey, now, state="delivered", message_id=int(msg["message_id"]))
 
     # ==== входящие ответы ====
     def is_own_callback(self, data: str) -> bool:
@@ -1011,9 +1011,7 @@ class YougilePilot:
             "SELECT * FROM yougile_answers WHERE cycle_date=? AND plan_version=1",
             (self.cycle_date_str(),),
         ).fetchall()
-        answers = {
-            (int(r["tg_user_id"]), r["task_uuid"]): r for r in answers_rows
-        }
+        answers = {(int(r["tg_user_id"]), r["task_uuid"]): r for r in answers_rows}
         rows: list[dict] = []
         recipients: dict[int, dict] = {}
         seen_recipients: set[int] = set()
@@ -1065,21 +1063,26 @@ class YougilePilot:
                     row_state = AnswerState.PARTIALLY_ANSWERED.value
                     status_code = "partially_answered"
                 # имя получателя только для текста сводки; в логах не используется
-                name = next(
-                    (
-                        p.get("member_display_name")
-                        for p in item["assignees"]
-                        if p.get("member_tg_id") == tid
-                    ),
-                    None,
-                ) or f"участник {len(seen_recipients)}"
+                name = (
+                    next(
+                        (
+                            p.get("member_display_name")
+                            for p in item["assignees"]
+                            if p.get("member_tg_id") == tid
+                        ),
+                        None,
+                    )
+                    or f"участник {len(seen_recipients)}"
+                )
                 row = {
                     "task_uuid": item["task_uuid"],
                     "public_id": item.get("public_id"),
                     "title": item["title"],
                     "assignee": name,
                     "person_key": f"tg:{tid}",
-                    "delivery": delivery if delivery in ("delivered", "not_delivered", "delivery_unknown") else "prepared",
+                    "delivery": delivery
+                    if delivery in ("delivered", "not_delivered", "delivery_unknown")
+                    else "prepared",
                     "state": row_state,
                     "status_code": status_code,
                     "comment": (ans["comment"] if ans else None),
@@ -1126,10 +1129,30 @@ class YougilePilot:
         )
         for r in rows:
             summary.rows.append(r)
-        summary.answered = list(dict.fromkeys(r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "answered"))
-        summary.partially = list(dict.fromkeys(r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "partially_answered"))
-        summary.no_response = list(dict.fromkeys(r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "no_response"))
-        summary.not_polled = list(dict.fromkeys(r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] in ("not_polled", "not_delivered", "delivery_unknown")))
+        summary.answered = list(
+            dict.fromkeys(
+                r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "answered"
+            )
+        )
+        summary.partially = list(
+            dict.fromkeys(
+                r["public_id"] or r["task_uuid"]
+                for r in rows
+                if r["status_code"] == "partially_answered"
+            )
+        )
+        summary.no_response = list(
+            dict.fromkeys(
+                r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "no_response"
+            )
+        )
+        summary.not_polled = list(
+            dict.fromkeys(
+                r["public_id"] or r["task_uuid"]
+                for r in rows
+                if r["status_code"] in ("not_polled", "not_delivered", "delivery_unknown")
+            )
+        )
         counters = {
             "tasks": len(tasks_public),
             "assignments": sum(1 for r in rows if r["person_key"] is not None),
@@ -1273,15 +1296,11 @@ class YougilePilot:
             return
         text = self._render_summary(json.loads(row["summary_snapshot"]))
         try:
-            msg = await self.api.send_message(
-                int(chat_id), text, message_thread_id=thread_id
-            )
+            msg = await self.api.send_message(int(chat_id), text, message_thread_id=thread_id)
         except Exception as exc:
             self._retry_or_fail(akey, now, exc, self.bounds["summary_until"])
             return
-        self._finish_action(
-            akey, now, state="delivered", message_id=int(msg["message_id"])
-        )
+        self._finish_action(akey, now, state="delivered", message_id=int(msg["message_id"]))
 
     # ==== протокол ====
     async def _build_protocol(self, now: datetime) -> tuple[str, dict, dict] | None:
@@ -1467,9 +1486,7 @@ class YougilePilot:
             return
         rich = json.loads(row["protocol_rich_json"])
         try:
-            msg = await self.api.send_rich_message(
-                int(chat_id), rich, message_thread_id=thread_id
-            )
+            msg = await self.api.send_rich_message(int(chat_id), rich, message_thread_id=thread_id)
         except Exception as exc:
             outcome = self._retry_or_fail(akey, now, exc, self.bounds["protocol_retry_until"])
             if outcome == "retry":
@@ -1478,7 +1495,9 @@ class YougilePilot:
                 self._update_cycle(now, protocol_state="delivery_unknown")
             else:
                 status = int(getattr(exc, "status", 0) or 0)
-                state = "rich_rejected" if 400 <= status < 500 and status != 429 else "not_delivered"
+                state = (
+                    "rich_rejected" if 400 <= status < 500 and status != 429 else "not_delivered"
+                )
                 self._update_cycle(now, protocol_state=state)
             return
         self._finish_action(akey, now, state="delivered", message_id=int(msg["message_id"]))
@@ -1509,11 +1528,7 @@ class YougilePilot:
                     just_sent = set(await self._send_polls(now))
                 if self.bounds["reminder"] <= now < self.bounds["deadline"]:
                     await self._send_reminders(now, just_sent)
-        if (
-            now >= self.bounds["deadline"]
-            and self._cycle_row()
-            and self._cycle_row()["plan_json"]
-        ):
+        if now >= self.bounds["deadline"] and self._cycle_row() and self._cycle_row()["plan_json"]:
             if now < self.bounds["summary_until"]:
                 await self._freeze_summary(now)
                 if self.mode == "pilot":

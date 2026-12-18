@@ -37,10 +37,7 @@ STICKER = "067b1910-403f-481f-84a5-2bcc1438ca4d"
 COL_NEW = "04f52f1b-3569-4bf6-aaab-6b3d6cd963ed"
 COL_WORK = "cb5d65c1-725f-4729-b46e-9103ae074e20"
 PAGE_HTML = (
-    "Ведущий собрания: Вед\n"
-    "Присутствуют: Участ\n"
-    "Начало собрания: 21:52\n"
-    "Конец собрания: 00:30\n"
+    "Ведущий собрания: Вед\nПрисутствуют: Участ\nНачало собрания: 21:52\nКонец собрания: 00:30\n"
 )
 
 
@@ -75,13 +72,17 @@ def settings(tmp_path: Path, mode: str = "pilot", **extra) -> Settings:
 class FakeSource:
     def __init__(self, *, tasks=None, pages=None, error_tasks=False, error_pages=False):
         self.tasks = tasks or []
-        self.pages = pages if pages is not None else [
-            MeetingPage(
-                page_uuid="page-1",
-                title="Собрание 22.12.2026",
-                content_markdown=PAGE_HTML,
-            )
-        ]
+        self.pages = (
+            pages
+            if pages is not None
+            else [
+                MeetingPage(
+                    page_uuid="page-1",
+                    title="Собрание 22.12.2026",
+                    content_markdown=PAGE_HTML,
+                )
+            ]
+        )
         self.error_tasks = error_tasks
         self.error_pages = error_pages
         self.page = self.pages[0] if self.pages else None
@@ -154,12 +155,8 @@ def make_pilot(
         repo.set_member_dm_ok(uid, True)
     clock = FakeClock(clock_now or msk(2026, 12, 22, 12, 0))
     api = FakeApi()
-    src = source or FakeSource(
-        tasks=[task("t1", "T-1", "Аня"), task("t2", "T-2", "Боря")]
-    )
-    p = YougilePilot(
-        repo, api, s, clock, source_factory=lambda: src, config=YouGileConfig()
-    )
+    src = source or FakeSource(tasks=[task("t1", "T-1", "Аня"), task("t2", "T-2", "Боря")])
+    p = YougilePilot(repo, api, s, clock, source_factory=lambda: src, config=YouGileConfig())
     return p, repo, api, clock, src, s
 
 
@@ -242,9 +239,7 @@ async def test_t03b_revoked_after_plan_not_delivered(tmp_path):
 async def test_t05_t06_callback_ownership_idempotency_and_comment(tmp_path):
     p, repo, api, clock, *_ = make_pilot(tmp_path)
     await p.tick(msk(2026, 12, 22, 12, 0))
-    poll = repo.conn.execute(
-        "SELECT * FROM yougile_polls WHERE tg_user_id=?", (U1,)
-    ).fetchone()
+    poll = repo.conn.execute("SELECT * FROM yougile_polls WHERE tg_user_id=?", (U1,)).fetchone()
     mid = poll["message_id"]
     tag = p._cycle_tag()
     # чужой пользователь без собственного опроса
@@ -270,9 +265,12 @@ async def test_t05_t06_callback_ownership_idempotency_and_comment(tmp_path):
     assert row["comment"] == comment
     # устаревшее сообщение
     await p.handle_callback("cq5", U1, U1, mid + 999, f"yg:s:{tag}:1:1:w", msk(2026, 12, 22, 12, 8))
-    assert repo.conn.execute(
-        "SELECT COUNT(*) n FROM yougile_answers WHERE tg_user_id=?", (U1,)
-    ).fetchone()["n"] == 1
+    assert (
+        repo.conn.execute(
+            "SELECT COUNT(*) n FROM yougile_answers WHERE tg_user_id=?", (U1,)
+        ).fetchone()["n"]
+        == 1
+    )
 
 
 # T07: напоминание только доставленным незавершённым, без дубля в тот же тик
@@ -285,8 +283,14 @@ async def test_t07_reminder_only_delivered_incomplete(tmp_path):
     assert len(api.messages(U1, "sendMessage")) == 1
     assert len(api.messages(U2, "sendMessage")) == 1
     # Аня ответила полностью на все свои, Боря нет
-    await p.handle_callback("c1", U1, U1, api.last(U1)["message_id"] if False else 1001,
-                            f"yg:s:{p._cycle_tag()}:0:1:d", msk(2026, 12, 22, 18, 1))
+    await p.handle_callback(
+        "c1",
+        U1,
+        U1,
+        api.last(U1)["message_id"] if False else 1001,
+        f"yg:s:{p._cycle_tag()}:0:1:d",
+        msk(2026, 12, 22, 18, 1),
+    )
     # ответ по второй задаче Ане (у неё t1 и общая t2)
     await p.tick(msk(2026, 12, 22, 18, 0, 10))
     assert len(api.messages(U1, "sendMessage")) == 1  # частичный ответ — напоминание позже
@@ -306,16 +310,34 @@ async def test_t08_deadline_and_frozen_summary(tmp_path):
         "SELECT message_id FROM yougile_polls WHERE tg_user_id=?", (U1,)
     ).fetchone()
     tag = p._cycle_tag()
-    await p.handle_callback("c1", U1, U1, poll["message_id"], f"yg:s:{tag}:0:1:d",
-                            datetime(2026, 12, 22, 21, 29, 59, tzinfo=MSK))
-    assert repo.conn.execute(
-        "SELECT COUNT(*) n FROM yougile_answers WHERE tg_user_id=?", (U1,)
-    ).fetchone()["n"] == 1
-    await p.handle_callback("c2", U1, U1, poll["message_id"], f"yg:s:{tag}:1:1:d",
-                            datetime(2026, 12, 22, 21, 30, 0, tzinfo=MSK))
-    assert repo.conn.execute(
-        "SELECT COUNT(*) n FROM yougile_answers WHERE tg_user_id=?", (U1,)
-    ).fetchone()["n"] == 1
+    await p.handle_callback(
+        "c1",
+        U1,
+        U1,
+        poll["message_id"],
+        f"yg:s:{tag}:0:1:d",
+        datetime(2026, 12, 22, 21, 29, 59, tzinfo=MSK),
+    )
+    assert (
+        repo.conn.execute(
+            "SELECT COUNT(*) n FROM yougile_answers WHERE tg_user_id=?", (U1,)
+        ).fetchone()["n"]
+        == 1
+    )
+    await p.handle_callback(
+        "c2",
+        U1,
+        U1,
+        poll["message_id"],
+        f"yg:s:{tag}:1:1:d",
+        datetime(2026, 12, 22, 21, 30, 0, tzinfo=MSK),
+    )
+    assert (
+        repo.conn.execute(
+            "SELECT COUNT(*) n FROM yougile_answers WHERE tg_user_id=?", (U1,)
+        ).fetchone()["n"]
+        == 1
+    )
     await p.tick(msk(2026, 12, 22, 21, 30))
     snap = p._cycle_row()["summary_snapshot"]
     assert snap
@@ -347,8 +369,9 @@ async def test_t09_summary_status_distinguishes_delivery_and_response(tmp_path):
         "SELECT message_id FROM yougile_polls WHERE tg_user_id=?", (U1,)
     ).fetchone()
     tag = p._cycle_tag()
-    await p.handle_callback("c1", U1, U1, poll["message_id"], f"yg:s:{tag}:0:1:w",
-                            msk(2026, 12, 22, 13, 0))
+    await p.handle_callback(
+        "c1", U1, U1, poll["message_id"], f"yg:s:{tag}:0:1:w", msk(2026, 12, 22, 13, 0)
+    )
     await p.tick(msk(2026, 12, 22, 21, 30))
     summary = json.loads(p._cycle_row()["summary_snapshot"])
     rs = summary["counters"]["rows_by_status"]
@@ -365,9 +388,14 @@ async def test_t10_restart_and_renderer_version_no_resend(tmp_path):
     await p.tick(msk(2026, 12, 22, 12, 0))
     n1 = len(api.messages(U1, "sendMessage"))
     # рестарт: новый экземпляр на том же Repo
-    p2 = YougilePilot(repo, api, p.settings, p.clock,
-                      source_factory=lambda: FakeSource(tasks=[task("t1", "T-1", "Аня")]),
-                      config=YouGileConfig())
+    p2 = YougilePilot(
+        repo,
+        api,
+        p.settings,
+        p.clock,
+        source_factory=lambda: FakeSource(tasks=[task("t1", "T-1", "Аня")]),
+        config=YouGileConfig(),
+    )
     await p2.tick(msk(2026, 12, 22, 12, 10))
     assert len(api.messages(U1, "sendMessage")) == n1 == 1
     # два претендента на один prepared ключ: ровно один получает claim
@@ -387,9 +415,12 @@ async def test_t11_crash_429_400_5xx_safety(tmp_path):
     with repo.tx() as c:
         c.execute("UPDATE yougile_delivery SET state='sending' WHERE action_key=?", (akey,))
     p._reconcile_unknown(msk(2026, 12, 22, 12, 1))
-    assert repo.conn.execute(
-        "SELECT state FROM yougile_delivery WHERE action_key=?", (akey,)
-    ).fetchone()["state"] == "delivery_unknown"
+    assert (
+        repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (akey,)
+        ).fetchone()["state"]
+        == "delivery_unknown"
+    )
     # 429 -> prepared с not_before, не более 3 попыток
     with repo.tx() as c:
         c.execute(
@@ -398,21 +429,36 @@ async def test_t11_crash_429_400_5xx_safety(tmp_path):
             (akey,),
         )
     assert p._claim_action(akey, msk(2026, 12, 22, 12, 2)) is True
-    assert p._retry_or_fail(akey, msk(2026, 12, 22, 12, 2),
-                            TelegramError(429, "retry_after 5"), p.bounds["deadline"]) == "retry"
+    assert (
+        p._retry_or_fail(
+            akey,
+            msk(2026, 12, 22, 12, 2),
+            TelegramError(429, "retry_after 5"),
+            p.bounds["deadline"],
+        )
+        == "retry"
+    )
     row = repo.conn.execute(
         "SELECT state, attempts, not_before FROM yougile_delivery WHERE action_key=?", (akey,)
     ).fetchone()
     assert row["state"] == "prepared" and row["attempts"] == 2 and row["not_before"]
     assert p._claim_action(akey, msk(2026, 12, 22, 12, 2)) is False  # not_before ещё не наступил
     # 400 -> окончательно not_delivered
-    assert p._retry_or_fail(akey, msk(2026, 12, 22, 12, 3),
-                            TelegramError(400, "bad request"), p.bounds["deadline"]) == "not_delivered"
+    assert (
+        p._retry_or_fail(
+            akey, msk(2026, 12, 22, 12, 3), TelegramError(400, "bad request"), p.bounds["deadline"]
+        )
+        == "not_delivered"
+    )
     # 500 -> delivery_unknown, без повтора
     with repo.tx() as c:
         c.execute("UPDATE yougile_delivery SET state='sending' WHERE action_key=?", (akey,))
-    assert p._retry_or_fail(akey, msk(2026, 12, 22, 12, 4),
-                            TelegramError(500, "internal"), p.bounds["deadline"]) == "delivery_unknown"
+    assert (
+        p._retry_or_fail(
+            akey, msk(2026, 12, 22, 12, 4), TelegramError(500, "internal"), p.bounds["deadline"]
+        )
+        == "delivery_unknown"
+    )
 
 
 # T12: ошибка источника не создаёт ложный пустой план и ложную сводку
@@ -477,9 +523,12 @@ async def test_t18_rich_rejected_and_unknown_no_fallback(tmp_path):
     ).fetchone()
     assert row["state"] == "delivery_unknown" and row["attempts"] == 1
     await p2.tick(msk(2026, 12, 23, 6, 1))
-    assert repo2.conn.execute(
-        "SELECT attempts FROM yougile_delivery WHERE kind='protocol'"
-    ).fetchone()["attempts"] == 1  # слепого повтора нет
+    assert (
+        repo2.conn.execute(
+            "SELECT attempts FROM yougile_delivery WHERE kind='protocol'"
+        ).fetchone()["attempts"]
+        == 1
+    )  # слепого повтора нет
 
 
 # T19: shadow/hold/legacy не отправляют; вне окна пилот не действует
@@ -507,9 +556,10 @@ async def test_t20_migration_preserves_old_data_and_is_idempotent(tmp_path):
     repo = Repo(connect(str(db)))
     assert repo.meta_get("k") == "v"
     # таблицы пилота существуют
-    names = {r["name"] for r in repo.conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'"
-    ).fetchall()}
+    names = {
+        r["name"]
+        for r in repo.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
     assert {"yougile_cycles", "yougile_polls", "yougile_answers", "yougile_delivery"} <= names
     # повторное подключение не ломает и не теряет данные
     repo2 = Repo(connect(str(db)))
@@ -530,13 +580,16 @@ async def test_t22_full_replay_with_restarts(tmp_path):
         "SELECT message_id FROM yougile_polls WHERE tg_user_id=?", (U1,)
     ).fetchone()
     tag = p._cycle_tag()
-    await p.handle_callback("c1", U1, U1, poll["message_id"], f"yg:s:{tag}:0:1:d",
-                            msk(2026, 12, 22, 12, 30))
+    await p.handle_callback(
+        "c1", U1, U1, poll["message_id"], f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 30)
+    )
     await p.handle_text(U1, U1, "Готово дословно", msk(2026, 12, 22, 12, 31))
     # рестарт перед 18:00
     p = YougilePilot(repo, api, s, clock, source_factory=lambda: src, config=YouGileConfig())
     await p.tick(msk(2026, 12, 22, 18, 0))
-    polls_u1 = [c for c in api.messages(U1, "sendMessage") if c.payload["text"].startswith("Открытые")]
+    polls_u1 = [
+        c for c in api.messages(U1, "sendMessage") if c.payload["text"].startswith("Открытые")
+    ]
     assert len(polls_u1) == 1  # Аня ответила на своё единственное
     assert len(api.messages(U1, "sendMessage")) == 2  # опрос + подтверждение комментария
     assert len(api.messages(U2, "sendMessage")) == 2  # Боря: опрос + напоминание

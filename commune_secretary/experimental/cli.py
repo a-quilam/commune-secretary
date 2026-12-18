@@ -35,8 +35,10 @@ from commune_secretary.meeting.rendering import (
 from commune_secretary.yougile.collector import MeetingCollector, event_to_snapshot
 from commune_secretary.yougile.config import SourceDiagnostics, YouGileConfig
 from commune_secretary.yougile.mcp_source import MCP_ENDPOINT_DEFAULT, MCPSource
+from commune_secretary.yougile.models import Task
 from commune_secretary.yougile.snapshot_source import SnapshotSource
 from commune_secretary.yougile.snapshots import SnapshotStore
+from commune_secretary.yougile.source import Result, normalize_task
 
 if TYPE_CHECKING:
     from commune_secretary.surveys.models import SurveyPlan
@@ -846,7 +848,10 @@ def _task_json_entry(t) -> dict:
         "completed": t.completed,
         "archived": getattr(t, "archived", None),
         "stickers": dict(t.stickers),
-        "assigned_user_ids": list(getattr(t, "assigned_user_ids", ()) or ()),
+        # стандартное поле assignedUserIds (ТЗ Q5 §B); в Task оно хранится как
+        # assignee_user_ids — писать по реальному имени атрибута, иначе
+        # нативные назначения молча терялись бы в снимке
+        "assignee_user_ids": list(getattr(t, "assignee_user_ids", ()) or ()),
         "url": getattr(t, "url", None),
     }
 
@@ -908,19 +913,102 @@ def _validate_out_path(outdir: Path, name: str) -> Path:
     return full
 
 
-def _read_tasks_snapshot_file(path: str) -> dict | None:
-    """Читает файл и распознаёт tasks-снимок по kind (ТЗ Q5 §B).
+TASKS_SNAPSHOT_KIND = "surveys_tasks_snapshot"
+# формат «настоящего» снимка (исходный снимок, ТЗ Q5 §10.3): сырые карточки YouGile
+RAW_TASKS_SNAPSHOT_SCHEMA = "horsec-yg-task-snapshot/1"
 
-    Возвращает dict снимка, если это surveys_tasks_snapshot, иначе None
-    (обычный meeting-снимок обрабатывается SnapshotSource).
+
+def _read_tasks_snapshot_file(path: str) -> dict | None:
+    """Читает файл и распознаёт tasks-снимок (ТЗ Q5 §B → §E).
+
+    Поддержаны оба формата:
+    * ``kind == "surveys_tasks_snapshot"`` — снимок ``capture-tasks``;
+    * ``schema == "horsec-yg-task-snapshot/1"`` — исходный снимок с сырыми
+      карточками YouGile (не перезаписывается).
+
+    Возвращает dict снимка либо None: файл не tasks-снимок (обычный
+    meeting-снимок обрабатывается ``SnapshotSource``).
     """
     try:
         head = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if isinstance(head, dict) and head.get("kind") == "surveys_tasks_snapshot":
+    if not isinstance(head, dict):
+        return None
+    if head.get("kind") == TASKS_SNAPSHOT_KIND or head.get("schema") == RAW_TASKS_SNAPSHOT_SCHEMA:
         return head
     return None
+
+
+def _task_from_tasks_snapshot(raw: dict) -> Task:
+    """Карточка из tasks-снимка ``capture-tasks`` (ТЗ Q5 §B → §E, replay без сети).
+
+    raw непустой: сам факт записи в снимок — свидетельство, что карточка
+    получена от источника (иначе пустой assignedUserIds читался бы как
+    «не получено» и все нативные назначения падали бы в SOURCE_INCOMPLETE).
+    """
+    return Task(
+        uuid=str(raw["uuid"]),
+        public_id=raw.get("public_id"),
+        title=raw.get("title"),
+        column_id=raw.get("column_id"),
+        completed=raw.get("completed"),
+        archived=raw.get("archived"),
+        assignee_user_ids=tuple(
+            (raw.get("assignee_user_ids") if "assignee_user_ids" in raw else raw.get("assigned_user_ids"))
+            or ()
+        ),
+        stickers=dict(raw.get("stickers") or {}),
+        url=raw.get("url"),
+        raw={"from_snapshot": True},
+    )
+
+
+class _TasksSnapshotSource:
+    """Источник задач поверх сохранённого tasks-снимка (ТЗ Q5 §B/§E).
+
+    Даёт только то, что записано в снимке; никакой сети и никакого fallback.
+    completeness/total/pages — из провенанса снимка. ``real_data`` — True
+    для снимков реального YouGile (закрытые права на артефакты).
+    """
+
+    def __init__(self, snapshot: dict):
+        self.snapshot = snapshot
+        raw_items = snapshot.get("tasks") or snapshot.get("items") or []
+        if snapshot.get("kind") == TASKS_SNAPSHOT_KIND:
+            self.source_kind = TASKS_SNAPSHOT_KIND
+            self.items = [_task_from_tasks_snapshot(r) for r in raw_items]
+        else:
+            self.source_kind = "raw_tasks_snapshot"
+            # тот же нормализатор, что и в живом источнике (ТЗ: адаптировать
+            # существующие алгоритмы, не заменять)
+            self.items = [normalize_task(dict(r), source_name="snapshot") for r in raw_items]
+        origin = snapshot.get("data_origin") or snapshot.get("origin")
+        self.real_data = origin in ("mcp", "real_yougile")
+        self.origin = "real_yougile" if self.real_data else self.source_kind
+
+    def list_open_tasks(self) -> Result:
+        return Result(
+            items=list(self.items),
+            complete=bool(self.snapshot.get("page_complete")),
+            total=self.snapshot.get("total") or self.snapshot.get("total_items"),
+            pages=int(self.snapshot.get("pages") or 0),
+            raw_pages=[],
+        )
+
+
+def _open_tasks_source(args: argparse.Namespace):
+    """Источник задач для plan-surveys/simulate-summary.
+
+    tasks-снимок (Q5 §B) распознаётся до ``_open_source``: это не
+    meeting-снимок, ``SnapshotSource.from_file`` его отклоняет. Ошибка
+    источника — код выхода, а не трейсбек.
+    """
+    snap_file = getattr(args, "snapshot", None)
+    tasks_snap = _read_tasks_snapshot_file(snap_file) if snap_file else None
+    if tasks_snap is not None:
+        return _TasksSnapshotSource(tasks_snap)
+    return _open_source(args)
 
 
 def cmd_capture_tasks(args: argparse.Namespace) -> int:
@@ -1094,7 +1182,11 @@ def _write_plan_artifacts(outdir: Path, plan: SurveyPlan, planner: SurveyPlanner
 
 def cmd_plan_surveys(args: argparse.Namespace) -> int:
     """План опросов из источника задач (ТЗ §27, Q5 §E–F)."""
-    src = _open_source(args)
+    try:
+        src = _open_tasks_source(args)
+    except Exception as e:  # noqa: BLE001 — ошибка источника = код выхода, не трейсбек
+        print(f"plan-surveys failed: {_safe_err(e)}")
+        return EXIT_SOURCE_ERROR
     if src is None:
         print("choose exactly one source: --mcp | --snapshot <file> | --synthetic")
         return EXIT_VALIDATION
@@ -1115,7 +1207,7 @@ def cmd_plan_surveys(args: argparse.Namespace) -> int:
             res = src.list_open_tasks()
         else:
             res = src.list_open_tasks()
-            origin = getattr(src, "source_kind", "synthetic")
+            origin = getattr(src, "origin", None) or getattr(src, "source_kind", "synthetic")
         tasks = list(res.items)
         stickers = list(src.list_stickers().items) if isinstance(src, MCPSource) else []
         plan, _sel = planner.build_plan(
@@ -1165,7 +1257,11 @@ def cmd_simulate_summary(args: argparse.Namespace) -> int:
     сети. Сценарий выбирается явно (--scenario), сухой прогон без
     моделирования доставки даёт все prepared и статус not_polled.
     """
-    src = _open_source(args)
+    try:
+        src = _open_tasks_source(args)
+    except Exception as e:  # noqa: BLE001 — ошибка источника = код выхода, не трейсбек
+        print(f"simulate-summary failed: {_safe_err(e)}")
+        return EXIT_SOURCE_ERROR
     if src is None:
         print("choose exactly one source: --mcp | --snapshot <file> | --synthetic")
         return EXIT_VALIDATION
@@ -1190,7 +1286,7 @@ def cmd_simulate_summary(args: argparse.Namespace) -> int:
             res = src.list_open_tasks()
         else:
             res = src.list_open_tasks()
-            origin = getattr(src, "source_kind", "synthetic")
+            origin = getattr(src, "origin", None) or getattr(src, "source_kind", "synthetic")
         tasks = list(res.items)
         plan, _sel = planner.build_plan(
             tasks,

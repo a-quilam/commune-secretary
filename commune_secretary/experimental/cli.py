@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import sys
@@ -577,6 +578,31 @@ def _model_json(out) -> dict:
     return conv(out.model)
 
 
+class NonFiniteJSONError(ValueError):
+    """JSON не по RFC 8259: NaN/±Infinity или литерал, переполнивший float (P1 Q6)."""
+
+
+def _reject_json_constant(value: str):
+    raise NonFiniteJSONError(f"non-finite JSON constant is not allowed: {value}")
+
+
+def _parse_finite_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise NonFiniteJSONError("JSON number out of finite range")
+    return result
+
+
+def _strict_json_loads(text: str):
+    """Строгий разбор JSON: отклоняет NaN/±Infinity и переполнение (RFC 8259)."""
+    return json.loads(text, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
+
+
+def _json_dumps(payload) -> str:
+    """Строгая сериализация артефактов: нечисловые float — ошибка до записи (P1 Q6)."""
+    return json.dumps(payload, ensure_ascii=False, indent=1, allow_nan=False)
+
+
 def _write(path: Path, content: str) -> None:
     """Атомарная запись с 0600 С МОМЕНТА СОЗДАНИЯ (ТЗ Q3 §D).
 
@@ -945,10 +971,12 @@ def _read_tasks_snapshot_file(path: str) -> dict | None:
       карточками YouGile (не перезаписывается).
 
     Возвращает dict снимка либо None: файл не tasks-снимок (обычный
-    meeting-снимок обрабатывается ``SnapshotSource``).
+    meeting-снимок обрабатывается ``SnapshotSource``). Разбор строгий: при
+    NaN/±Infinity или переполнении float ``NonFiniteJSONError`` не глушится,
+    а доходит до границы ошибок CLI (P1 Q6).
     """
     try:
-        head = json.loads(Path(path).read_text(encoding="utf-8"))
+        head = _strict_json_loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(head, dict):
@@ -1119,7 +1147,7 @@ def cmd_capture_tasks(args: argparse.Namespace) -> int:
             # новая версия = новый файл; перезапись снимка запрещена (ТЗ Q5 §B)
             print(f"VALIDATION_ERROR: snapshot already exists: {path}")
             return EXIT_VALIDATION
-        _write(path, json.dumps(payload, ensure_ascii=False, indent=1))
+        _write(path, _json_dumps(payload))
         print(f"tasks captured: {tasks_count}; origin: {origin}")
         print(
             f"page_complete: {payload['page_complete']}; total: {payload['total']}; pages: {payload['pages']}"
@@ -1193,12 +1221,17 @@ def _write_plan_artifacts(outdir: Path, plan: SurveyPlan, planner: SurveyPlanner
 
     docs, _ready = planner.build_recipient_documents(plan)
     payload = _plan_payload(plan)
-    ddir = outdir / "drafts"
-    ddir.mkdir(parents=True, exist_ok=True)
-    written = []
     plan_body = {k: v for k, v in payload.items() if k != "checksum"}
     payload["checksum"] = content_sha256(plan_body)
-    _write(outdir / "plan.json", json.dumps(payload, ensure_ascii=False, indent=1))
+    # строгая сериализация до побочных записей (P1 Q6): невалидный payload
+    # не создаёт ни plan.json, ни пустого drafts/
+    serialized_plan = _json_dumps(payload)
+    ddir = outdir / "drafts"
+    if not ddir.exists():
+        ddir.mkdir(parents=True, exist_ok=True)
+        os.chmod(ddir, 0o700)
+    written = []
+    _write(outdir / "plan.json", serialized_plan)
     written.append(outdir / "plan.json")
     for name, text in docs.items():
         _write(ddir / name, text)
@@ -1210,6 +1243,9 @@ def cmd_plan_surveys(args: argparse.Namespace) -> int:
     """План опросов из источника задач (ТЗ §27, Q5 §E–F)."""
     try:
         src = _open_tasks_source(args)
+    except NonFiniteJSONError as e:
+        print(f"VALIDATION_ERROR: {_safe_err(e)}")
+        return EXIT_VALIDATION
     except Exception as e:  # noqa: BLE001 — ошибка источника = код выхода, не трейсбек
         print(f"plan-surveys failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
@@ -1259,6 +1295,9 @@ def cmd_plan_surveys(args: argparse.Namespace) -> int:
         print(f"selection rows: {len(plan.selection_rows)}; excluded: {len(plan.excluded)}")
         del written
         return EXIT_OK
+    except ValueError as e:
+        print(f"VALIDATION_ERROR: {_safe_err(e)}")
+        return EXIT_VALIDATION
     except Exception as e:  # noqa: BLE001
         print(f"plan-surveys failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
@@ -1285,6 +1324,9 @@ def cmd_simulate_summary(args: argparse.Namespace) -> int:
     """
     try:
         src = _open_tasks_source(args)
+    except NonFiniteJSONError as e:
+        print(f"VALIDATION_ERROR: {_safe_err(e)}")
+        return EXIT_VALIDATION
     except Exception as e:  # noqa: BLE001 — ошибка источника = код выхода, не трейсбек
         print(f"simulate-summary failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
@@ -1356,7 +1398,7 @@ def cmd_simulate_summary(args: argparse.Namespace) -> int:
             "diagnostics": plan.diagnostics,
         }
         path = outdir / "summary.json"
-        _write(path, json.dumps(payload, ensure_ascii=False, indent=1))
+        _write(path, _json_dumps(payload))
         print(f"scenario: {scenario}; recipients: {len(facts_by_recipient)}; artifacts: {outdir}")
         print(f"real_telegram_calls: 0; plan checksum: {plan_checksum[:12]}")
         return EXIT_OK

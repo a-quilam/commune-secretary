@@ -135,7 +135,7 @@ def test_limitations_block_has_no_internal_codes():
         page_uuid="p",
         title="Собрание 15.12.2026",
         content_markdown=(
-            "Ведущий собрания: Илья\nПрисутствуют: Влад\nНачало собрания: 21:00\n"
+            "Ведущий собрания: Ведущий А\nПрисутствуют: Участник Б\nНачало собрания: 21:00\n"
         ),
     )
     tasks = {
@@ -191,7 +191,7 @@ def test_empty_section_complete_source():
         page_uuid="p",
         title="Собрание 15.12.2026",
         content_markdown=(
-            "Ведущий собрания: Илья\nПрисутствуют: Влад\n"
+            "Ведущий собрания: Ведущий А\nПрисутствуют: Участник Б\n"
             "Начало собрания: 21:00\nКонец собрания: 23:00\n"
         ),
     )
@@ -400,7 +400,7 @@ def test_decision_line_with_html_tags_equivalent_in_rich():
             uuid="u1",
             public_id="RNDM-149",
             title="Бан марины",
-            description="<p>Забанили. Илья напишет.</p>",
+            description="<p>Забанили. Участник В напишет.</p>",
             column_id=COL_NEW_QUESTIONS,
             created_at=ts("2026-12-16T00:21:00+03:00"),
         ),
@@ -430,7 +430,7 @@ def test_decision_line_with_html_tags_equivalent_in_rich():
         )
     )
     assert out.model.questions[0].decision_kind.name == "CANDIDATE_CURRENT"
-    line = "Запись в карточке (датировка не подтверждена): <p>Забанили. Илья напишет.</p>"
+    line = "Запись в карточке (датировка не подтверждена): <p>Забанили. Участник В напишет.</p>"
     from commune_secretary.experimental.cli import _comparison_report, _flat_rich_text
 
     txt = render_strict_text(out.doc)

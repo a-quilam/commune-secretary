@@ -93,7 +93,7 @@ def test_status_stickers_are_not_decisions():
 
 # 7. две записи с одинаковой датой/текстом — разная провенанс, не склеиваются
 def test_same_date_text_records_have_distinct_provenance():
-    out = _extract("15.12 Ден дежурит\n15.12 Ден дежурит")
+    out = _extract("15.12 Участник Г дежурит\n15.12 Участник Г дежурит")
     assert len(out.decisions) == 2
     keys = {d.provenance_key for d in out.decisions}
     assert len(keys) == 2  # разные позиции записи — разные provenance

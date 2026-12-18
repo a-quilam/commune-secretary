@@ -123,6 +123,13 @@ class App:
         # единый набор отвеченных callback_query.id: контроллер и App не дублируют answer
         self.controller.answered_cqs = self._answered_cqs
         self.flow = SessionFlow(self.repo, self.clock, self.llm, self.api, self.settings)
+        self.yougile = None
+        if getattr(self.settings, "yougile_mode", "legacy") != "legacy":
+            from .yougile_pilot import YougilePilot
+
+            self.yougile = YougilePilot(
+                self.repo, self.api, self.settings, self.clock
+            )
 
     # ==== жизненный цикл ====
     async def recover(self) -> None:
@@ -245,10 +252,18 @@ class App:
             except Exception:
                 log.exception("доставка outbox (test_only) не удалась (повторится)")
             return
-        try:
-            await self.flow.tick(now)
-        except Exception:
-            log.exception("сбой запланированных переходов")
+        if self.yougile is not None and self.yougile.owns_scheduler(now):
+            # Режим пилота/тени/hold: legacy-планировщик этого цикла не
+            # формирует и не отправляет дублирующие задания.
+            try:
+                await self.yougile.tick(now)
+            except Exception:
+                log.exception("сбой пилота YouGile")
+        else:
+            try:
+                await self.flow.tick(now)
+            except Exception:
+                log.exception("сбой запланированных переходов")
         try:
             self._purge_old_sessions()
         except Exception:
@@ -736,6 +751,15 @@ class App:
                 with contextlib.suppress(Exception):
                     await self.api.delete_message(chat_id, user_msg_id)
             return
+        if (
+            self.yougile is not None
+            and text
+            and await self.yougile.handle_text(user_id, chat_id, text, self.clock.now())
+        ):
+            if user_msg_id is not None:
+                with contextlib.suppress(Exception):
+                    await self.api.delete_message(chat_id, user_msg_id)
+            return
         result = await self.controller.handle_text(
             user_id, chat_id, text, message_id=msg.get("message_id")
         )
@@ -765,6 +789,19 @@ class App:
             # на кнопке (answerCallbackQuery). Для устаревшего query это даёт
             # «query is too old» — _answer обрабатывает это штатно (info-лог).
             await self._answer(cq_id, "Уже обработано")
+            return
+        if self.yougile is not None and self.yougile.is_own_callback(data):
+            try:
+                await self.yougile.handle_callback(
+                    cq_id, user_id, chat_id, message_id, data, self.clock.now()
+                )
+            except Exception:
+                log.exception("сбой callback пилота YouGile")
+                with contextlib.suppress(Exception):
+                    self.repo.release_callback(cq_id)
+                await self._answer(cq_id, "Ошибка, попробуйте ещё раз")
+                return
+            self.repo.finish_callback(cq_id)
             return
         try:
             decode_cb(data)

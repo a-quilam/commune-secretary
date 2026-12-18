@@ -265,6 +265,68 @@ CREATE TABLE IF NOT EXISTS protocol_reports (
     document TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+-- YouGile 0.2.0 pilot: аддитивные таблицы с отдельным namespace `yougile_*`.
+-- Старые таблицы/колонки не изменяются; старый код совместим с ними.
+CREATE TABLE IF NOT EXISTS yougile_cycles (
+    cycle_date TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    plan_version INTEGER NOT NULL DEFAULT 1,
+    plan_json TEXT,
+    plan_checksum TEXT,
+    plan_frozen_at TEXT,
+    pre_snapshot_json TEXT,
+    pre_snapshot_at TEXT,
+    summary_snapshot TEXT,
+    summary_frozen_at TEXT,
+    protocol_text TEXT,
+    protocol_rich_json TEXT,
+    protocol_state TEXT NOT NULL DEFAULT '',
+    protocol_meta TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS yougile_polls (
+    cycle_date TEXT NOT NULL,
+    tg_user_id INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    items_json TEXT NOT NULL,
+    message_id INTEGER,
+    state TEXT NOT NULL DEFAULT 'prepared',
+    focus_idx INTEGER NOT NULL DEFAULT 0,
+    delivered_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (cycle_date, tg_user_id, version)
+);
+CREATE TABLE IF NOT EXISTS yougile_answers (
+    cycle_date TEXT NOT NULL,
+    plan_version INTEGER NOT NULL,
+    task_uuid TEXT NOT NULL,
+    tg_user_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    comment TEXT,
+    answered_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (cycle_date, plan_version, task_uuid, tg_user_id)
+);
+-- Единый журнал внешних действий: UNIQUE(action_key) + атомарный переход
+-- prepared -> sending. Ключ не содержит версию рендера/алгоритма.
+CREATE TABLE IF NOT EXISTS yougile_delivery (
+    action_key TEXT PRIMARY KEY,
+    cycle_date TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    tg_user_id INTEGER,
+    state TEXT NOT NULL DEFAULT 'prepared',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    not_before TEXT,
+    message_id INTEGER,
+    last_error TEXT,
+    payload_hash TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    sent_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_yougile_delivery_cycle ON yougile_delivery (cycle_date, kind, state);
 """
 
 

@@ -1,0 +1,1563 @@
+"""Пилот ГорСек 0.2.0 на YouGile: оркестрация A/B на существующем ядре.
+
+Контур A — протокол нового собрания (реальный read-only MCP-источник,
+MeetingBuilder + Rich-рендерер). Контур B — персональные опросы, напоминания
+и сводка (SurveyPlanner, identity/delivery gate, существующий BotApi).
+Все границы времени — Europe/Moscow через инжектируемый Clock.
+
+Сетевой код Telegram живёт в tg/api.py; YouGile — в yougile/mcp_source.py.
+Здесь только вызовы этих адаптеров и долговечные переходы состояния.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import logging
+import os
+from collections.abc import Callable
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .storage import Repo
+
+log = logging.getLogger(__name__)
+
+MSK = ZoneInfo("Europe/Moscow")
+PILOT_DATE_DEFAULT = date(2026, 12, 22)
+
+STATUS_LABELS = {
+    "done": "Готово",
+    "in_progress": "В работе",
+    "postponed": "Отложено",
+    "blocked": "Есть препятствие",
+}
+CB_STATUS = {"d": "done", "w": "in_progress", "o": "postponed", "b": "blocked"}
+STATUS_CB = {v: k for k, v in CB_STATUS.items()}
+STATUS_ORDER = ("d", "w", "o", "b")
+
+
+class PilotModeError(ValueError):
+    pass
+
+
+def cycle_bounds(meeting_date: date) -> dict[str, datetime]:
+    """Нормативные границы цикла (ТЗ §4), всегда Europe/Moscow."""
+    if meeting_date.weekday() != 1:
+        raise ValueError("meeting_date must be Tuesday")
+    wed = meeting_date + timedelta(days=1)
+    return {
+        "day_start": datetime.combine(meeting_date, time(0, 0), MSK),
+        "survey": datetime.combine(meeting_date, time(12, 0), MSK),
+        "reminder": datetime.combine(meeting_date, time(18, 0), MSK),
+        "deadline": datetime.combine(meeting_date, time(21, 30), MSK),
+        "summary_until": datetime.combine(wed, time(0, 0), MSK),
+        "protocol": datetime.combine(wed, time(6, 0), MSK),
+        "protocol_retry_until": datetime.combine(wed, time(12, 0), MSK),
+    }
+
+
+def action_key(kind: str, meeting_date: date, target: str) -> str:
+    """Стабильный ключ внешнего действия: без версии алгоритма/рендера."""
+    return f"yougile:{meeting_date.isoformat()}:{kind}:{target}"
+
+
+def _py_iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat()
+
+
+def _msk_iso(dt: datetime) -> str:
+    return dt.astimezone(MSK).isoformat()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _write_private(path: Path, content: str) -> None:
+    """Атомарная запись приватного артефакта (файл 0600, каталог 0700)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(path.parent, 0o700)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
+
+
+class _SimpleMember:
+    """Строгий вид записи реестра для Q5 IdentityResolver."""
+
+    def __init__(self, row: Any):
+        self.tg_user_id = row["tg_user_id"]
+        self.display_name = row["display_name"]
+        try:
+            variants = json.loads(row["name_variants"] or "[]")
+        except (TypeError, ValueError):
+            variants = []
+        self.all_names = [v for v in variants if isinstance(v, str) and v.strip()]
+        self.membership_state = row["membership_state"]
+        # can_dm=1 — подтверждённая доставка; 0/иное — свидетельства нет (None).
+        self.can_dm = True if bool(row["can_dm"]) else None
+
+
+class _PollMember:
+    """Текущая проверка допуска перед фактической доставкой (ТЗ §7)."""
+
+    def __init__(self, row: Any):
+        from .domain import MembershipState
+
+        self.tg_user_id = row["tg_user_id"]
+        raw = row["membership_state"]
+        try:
+            self.membership_state = MembershipState(str(raw))
+        except ValueError:
+            self.membership_state = None
+        self.can_dm = True if bool(row["can_dm"]) else None
+
+
+class YougilePilot:
+    """Долговечный оркестратор пилота. Один экземпляр на процесс."""
+
+    def __init__(
+        self,
+        repo: Repo,
+        api: Any,
+        settings: Any,
+        clock: Any,
+        *,
+        source_factory: Callable[[], Any] | None = None,
+        config: Any | None = None,
+    ):
+        self.repo = repo
+        self.api = api
+        self.settings = settings
+        self.clock = clock
+        self.mode = getattr(settings, "yougile_mode", "legacy")
+        self.pilot_date = date.fromisoformat(
+            getattr(settings, "yougile_pilot_date", "2026-12-22")
+        )
+        self.bounds = cycle_bounds(self.pilot_date)
+        self.artifacts_dir = Path(getattr(settings, "yougile_artifacts_dir", "data/yougile"))
+        self.source_factory = source_factory
+        self.config = config
+        self._source: Any | None = None
+        if self.config is None:
+            from .yougile.config import YouGileConfig
+
+            self.config = YouGileConfig()
+
+    # ==== окно ответственности ====
+    def in_window(self, now: datetime) -> bool:
+        """Пилот отвечает за цикл с 00:00 вторника до конца окна протокола."""
+        local = now.astimezone(MSK)
+        return self.bounds["day_start"] <= local <= self.bounds["protocol_retry_until"]
+
+    def owns_scheduler(self, now: datetime) -> bool:
+        """В не-legacy режиме legacy-планировщик не должен слать дубли.
+
+        Подавление длится от 00:00 вторника пилота до 22:00 следующего
+        вторника: так legacy не создаёт запоздавшую сессию пропущенного
+        цикла и не дублирует его, а со следующего штатного старта (вт 22:00)
+        продолжает обычную работу.
+        """
+        if self.mode == "legacy":
+            return False
+        local = now.astimezone(MSK)
+        resume = self.bounds["day_start"] + timedelta(days=7, hours=22)
+        return local < resume
+
+    def cycle_date_str(self) -> str:
+        return self.pilot_date.isoformat()
+
+    def _art_dir(self) -> Path:
+        return self.artifacts_dir / f"cycle-{self.pilot_date.isoformat()}"
+
+    # ==== источник ====
+    def _open_source(self) -> Any:
+        if self._source is not None:
+            return self._source
+        if self.source_factory is not None:
+            self._source = self.source_factory()
+        else:
+            from .yougile.mcp_source import MCPSource
+
+            src = MCPSource.from_env()
+            src.initialize()
+            self._source = src
+        return self._source
+
+    def reset_source(self) -> None:
+        self._source = None
+
+    # ==== БД: цикл ====
+    def _cycle_row(self) -> Any | None:
+        return self.repo.conn.execute(
+            "SELECT * FROM yougile_cycles WHERE cycle_date=?", (self.cycle_date_str(),)
+        ).fetchone()
+
+    def _ensure_cycle(self, now: datetime) -> Any:
+        d = self.cycle_date_str()
+        with self.repo.tx() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO yougile_cycles(cycle_date, mode, created_at, updated_at)"
+                " VALUES(?,?,?,?)",
+                (d, self.mode, _py_iso(now), _py_iso(now)),
+            )
+        return self._cycle_row()
+
+    def _update_cycle(self, now: datetime, **fields: Any) -> None:
+        if not fields:
+            return
+        fields["updated_at"] = _py_iso(now)
+        keys = ", ".join(f"{k}=?" for k in fields)
+        vals = list(fields.values()) + [self.cycle_date_str()]
+        with self.repo.tx() as c:
+            c.execute(f"UPDATE yougile_cycles SET {keys} WHERE cycle_date=?", vals)
+
+    # ==== планирование ====
+    def _roster(self) -> list[_SimpleMember]:
+        rows = self.repo.conn.execute("SELECT * FROM members ORDER BY tg_user_id").fetchall()
+        return [_SimpleMember(r) for r in rows]
+
+    def _user_map(self) -> dict[str, int]:
+        path = getattr(self.settings, "yougile_user_map", None)
+        if not path:
+            return {}
+        p = Path(path)
+        if not p.exists():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(k): v
+            for k, v in data.items()
+            if isinstance(v, int) and not isinstance(v, bool)
+        }
+
+    def _build_plan(self, now: datetime) -> tuple[Any, dict]:
+        from .surveys.identity import IdentityResolver
+        from .surveys.planning import SurveyPlanner, ready_groups
+        from .yougile.snapshots import content_sha256
+
+        src = self._open_source()
+        res = src.list_open_tasks()
+        tasks = list(res.items)
+        stickers = []
+        with contextlib.suppress(Exception):
+            stickers = list(src.list_stickers().items)
+        roster = self._roster()
+        resolver = IdentityResolver(roster, yougile_user_map=self._user_map())
+        planner = SurveyPlanner(resolver=resolver, config=self.config)
+        cycle_id = f"c-{self.cycle_date_str()}"
+        plan, _sel = planner.build_plan(
+            tasks,
+            cycle_id=cycle_id,
+            meeting_date=self.cycle_date_str(),
+            collected_at=_py_iso(now),
+            roster_version=f"repo-members:{len(roster)}",
+            snapshot_checksum=self._tasks_checksum(tasks, stickers),
+            page_complete=bool(res.complete),
+        )
+        plan.dry_run = self.mode == "shadow"
+        plan.actual_delivery = False
+        ready, conflicts = ready_groups(plan)
+        for cf in conflicts:
+            plan.diagnostics.append(cf)
+        payload = self._plan_payload(plan, ready, now)
+        payload["checksum"] = content_sha256(
+            {k: v for k, v in payload.items() if k != "checksum"}
+        )
+        return plan, payload
+
+    @staticmethod
+    def _tasks_checksum(tasks: list, stickers: list) -> str:
+        body = {
+            "tasks": sorted(
+                (
+                    {
+                        "uuid": t.uuid,
+                        "public_id": t.public_id,
+                        "title": t.title,
+                        "column": t.column_id,
+                        "completed": t.completed,
+                        "archived": t.archived,
+                        "assignee_user_ids": list(t.assignee_user_ids),
+                        "stickers": dict(sorted(t.stickers.items())),
+                    }
+                    for t in tasks
+                ),
+                key=lambda x: x["uuid"],
+            ),
+            "stickers": sorted(
+                ({"uuid": s.uuid, "title": s.title} for s in stickers), key=lambda x: x["uuid"]
+            ),
+        }
+        return _sha256_text(json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False))
+
+    def _plan_payload(self, plan: Any, ready: dict[int, list], now: datetime) -> dict:
+        items = []
+        for it in plan.items:
+            items.append(
+                {
+                    "task_uuid": it.task_uuid,
+                    "public_id": it.public_id,
+                    "title": it.title,
+                    "url": it.url,
+                    "column_title": it.column_title,
+                    "assignees": [
+                        {
+                            "raw_name": p.raw_name,
+                            "member_tg_id": p.member_tg_id,
+                            "member_display_name": p.member_display_name,
+                            "status": p.status.value,
+                        }
+                        for p in it.assignees
+                    ],
+                    "assignments": [
+                        {
+                            "tg_user_id": a.tg_user_id,
+                            "identity_status": a.identity_status,
+                            "admitted": a.admitted,
+                            "can_dm": a.can_dm,
+                            "delivery_eligible": a.delivery_eligible,
+                            "excluded_reason": a.excluded_reason,
+                            "source_kind": a.source_kind,
+                        }
+                        for a in it.assignments
+                    ],
+                    "merge_code": it.merge_code,
+                    "selection_code": it.selection_code,
+                }
+            )
+        # счётчики без приватных идентификаторов
+        passed, failed = 0, {}
+        for it in plan.items:
+            if any(a.delivery_eligible for a in it.assignments):
+                passed += 1
+            codes = {it.merge_code or ""}
+            for a in it.assignments:
+                if a.excluded_reason:
+                    codes.add(a.excluded_reason)
+            for code in codes:
+                if code in ("CONFLICTING_ASSIGNMENT", "ASSIGNMENT_SOURCE_INCOMPLETE"):
+                    failed["conflicts"] = failed.get("conflicts", 0) + 1
+                    break
+            else:
+                if it.merge_code == "UNASSIGNED":
+                    failed["unassigned"] = failed.get("unassigned", 0) + 1
+                elif any(
+                    a.excluded_reason in ("UNRESOLVED", "AMBIGUOUS")
+                    or a.identity_status in ("unresolved", "ambiguous")
+                    for a in it.assignments
+                ):
+                    failed["unrecognized"] = failed.get("unrecognized", 0) + 1
+        counters = {
+            "cards_considered": len(plan.selection_rows),
+            "tasks_selected": len(plan.items),
+            "assignments": sum(len(i.assignments) for i in plan.items),
+            "delivery_eligible_assignments": sum(
+                1 for i in plan.items for a in i.assignments if a.delivery_eligible
+            ),
+            "deliverable_tasks": passed,
+            "unrecognized": failed.get("unrecognized", 0),
+            "unassigned": failed.get("unassigned", 0),
+            "conflicts": failed.get("conflicts", 0),
+            "excluded_by_selector": len(plan.excluded),
+            "eligible_recipients": len(ready),
+            "polls_prepared": len(ready),
+        }
+        return {
+            "kind": "surveys_plan",
+            "cycle_id": plan.cycle_id,
+            "plan_version": plan.version,
+            "meeting_date": plan.meeting_date,
+            "status": plan.status,
+            "dry_run": plan.dry_run,
+            "actual_delivery": False,
+            "rules_version": plan.rules_version,
+            "snapshot_checksum": plan.snapshot_checksum,
+            "roster_version": plan.roster_version,
+            "collected_at": _py_iso(now),
+            "counters": counters,
+            "items": items,
+            "selection_rows": list(plan.selection_rows),
+            "excluded": list(plan.excluded),
+            "unmapped_report": list(plan.unmapped_report),
+            "diagnostics": list(plan.diagnostics),
+            "ready_recipients": [
+                {
+                    "tg_user_id": tid,
+                    "items": [
+                        {
+                            "task_uuid": it.task_uuid,
+                            "public_id": it.public_id,
+                            "title": it.title,
+                            "url": it.url,
+                            "column_title": it.column_title,
+                        }
+                        for it in its
+                    ],
+                }
+                for tid, its in sorted(ready.items())
+            ],
+        }
+
+    async def _freeze_plan(self, now: datetime) -> None:
+        row = self._cycle_row()
+        if row is None or row["plan_json"]:
+            return
+        try:
+            _plan, payload = self._build_plan(now)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("yougile plan: источник недоступен: %s", type(exc).__name__)
+            self._update_cycle(now, protocol_meta=json.dumps({"plan_error": type(exc).__name__}))
+            return
+        serialized = json.dumps(payload, ensure_ascii=False, indent=1, allow_nan=False)
+        _write_private(self._art_dir() / "plan.json", serialized)
+        ready = payload["ready_recipients"]
+        with self.repo.tx() as c:
+            cur = c.execute(
+                "UPDATE yougile_cycles SET plan_json=?, plan_checksum=?, plan_frozen_at=?,"
+                " plan_version=1, updated_at=? WHERE cycle_date=? AND plan_json IS NULL",
+                (
+                    serialized,
+                    payload["checksum"],
+                    _py_iso(now),
+                    _py_iso(now),
+                    self.cycle_date_str(),
+                ),
+            )
+            if cur.rowcount != 1:
+                return
+            for rec in ready:
+                tid = int(rec["tg_user_id"])
+                items_json = json.dumps(rec["items"], ensure_ascii=False, allow_nan=False)
+                c.execute(
+                    "INSERT OR IGNORE INTO yougile_polls"
+                    "(cycle_date, tg_user_id, version, items_json, state, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (
+                        self.cycle_date_str(),
+                        tid,
+                        1,
+                        items_json,
+                        "prepared",
+                        _py_iso(now),
+                        _py_iso(now),
+                    ),
+                )
+                if self.mode == "pilot":
+                    akey = action_key("survey", self.pilot_date, str(tid))
+                    c.execute(
+                        "INSERT OR IGNORE INTO yougile_delivery"
+                        "(action_key, cycle_date, kind, tg_user_id, state, payload_hash,"
+                        " created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (
+                            akey,
+                            self.cycle_date_str(),
+                            "survey",
+                            tid,
+                            "prepared",
+                            _sha256_text(items_json),
+                            _py_iso(now),
+                            _py_iso(now),
+                        ),
+                    )
+        self.repo.log(
+            "yougile_plan_frozen",
+            f"cycle={self.cycle_date_str()} items={payload['counters']['tasks_selected']}"
+            f" eligible={payload['counters']['eligible_recipients']}",
+        )
+
+    # ==== журнал действий ====
+    def _reconcile_unknown(self, now: datetime) -> None:
+        """Падение в состоянии sending = неоднозначный исход, не повтор."""
+        with self.repo.tx() as c:
+            c.execute(
+                "UPDATE yougile_delivery SET state='delivery_unknown', last_error='crash_in_sending',"
+                " updated_at=? WHERE cycle_date=? AND state='sending'",
+                (_py_iso(now), self.cycle_date_str()),
+            )
+            c.execute(
+                "UPDATE yougile_polls SET state='delivery_unknown', updated_at=?"
+                " WHERE cycle_date=? AND state='sending'",
+                (_py_iso(now), self.cycle_date_str()),
+            )
+
+    def _claim_action(self, akey: str, now: datetime) -> bool:
+        """Атомарный prepared -> sending. True только у одного владельца."""
+        with self.repo.tx() as c:
+            row = c.execute(
+                "SELECT state, attempts, not_before FROM yougile_delivery WHERE action_key=?",
+                (akey,),
+            ).fetchone()
+            if row is None or row["state"] != "prepared":
+                return False
+            if row["not_before"] and datetime.fromisoformat(row["not_before"]) > now:
+                return False
+            cur = c.execute(
+                "UPDATE yougile_delivery SET state='sending', attempts=attempts+1, updated_at=?"
+                " WHERE action_key=? AND state='prepared'",
+                (_py_iso(now), akey),
+            )
+            return cur.rowcount == 1
+
+    def _finish_action(
+        self,
+        akey: str,
+        now: datetime,
+        *,
+        state: str,
+        message_id: int | None = None,
+        error: str | None = None,
+        not_before: datetime | None = None,
+        kind: str | None = None,
+        tg_user_id: int | None = None,
+    ) -> None:
+        with self.repo.tx() as c:
+            if message_id is not None:
+                c.execute(
+                    "UPDATE yougile_delivery SET state=?, message_id=?, last_error=?,"
+                    " sent_at=?, updated_at=? WHERE action_key=?",
+                    (
+                        state,
+                        message_id,
+                        error,
+                        _py_iso(now) if state == "delivered" else None,
+                        _py_iso(now),
+                        akey,
+                    ),
+                )
+            else:
+                c.execute(
+                    "UPDATE yougile_delivery SET state=?, last_error=?, not_before=?, updated_at=?"
+                    " WHERE action_key=?",
+                    (
+                        state,
+                        error,
+                        _py_iso(not_before) if not_before else None,
+                        _py_iso(now),
+                        akey,
+                    ),
+                )
+            if kind == "survey" and tg_user_id is not None:
+                c.execute(
+                    "UPDATE yougile_polls SET state=?, message_id=COALESCE(?, message_id),"
+                    " delivered_at=CASE WHEN ?='delivered' THEN ? ELSE delivered_at END,"
+                    " updated_at=? WHERE cycle_date=? AND tg_user_id=? AND version=1",
+                    (
+                        state,
+                        message_id,
+                        state,
+                        _py_iso(now),
+                        _py_iso(now),
+                        self.cycle_date_str(),
+                        tg_user_id,
+                    ),
+                )
+
+    def _retry_or_fail(
+        self, akey: str, now: datetime, exc: Exception, deadline: datetime | None
+    ) -> str:
+        status = int(getattr(exc, "status", 0) or 0)
+        desc = str(getattr(exc, "description", "") or type(exc).__name__)
+        desc_short = desc[:160]
+        if status == 429:
+            row = self.repo.conn.execute(
+                "SELECT attempts FROM yougile_delivery WHERE action_key=?", (akey,)
+            ).fetchone()
+            attempts = int(row["attempts"]) if row else 0
+            if attempts >= 3 or (deadline is not None and now >= deadline):
+                return "not_delivered"
+            delay = 30
+            with contextlib.suppress(Exception):
+                import re
+
+                m = re.search(r"retry_after[^0-9]*(\d+)", desc.lower())
+                if m:
+                    delay = max(5, min(int(m.group(1)), 300))
+            self._finish_action(
+                akey,
+                now,
+                state="prepared",
+                error=f"429:{desc_short}",
+                not_before=now + timedelta(seconds=delay),
+            )
+            return "retry"
+        if 400 <= status < 500:
+            self._finish_action(akey, now, state="not_delivered", error=f"{status}:{desc_short}")
+            return "not_delivered"
+        # таймаут, сеть, 5xx: исход неизвестен, слепой повтор запрещён
+        self._finish_action(
+            akey, now, state="delivery_unknown", error=f"{status}:{desc_short}"
+        )
+        return "delivery_unknown"
+
+    # ==== допуск и экран опроса ====
+    def _may_send(self, tg_id: int) -> bool:
+        from .domain import MembershipState
+        from .membership import is_admitted
+
+        row = self.repo.conn.execute(
+            "SELECT * FROM members WHERE tg_user_id=?", (tg_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        m = _PollMember(row)
+        admitted = is_admitted(m, getattr(self.settings, "admin_user_id", None))
+        return bool(admitted and m.membership_state is MembershipState.ACTIVE and m.can_dm is True)
+
+    @staticmethod
+    def _callback_cycle() -> str:
+        # ddmmyy (6 символов) — компактный namespace в пределах 64 байт
+        return "221226"
+
+    def _cycle_tag(self) -> str:
+        return self.pilot_date.strftime("%d%m%y")
+
+    def _poll_screen(self, items: list[dict], idx: int, answers: dict[str, dict]) -> tuple[str, dict]:
+        idx = max(0, min(idx, len(items) - 1))
+        it = items[idx]
+        pid = it.get("public_id") or it.get("task_uuid")
+        ans = answers.get(it["task_uuid"])
+        lines = [f"Открытые поручения: {len(items)}", ""]
+        lines.append(f"{idx + 1} из {len(items)}")
+        lines.append(it.get("title") or "Без названия")
+        lines.append(f"YouGile: {pid}")
+        lines.append(f"Состояние в YouGile: {it.get('column_title') or 'неизвестно'}")
+        if it.get("url"):
+            lines.append(f"Ссылка: {it['url']}")
+        else:
+            lines.append("Ссылка не подтверждена — показан публичный ID")
+        if ans:
+            lines.append("")
+            lines.append(f"Твой ответ: {STATUS_LABELS.get(ans['status'], ans['status'])}")
+            if ans.get("comment"):
+                lines.append(f"Комментарий: {ans['comment']}")
+        lines.append("")
+        lines.append(
+            "Отметь фактическое состояние кнопкой. Комментарий можно прислать "
+            "обычным текстом — он сохранится к этому поручению."
+        )
+        tag = self._cycle_tag()
+        st_buttons = [
+            {"text": STATUS_LABELS[CB_STATUS[c]], "callback_data": f"yg:s:{tag}:{idx}:1:{c}"}
+            for c in STATUS_ORDER
+        ]
+        rows = [st_buttons[:2], st_buttons[2:]]
+        nav = []
+        if idx > 0:
+            nav.append({"text": "◀ Назад", "callback_data": f"yg:n:{tag}:{idx - 1}:1"})
+        if idx + 1 < len(items):
+            nav.append({"text": "Вперёд ▶", "callback_data": f"yg:n:{tag}:{idx + 1}:1"})
+        if nav:
+            rows.append(nav)
+        text = "\n".join(lines)
+        if len(text) > 3900:
+            text = text[:3870] + "\n… (текст сокращён для отображения)"
+        return text, {"inline_keyboard": rows}
+
+    def _answers_for(self, tg_id: int, version: int = 1) -> dict[str, dict]:
+        rows = self.repo.conn.execute(
+            "SELECT task_uuid, status, comment FROM yougile_answers"
+            " WHERE cycle_date=? AND plan_version=? AND tg_user_id=?",
+            (self.cycle_date_str(), version, tg_id),
+        ).fetchall()
+        return {r["task_uuid"]: {"status": r["status"], "comment": r["comment"]} for r in rows}
+
+    async def _send_polls(self, now: datetime) -> list[int]:
+        sent: list[int] = []
+        rows = self.repo.conn.execute(
+            "SELECT * FROM yougile_polls WHERE cycle_date=? AND state='prepared'"
+            " ORDER BY tg_user_id",
+            (self.cycle_date_str(),),
+        ).fetchall()
+        for poll in rows:
+            tid = int(poll["tg_user_id"])
+            akey = action_key("survey", self.pilot_date, str(tid))
+            if not self._may_send(tid):
+                self._finish_action(
+                    akey, now, state="not_delivered", error="not_admitted_or_no_dm",
+                    kind="survey", tg_user_id=tid,
+                )
+                continue
+            if not self._claim_action(akey, now):
+                continue
+            items = json.loads(poll["items_json"])
+            text, kb = self._poll_screen(items, int(poll["focus_idx"] or 0), {})
+            try:
+                msg = await self.api.send_message(tid, text, reply_markup=kb)
+            except Exception as exc:
+                self._retry_or_fail(akey, now, exc, self.bounds["deadline"])
+                continue
+            self._finish_action(
+                akey, now, state="delivered", message_id=int(msg["message_id"]),
+                kind="survey", tg_user_id=tid,
+            )
+            sent.append(tid)
+        return sent
+
+    async def _send_reminders(self, now: datetime, just_sent: set[int]) -> None:
+        rows = self.repo.conn.execute(
+            "SELECT * FROM yougile_polls WHERE cycle_date=? AND state='delivered'"
+            " ORDER BY tg_user_id",
+            (self.cycle_date_str(),),
+        ).fetchall()
+        for poll in rows:
+            tid = int(poll["tg_user_id"])
+            if tid in just_sent:
+                continue
+            items = json.loads(poll["items_json"])
+            answers = self._answers_for(tid)
+            if all(it["task_uuid"] in answers for it in items):
+                continue  # полностью ответившим не напоминаем
+            if not self._may_send(tid):
+                continue  # потерял допуск — новых сообщений не шлём
+            akey = action_key("reminder", self.pilot_date, str(tid))
+            with self.repo.tx() as c:
+                c.execute(
+                    "INSERT OR IGNORE INTO yougile_delivery"
+                    "(action_key, cycle_date, kind, tg_user_id, state, payload_hash,"
+                    " created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        akey,
+                        self.cycle_date_str(),
+                        "reminder",
+                        tid,
+                        "prepared",
+                        _sha256_text(poll["items_json"]),
+                        _py_iso(now),
+                        _py_iso(now),
+                    ),
+                )
+            if not self._claim_action(akey, now):
+                continue
+            pending = len([it for it in items if it["task_uuid"] not in answers])
+            text = (
+                "Напоминание: опрос по поручениям к собранию ещё не завершён.\n"
+                f"Осталось отметить: {pending} из {len(items)}."
+            )
+            try:
+                msg = await self.api.send_message(tid, text)
+            except Exception as exc:
+                self._retry_or_fail(akey, now, exc, self.bounds["deadline"])
+                continue
+            self._finish_action(
+                akey, now, state="delivered", message_id=int(msg["message_id"])
+            )
+
+    # ==== входящие ответы ====
+    def is_own_callback(self, data: str) -> bool:
+        return isinstance(data, str) and data.startswith("yg:")
+
+    def _parse_cb(self, data: str) -> tuple[str, int, int, str | None] | None:
+        parts = data.split(":")
+        if len(parts) < 4 or parts[0] != "yg":
+            return None
+        kind = parts[1]
+        if parts[2] != self._cycle_tag():
+            return None
+        try:
+            if kind == "s":
+                if len(parts) != 6:
+                    return None
+                idx = int(parts[3])
+                ver = int(parts[4])
+                code = parts[5]
+                if code not in CB_STATUS:
+                    return None
+                return ("s", idx, ver, code)
+            if kind == "n":
+                if len(parts) != 5:
+                    return None
+                return ("n", int(parts[3]), int(parts[4]), None)
+        except ValueError:
+            return None
+        return None
+
+    async def handle_callback(
+        self,
+        cq_id: str | None,
+        user_id: int | None,
+        chat_id: int | None,
+        message_id: int | None,
+        data: str,
+        now: datetime | None = None,
+    ) -> None:
+        now = now or self.clock.now()
+        parsed = self._parse_cb(data)
+        if parsed is None:
+            await self._answer(cq_id, "Неизвестная кнопка")
+            return
+        if self.mode in ("legacy", "shadow"):
+            await self._answer(cq_id, "Кнопка недоступна")
+            return
+        if user_id is None or chat_id != user_id:
+            await self._answer(cq_id, "Нет доступа")
+            return
+        kind, idx, ver, code = parsed
+        poll = self.repo.conn.execute(
+            "SELECT * FROM yougile_polls WHERE cycle_date=? AND tg_user_id=? AND version=?",
+            (self.cycle_date_str(), user_id, ver),
+        ).fetchone()
+        if poll is None or poll["state"] != "delivered":
+            await self._answer(cq_id, "Опрос не найден")
+            return
+        if message_id is not None and poll["message_id"] not in (None, message_id):
+            await self._answer(cq_id, "Сообщение устарело")
+            return
+        if not self._may_send(int(user_id)):
+            await self._answer(cq_id, "Нет доступа")
+            return
+        items = json.loads(poll["items_json"])
+        if idx < 0 or idx >= len(items):
+            await self._answer(cq_id, "Неизвестная кнопка")
+            return
+        if kind == "n":
+            self._set_focus(int(user_id), ver, idx, now)
+            await self._answer(cq_id, None)
+            await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id)
+            return
+        # kind == "s": ответ разрешён строго до дедлайна
+        if not now < self.bounds["deadline"]:
+            await self._answer(cq_id, "Срок ответа истёк")
+            return
+        status = CB_STATUS[code]
+        task_uuid = items[idx]["task_uuid"]
+        existing = self.repo.conn.execute(
+            "SELECT status FROM yougile_answers WHERE cycle_date=? AND plan_version=?"
+            " AND task_uuid=? AND tg_user_id=?",
+            (self.cycle_date_str(), ver, task_uuid, user_id),
+        ).fetchone()
+        if existing is not None and existing["status"] == status:
+            self._set_focus(int(user_id), ver, idx, now)
+            await self._answer(cq_id, "Уже отмечено")
+            await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id)
+            return
+        with self.repo.tx() as c:
+            c.execute(
+                "INSERT INTO yougile_answers(cycle_date, plan_version, task_uuid, tg_user_id,"
+                " status, answered_at, updated_at) VALUES(?,?,?,?,?,?,?)"
+                " ON CONFLICT(cycle_date, plan_version, task_uuid, tg_user_id) DO UPDATE SET"
+                " status=excluded.status, updated_at=excluded.updated_at",
+                (
+                    self.cycle_date_str(),
+                    ver,
+                    task_uuid,
+                    int(user_id),
+                    status,
+                    _py_iso(now),
+                    _py_iso(now),
+                ),
+            )
+            c.execute(
+                "UPDATE yougile_polls SET focus_idx=?, updated_at=? WHERE cycle_date=?"
+                " AND tg_user_id=? AND version=?",
+                (idx, _py_iso(now), self.cycle_date_str(), int(user_id), ver),
+            )
+        self.repo.log(
+            "yougile_answer",
+            f"cycle={self.cycle_date_str()} task_index={idx} status={status}",
+        )
+        await self._answer(cq_id, STATUS_LABELS[status])
+        await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id)
+
+    def _set_focus(self, user_id: int, ver: int, idx: int, now: datetime) -> None:
+        with self.repo.tx() as c:
+            c.execute(
+                "UPDATE yougile_polls SET focus_idx=?, updated_at=? WHERE cycle_date=?"
+                " AND tg_user_id=? AND version=?",
+                (idx, _py_iso(now), self.cycle_date_str(), user_id, ver),
+            )
+
+    async def _refresh_poll_screen(
+        self, user_id: int, ver: int, idx: int, now: datetime, message_id: int | None
+    ) -> None:
+        poll = self.repo.conn.execute(
+            "SELECT * FROM yougile_polls WHERE cycle_date=? AND tg_user_id=? AND version=?",
+            (self.cycle_date_str(), user_id, ver),
+        ).fetchone()
+        if poll is None or poll["state"] != "delivered":
+            return
+        items = json.loads(poll["items_json"])
+        text, kb = self._poll_screen(items, idx, self._answers_for(user_id, ver))
+        mid = poll["message_id"] or message_id
+        if not mid:
+            return
+        try:
+            await self.api.edit_message_text(user_id, int(mid), text, reply_markup=kb)
+        except Exception as exc:  # noqa: BLE001
+            # ошибка редактирования не теряет сохранённый ответ
+            if "not modified" not in str(exc).lower():
+                log.info("yougile poll edit failed: %s", type(exc).__name__)
+
+    async def _answer(self, cq_id: str | None, text: str | None) -> None:
+        if not cq_id:
+            return
+        try:
+            await self.api.answer_callback_query(cq_id, text)
+        except Exception as exc:  # noqa: BLE001
+            log.info("yougile callback answer failed: %s", type(exc).__name__)
+
+    async def handle_text(
+        self, user_id: int | None, chat_id: int | None, text: str, now: datetime | None = None
+    ) -> bool:
+        """Комментарий обычным текстом к выбранному поручению. True — перехвачено."""
+        now = now or self.clock.now()
+        if self.mode not in ("pilot", "delivery_hold"):
+            return False
+        if user_id is None or chat_id != user_id or not text.strip():
+            return False
+        if now >= self.bounds["deadline"] or now < self.bounds["survey"]:
+            return False
+        poll = self.repo.conn.execute(
+            "SELECT * FROM yougile_polls WHERE cycle_date=? AND tg_user_id=? AND version=1"
+            " AND state='delivered'",
+            (self.cycle_date_str(), user_id),
+        ).fetchone()
+        if poll is None:
+            return False
+        if not self._may_send(int(user_id)):
+            return True
+        items = json.loads(poll["items_json"])
+        idx = int(poll["focus_idx"] or 0)
+        if idx < 0 or idx >= len(items):
+            return False
+        task_uuid = items[idx]["task_uuid"]
+        row = self.repo.conn.execute(
+            "SELECT status FROM yougile_answers WHERE cycle_date=? AND plan_version=1"
+            " AND task_uuid=? AND tg_user_id=?",
+            (self.cycle_date_str(), task_uuid, user_id),
+        ).fetchone()
+        if row is None:
+            with contextlib.suppress(Exception):
+                await self.api.send_message(
+                    user_id,
+                    "Сначала отметьте состояние поручения кнопкой — затем комментарий "
+                    "сохранится к этому поручению.",
+                )
+            return True
+        comment = text  # дословно, без LLM и нормализации
+        with self.repo.tx() as c:
+            c.execute(
+                "UPDATE yougile_answers SET comment=?, updated_at=? WHERE cycle_date=?"
+                " AND plan_version=1 AND task_uuid=? AND tg_user_id=?",
+                (comment, _py_iso(now), self.cycle_date_str(), task_uuid, int(user_id)),
+            )
+        with contextlib.suppress(Exception):
+            await self.api.send_message(user_id, "Комментарий сохранён к выбранному поручению.")
+        return True
+
+    # ==== снимок перед собранием ====
+    async def _capture_pre_snapshot(self, now: datetime) -> None:
+        row = self._cycle_row()
+        if row is None or row["pre_snapshot_json"]:
+            return
+        try:
+            src = self._open_source()
+            res = src.list_open_tasks()
+            payload = {
+                "captured_at": _py_iso(now),
+                "captured_msk": _msk_iso(now),
+                "complete": bool(res.complete),
+                "tasks": [
+                    {
+                        "task_uuid": t.uuid,
+                        "public_id": t.public_id,
+                        "title": t.title,
+                        "column_id": t.column_id,
+                    }
+                    for t in res.items
+                ],
+            }
+            text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+            _write_private(self._art_dir() / "pre-snapshot.json", text)
+            self._update_cycle(now, pre_snapshot_json=text, pre_snapshot_at=_py_iso(now))
+        except Exception as exc:  # noqa: BLE001
+            log.info("yougile pre-snapshot unavailable: %s", type(exc).__name__)
+
+    # ==== сводка ====
+    def _delivery_states(self) -> dict[int, str]:
+        rows = self.repo.conn.execute(
+            "SELECT tg_user_id, state FROM yougile_delivery WHERE cycle_date=? AND kind='survey'",
+            (self.cycle_date_str(),),
+        ).fetchall()
+        return {int(r["tg_user_id"]): r["state"] for r in rows}
+
+    def _build_summary(self, now: datetime, plan_payload: dict) -> dict:
+        """Замороженный снимок сводки по нормативным статусам Q6."""
+        from .surveys.models import AnswerState, SurveySummary
+
+        deliveries = self._delivery_states()
+        answers_rows = self.repo.conn.execute(
+            "SELECT * FROM yougile_answers WHERE cycle_date=? AND plan_version=1",
+            (self.cycle_date_str(),),
+        ).fetchall()
+        answers = {
+            (int(r["tg_user_id"]), r["task_uuid"]): r for r in answers_rows
+        }
+        rows: list[dict] = []
+        recipients: dict[int, dict] = {}
+        seen_recipients: set[int] = set()
+        tasks_public = []
+        for item in plan_payload["items"]:
+            eligible = [a for a in item["assignments"] if a["delivery_eligible"]]
+            if not eligible:
+                continue
+            pid = item.get("public_id") or item["task_uuid"]
+            tasks_public.append(pid)
+            for a in eligible:
+                tid = int(a["tg_user_id"])
+                seen_recipients.add(tid)
+                delivery = deliveries.get(tid, "prepared")
+                ans = answers.get((tid, item["task_uuid"]))
+                if delivery == "delivery_unknown":
+                    row_state = None
+                    status_code = "delivery_unknown"
+                elif delivery == "not_delivered":
+                    row_state = None
+                    status_code = "not_delivered"
+                elif delivery != "delivered":
+                    row_state = None
+                    status_code = "not_polled"
+                elif ans is None:
+                    row_state = AnswerState.NO_RESPONSE.value
+                    status_code = "no_response"
+                elif ans["status"] == "done":
+                    row_state = AnswerState.ANSWERED.value
+                    status_code = "answered"
+                else:
+                    row_state = AnswerState.PARTIALLY_ANSWERED.value
+                    status_code = "partially_answered"
+                # имя получателя только для текста сводки; в логах не используется
+                name = next(
+                    (
+                        p.get("member_display_name")
+                        for p in item["assignees"]
+                        if p.get("member_tg_id") == tid
+                    ),
+                    None,
+                ) or f"участник {len(seen_recipients)}"
+                row = {
+                    "task_uuid": item["task_uuid"],
+                    "public_id": item.get("public_id"),
+                    "title": item["title"],
+                    "assignee": name,
+                    "person_key": f"tg:{tid}",
+                    "delivery": delivery if delivery in ("delivered", "not_delivered", "delivery_unknown") else "prepared",
+                    "state": row_state,
+                    "status_code": status_code,
+                    "comment": (ans["comment"] if ans else None),
+                    "status_label": (
+                        STATUS_LABELS.get(ans["status"], ans["status"]) if ans else None
+                    ),
+                    "url": item.get("url"),
+                }
+                rows.append(row)
+                rec = recipients.setdefault(
+                    int(tid),
+                    {
+                        "name": name,
+                        "delivery": delivery,
+                        "answered": 0,
+                        "total": 0,
+                        "partial": 0,
+                    },
+                )
+                rec["total"] += 1
+                if ans is not None:
+                    if ans["status"] == "done":
+                        rec["answered"] += 1
+                    else:
+                        rec["partial"] += 1
+        # агрегат по получателю (частичный ответ отдельно от полного)
+        for rec in recipients.values():
+            if rec["delivery"] == "delivery_unknown":
+                rec["status"] = "delivery_unknown"
+            elif rec["delivery"] == "not_delivered":
+                rec["status"] = "not_delivered"
+            elif rec["delivery"] != "delivered":
+                rec["status"] = "not_polled"
+            elif rec["answered"] + rec["partial"] == 0:
+                rec["status"] = "no_response"
+            elif rec["answered"] == rec["total"]:
+                rec["status"] = "answered"
+            else:
+                rec["status"] = "partially_answered"
+        # используем существующую модель/рендерер там, где семантика совпадает
+        summary = SurveySummary(
+            cycle_id=f"c-{self.cycle_date_str()}",
+            meeting_date=self.cycle_date_str(),
+        )
+        for r in rows:
+            summary.rows.append(r)
+        summary.answered = list(dict.fromkeys(r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "answered"))
+        summary.partially = list(dict.fromkeys(r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "partially_answered"))
+        summary.no_response = list(dict.fromkeys(r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "no_response"))
+        summary.not_polled = list(dict.fromkeys(r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] in ("not_polled", "not_delivered", "delivery_unknown")))
+        counters = {
+            "tasks": len(tasks_public),
+            "assignments": len(rows),
+            "recipients": len(recipients),
+            "recipients_by_status": {
+                k: sum(1 for r in recipients.values() if r["status"] == k)
+                for k in (
+                    "answered",
+                    "partially_answered",
+                    "no_response",
+                    "not_polled",
+                    "not_delivered",
+                    "delivery_unknown",
+                )
+            },
+            "rows_by_status": {
+                k: sum(1 for r in rows if r["status_code"] == k)
+                for k in (
+                    "answered",
+                    "partially_answered",
+                    "no_response",
+                    "not_polled",
+                    "not_delivered",
+                    "delivery_unknown",
+                )
+            },
+        }
+        return {
+            "cycle_date": self.cycle_date_str(),
+            "frozen_at": _py_iso(now),
+            "frozen_at_msk": _msk_iso(now),
+            "plan_checksum": plan_payload.get("checksum"),
+            "counters": counters,
+            "rows": rows,
+            "recipients_private": [
+                {"tg_user_id": tid, **{k: v for k, v in rec.items()}}
+                for tid, rec in sorted(recipients.items())
+            ],
+        }
+
+    @staticmethod
+    def _render_summary(snapshot: dict) -> str:
+        lines = [
+            "Сводка по поручениям к собранию 22.12.2026",
+            "",
+        ]
+        c = snapshot["counters"]
+        labels = {
+            "answered": "ответили полностью",
+            "partially_answered": "ответили частично",
+            "no_response": "доставлено, без ответа",
+            "not_polled": "не опрошены",
+            "not_delivered": "не доставлено",
+            "delivery_unknown": "исход доставки неизвестен",
+        }
+        lines.append("Получатели:")
+        for key, label in labels.items():
+            n = c["recipients_by_status"].get(key, 0)
+            if n:
+                lines.append(f"— {label}: {n}")
+        if not c["recipients"]:
+            lines.append("— доставляемых получателей не было")
+        lines.append("")
+        seen: set[tuple] = set()
+        for row in snapshot["rows"]:
+            key = (row["task_uuid"], row["assignee"])
+            if key in seen:
+                continue
+            seen.add(key)
+            pid = row.get("public_id") or row["task_uuid"]
+            lines.append(f"{pid}: {row['title']}")
+            lines.append(f"Ответственный: {row['assignee']}")
+            if row["status_code"] == "delivery_unknown":
+                lines.append("Доставка: исход неизвестен")
+            elif row["status_code"] == "not_delivered":
+                lines.append("Доставка: не доставлено")
+            elif row["status_code"] == "not_polled":
+                lines.append("Доставка: не опрашивался")
+            elif row["status_code"] == "no_response":
+                lines.append("Ответ: нет ответа")
+            else:
+                lines.append(f"Ответ: {row['status_label']}")
+            if row.get("comment"):
+                lines.append(f"Комментарий: {row['comment']}")
+            lines.append("")
+        lines.append(
+            "Итог: это предварительная сводка по ответам, полученным строго до 21:30 МСК; "
+            "часть данных могла не войти из-за ограничений источника."
+        )
+        return "\n".join(lines).strip() + "\n"
+
+    async def _freeze_summary(self, now: datetime) -> None:
+        row = self._cycle_row()
+        if row is None or row["summary_snapshot"] or not row["plan_json"]:
+            return
+        plan_payload = json.loads(row["plan_json"])
+        snapshot = self._build_summary(now, plan_payload)
+        text = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+        _write_private(self._art_dir() / "summary.json", text)
+        render = self._render_summary(snapshot)
+        _write_private(self._art_dir() / "summary.txt", render)
+        with self.repo.tx() as c:
+            c.execute(
+                "UPDATE yougile_cycles SET summary_snapshot=?, summary_frozen_at=?, updated_at=?"
+                " WHERE cycle_date=? AND summary_snapshot IS NULL",
+                (text, _py_iso(now), _py_iso(now), self.cycle_date_str()),
+            )
+
+    async def _publish_summary(self, now: datetime) -> None:
+        row = self._cycle_row()
+        if row is None or not row["summary_snapshot"]:
+            return
+        chat_id = getattr(self.settings, "target_chat_id", None)
+        thread_id = getattr(self.settings, "target_thread_id", None)
+        if chat_id is None:
+            return
+        target = f"{chat_id}:{thread_id}"
+        akey = action_key("summary", self.pilot_date, target)
+        if self.mode != "pilot":
+            return
+        if now >= self.bounds["summary_until"]:
+            # запоздалая сводка после полуночи не публикуется автоматически
+            return
+        with self.repo.tx() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO yougile_delivery"
+                "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (
+                    akey,
+                    self.cycle_date_str(),
+                    "summary",
+                    "prepared",
+                    _sha256_text(row["summary_snapshot"]),
+                    _py_iso(now),
+                    _py_iso(now),
+                ),
+            )
+        if not self._claim_action(akey, now):
+            return
+        text = self._render_summary(json.loads(row["summary_snapshot"]))
+        try:
+            msg = await self.api.send_message(
+                int(chat_id), text, message_thread_id=thread_id
+            )
+        except Exception as exc:
+            self._retry_or_fail(akey, now, exc, self.bounds["summary_until"])
+            return
+        self._finish_action(
+            akey, now, state="delivered", message_id=int(msg["message_id"])
+        )
+
+    # ==== протокол ====
+    async def _build_protocol(self, now: datetime) -> tuple[str, dict, dict] | None:
+        """Снимок и протокол из read-only источника. None — ошибка/не найден."""
+        from .meeting.models import Completeness
+        from .meeting.protocol import BuildInput, MeetingBuilder
+        from .meeting.rendering import build_rich_message, render_strict_text
+        from .meeting.timeline import find_meeting_page
+
+        src = self._open_source()
+        pages_res = src.list_meeting_pages()
+        match = find_meeting_page(list(pages_res.items), self.cycle_date_str())
+        if match.page is None:
+            return None, {"code": match.ambiguity_code or "MEETING_PAGE_NOT_FOUND"}, {}
+        page = src.get_meeting_page(match.page.page_uuid)
+        board = src.get_board_events(self.config.tasks_board_uuid)
+        events = list(board.items)
+        tasks: dict[str, Any] = {}
+        histories: dict[str, list] = {}
+        seen: list[str] = []
+        for ev in events:
+            if ev.task_uuid and ev.task_uuid not in seen:
+                seen.append(ev.task_uuid)
+        for uid in seen:
+            with contextlib.suppress(Exception):
+                tasks[uid] = src.get_task(uid)
+            with contextlib.suppress(Exception):
+                histories[uid] = list(src.get_task_history(uid).items)
+        # предварительный снимок повестки как доказательство (не agenda_at_start,
+        # если время сбора не доказывает состояние до начала собрания)
+        snap_payload = {
+            "meeting_date": self.cycle_date_str(),
+            "captured_at": _py_iso(now),
+            "page_uuid": getattr(page, "page_uuid", None),
+            "page_title": getattr(page, "title", None),
+            "board_complete": bool(board.complete),
+            "events": len(events),
+            "tasks": len(tasks),
+        }
+        _write_private(
+            self._art_dir() / "protocol-snapshot.json",
+            json.dumps(snap_payload, ensure_ascii=False, allow_nan=False),
+        )
+        builder = MeetingBuilder(self.config)
+        out = builder.build(
+            BuildInput(
+                page=page,
+                meeting_date=self.cycle_date_str(),
+                board_events=events,
+                tasks=tasks,
+                task_histories=histories,
+                data_origin="real_yougile",
+                agenda_at_start={},
+                agenda_at_start_complete=False,
+                captured_at=None,
+                source_complete=bool(board.complete),
+                page_updated_at=getattr(page, "updated_at", None),
+            )
+        )
+        if out.model is None or out.doc is None:
+            codes = [e.get("code") for e in out.diagnostics.entries][:10]
+            return None, {"code": "PROTOCOL_BUILD_FAILED", "diagnostics": codes}, snap_payload
+        if out.completeness is Completeness.FAILED:
+            return None, {"code": "RECONSTRUCTION_FAILED"}, snap_payload
+        text = render_strict_text(out.doc)
+        rb = build_rich_message(out.doc)
+        meta = {
+            "completeness": out.completeness.value,
+            "source_complete": bool(out.model.source_complete),
+            "historical_version": out.model.historical_version,
+            "blocks": rb.blocks_count,
+            "chars": rb.chars,
+            "rich_exceeds_limits": rb.exceeds_limits,
+            "diagnostics": [e.get("code") for e in out.diagnostics.entries][:20],
+        }
+        _write_private(self._art_dir() / "protocol.txt", text)
+        _write_private(
+            self._art_dir() / "protocol.rich.json",
+            json.dumps(rb.rich_message, ensure_ascii=False, allow_nan=False),
+        )
+        _write_private(
+            self._art_dir() / "diagnostics.json",
+            json.dumps(meta, ensure_ascii=False, allow_nan=False),
+        )
+        return text, meta, rb.rich_message
+
+    async def _run_protocol(self, now: datetime) -> None:
+        row = self._cycle_row()
+        if row is None:
+            return
+        state = row["protocol_state"] or ""
+        if state in ("delivered", "delivery_unknown", "rich_rejected", "limit_exceeded"):
+            return
+        # уже есть готовый payload, но отправка не состоялась — пробуем отправить
+        if row["protocol_rich_json"] and state in ("ready", "sending"):
+            await self._send_protocol(now)
+            return
+        meta = {}
+        with contextlib.suppress(Exception):
+            meta = json.loads(row["protocol_meta"] or "{}")
+        attempts = int(meta.get("attempts", 0))
+        if attempts >= 6:
+            return
+        last = meta.get("last_attempt_at")
+        if last:
+            with contextlib.suppress(Exception):
+                if (now - datetime.fromisoformat(last)).total_seconds() < 300:
+                    return
+        meta["attempts"] = attempts + 1
+        meta["last_attempt_at"] = _py_iso(now)
+        try:
+            text, info, rich = await self._build_protocol(now)
+        except Exception as exc:  # noqa: BLE001
+            info = {"code": type(exc).__name__}
+            text, rich = None, {}
+        if text is None:
+            meta["last_error"] = info
+            self._update_cycle(now, protocol_state="retry", protocol_meta=json.dumps(meta))
+            self.repo.log(
+                "yougile_protocol_not_ready",
+                f"cycle={self.cycle_date_str()} code={info.get('code')}",
+            )
+            return
+        if info.get("rich_exceeds_limits"):
+            self._update_cycle(
+                now,
+                protocol_text=text,
+                protocol_rich_json=json.dumps(rich, ensure_ascii=False, allow_nan=False),
+                protocol_state="limit_exceeded",
+                protocol_meta=json.dumps({**meta, "info": info}),
+            )
+            return
+        if self.mode == "shadow":
+            self._update_cycle(
+                now,
+                protocol_text=text,
+                protocol_rich_json=json.dumps(rich, ensure_ascii=False, allow_nan=False),
+                protocol_state="shadow_ready",
+                protocol_meta=json.dumps({**meta, "info": info}),
+            )
+            return
+        self._update_cycle(
+            now,
+            protocol_text=text,
+            protocol_rich_json=json.dumps(rich, ensure_ascii=False, allow_nan=False),
+            protocol_state="ready",
+            protocol_meta=json.dumps({**meta, "info": info}),
+        )
+        if self.mode == "pilot":
+            await self._send_protocol(now)
+
+    async def _send_protocol(self, now: datetime) -> None:
+        row = self._cycle_row()
+        if row is None or not row["protocol_rich_json"]:
+            return
+        chat_id = getattr(self.settings, "target_chat_id", None)
+        thread_id = getattr(self.settings, "target_thread_id", None)
+        if chat_id is None:
+            return
+        target = f"{chat_id}:{thread_id}"
+        akey = action_key("protocol", self.pilot_date, target)
+        with self.repo.tx() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO yougile_delivery"
+                "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (
+                    akey,
+                    self.cycle_date_str(),
+                    "protocol",
+                    "prepared",
+                    _sha256_text(row["protocol_rich_json"]),
+                    _py_iso(now),
+                    _py_iso(now),
+                ),
+            )
+        if not self._claim_action(akey, now):
+            return
+        rich = json.loads(row["protocol_rich_json"])
+        try:
+            msg = await self.api.send_rich_message(
+                int(chat_id), rich, message_thread_id=thread_id
+            )
+        except Exception as exc:
+            outcome = self._retry_or_fail(akey, now, exc, self.bounds["protocol_retry_until"])
+            if outcome == "retry":
+                self._update_cycle(now, protocol_state="ready")
+            elif outcome == "delivery_unknown":
+                self._update_cycle(now, protocol_state="delivery_unknown")
+            else:
+                status = int(getattr(exc, "status", 0) or 0)
+                state = "rich_rejected" if 400 <= status < 500 and status != 429 else "not_delivered"
+                self._update_cycle(now, protocol_state=state)
+            return
+        self._finish_action(akey, now, state="delivered", message_id=int(msg["message_id"]))
+        self._update_cycle(now, protocol_state="delivered")
+        self.repo.log("yougile_protocol_delivered", f"cycle={self.cycle_date_str()}")
+
+    # ==== главный тик ====
+    async def tick(self, now: datetime | None = None) -> None:
+        now = now or self.clock.now()
+        if self.mode == "legacy":
+            return
+        if not self.in_window(now):
+            return
+        self._reconcile_unknown(now)
+        self._ensure_cycle(now)
+        # 1. план замораживается один раз в пределах вторника до дедлайна
+        if self.bounds["survey"] <= now < self.bounds["deadline"]:
+            await self._freeze_plan(now)
+        # 2. отправки/напоминания/сводка
+        if self.mode == "delivery_hold":
+            return
+        if self.mode in ("pilot", "shadow"):
+            if not (self._cycle_row() or {})["plan_json"] and self.mode == "shadow":
+                return
+            if self.mode == "pilot":
+                just_sent: set[int] = set()
+                if self.bounds["survey"] <= now < self.bounds["deadline"]:
+                    just_sent = set(await self._send_polls(now))
+                if self.bounds["reminder"] <= now < self.bounds["deadline"]:
+                    await self._send_reminders(now, just_sent)
+        if (
+            now >= self.bounds["deadline"]
+            and self._cycle_row()
+            and self._cycle_row()["plan_json"]
+        ):
+            if now < self.bounds["summary_until"]:
+                await self._freeze_summary(now)
+                if self.mode == "pilot":
+                    await self._publish_summary(now)
+                if not self._cycle_row()["pre_snapshot_json"]:
+                    await self._capture_pre_snapshot(now)
+            else:
+                # запоздалая автоматическая сводка после полуночи запрещена:
+                # только диагностика, без публикации
+                self.repo.log(
+                    "yougile_summary_missed",
+                    f"cycle={self.cycle_date_str()} reason=after_window",
+                )
+        # 3. протокол — не раньше среды 06:00, bounded retries до 12:00
+        if self.bounds["protocol"] <= now <= self.bounds["protocol_retry_until"]:
+            await self._run_protocol(now)
+
+    # ==== наблюдаемость ====
+    def status(self) -> dict:
+        """Безопасный агрегат без текстов ответов и приватных идентификаторов."""
+        row = self._cycle_row()
+        actions = self.repo.conn.execute(
+            "SELECT kind, state, COUNT(*) AS n FROM yougile_delivery WHERE cycle_date=?"
+            " GROUP BY kind, state ORDER BY kind, state",
+            (self.cycle_date_str(),),
+        ).fetchall()
+        out: dict[str, Any] = {
+            "mode": self.mode,
+            "pilot_date": self.cycle_date_str(),
+            "cycle_present": row is not None,
+            "actions": {f"{r['kind']}:{r['state']}": r["n"] for r in actions},
+        }
+        if row is not None:
+            out["plan_frozen"] = bool(row["plan_json"])
+            out["summary_frozen"] = bool(row["summary_snapshot"])
+            out["protocol_state"] = row["protocol_state"] or ""
+            if row["plan_json"]:
+                with contextlib.suppress(Exception):
+                    out["counters"] = json.loads(row["plan_json"]).get("counters", {})
+            if row["summary_snapshot"]:
+                with contextlib.suppress(Exception):
+                    out["summary_counters"] = json.loads(row["summary_snapshot"]).get(
+                        "counters", {}
+                    )
+        return out
+
+
+def _status_cli() -> None:
+    """Короткая read-only сводка состояния пилота (без секретов и текстов)."""
+    import argparse
+    import sqlite3
+    from pathlib import Path as _Path
+
+    from .clock import SystemClock
+    from .config import Settings
+
+    ap = argparse.ArgumentParser(description="YouGile pilot read-only status")
+    ap.add_argument("--status", action="store_true", required=True)
+    ap.add_argument("--db", default=None)
+    args = ap.parse_args()
+    s = Settings.from_env()
+    db = args.db or s.db_path
+    conn = sqlite3.connect(f"file:{_Path(db).resolve()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    p = YougilePilot(Repo(conn), None, s, SystemClock())
+    print(json.dumps(p.status(), ensure_ascii=False, sort_keys=True))
+
+
+if __name__ == "__main__":
+    _status_cli()

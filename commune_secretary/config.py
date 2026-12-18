@@ -85,6 +85,14 @@ class Settings:
     # регистрации новичков (admin_gate). Пустые значения — админ-функции отключены.
     admin_user_id: int | None = None
     require_admin_approval: bool = False
+    # YouGile 0.2.0 pilot: legacy | shadow | pilot | delivery_hold.
+    # legacy — неизменный прежний путь; shadow — артефакты без отправки;
+    # pilot — побочные эффекты только для yougile_pilot_date;
+    # delivery_hold — запрет новых внешних отправок, приём ответов сохранён.
+    yougile_mode: str = "legacy"
+    yougile_pilot_date: str = "2026-12-22"
+    yougile_artifacts_dir: str = "data/yougile"
+    yougile_user_map: str | None = None
 
     @property
     def test_mode_enabled(self) -> bool:
@@ -110,6 +118,23 @@ class Settings:
         use_rich = (e.get("SECRETARY_USE_RICH") or "auto").strip().lower()
         if use_rich not in ("auto", "on", "off"):
             raise ConfigError(f"SECRETARY_USE_RICH={use_rich!r}: допустимо auto|on|off")
+        yougile_mode = (e.get("SECRETARY_YOUGILE_MODE") or "legacy").strip().lower()
+        if yougile_mode not in ("legacy", "shadow", "pilot", "delivery_hold"):
+            raise ConfigError(
+                f"SECRETARY_YOUGILE_MODE={yougile_mode!r}: "
+                "допустимо legacy|shadow|pilot|delivery_hold"
+            )
+        pilot_date = (e.get("SECRETARY_YOUGILE_PILOT_DATE") or "2026-12-22").strip()
+        try:
+            from datetime import date as _date
+
+            _d = _date.fromisoformat(pilot_date)
+            if _d.weekday() != 1:
+                raise ValueError
+        except ValueError:
+            raise ConfigError(
+                f"SECRETARY_YOUGILE_PILOT_DATE={pilot_date!r}: ожидается вторник YYYY-MM-DD"
+            ) from None
         return cls(
             bot_token=e.get("SECRETARY_BOT_TOKEN") or None,
             target_chat_id=_to_int(e, "SECRETARY_TARGET_CHAT_ID"),
@@ -132,6 +157,10 @@ class Settings:
             admin_user_id=_to_int(e, "SECRETARY_ADMIN_USER_ID"),
             require_admin_approval=(e.get("SECRETARY_REQUIRE_ADMIN_APPROVAL") or "").strip().lower()
             == "yes",
+            yougile_mode=yougile_mode,
+            yougile_pilot_date=pilot_date,
+            yougile_artifacts_dir=e.get("SECRETARY_YOUGILE_ARTIFACTS_DIR") or "data/yougile",
+            yougile_user_map=e.get("SECRETARY_YOUGILE_USER_MAP") or None,
         )
 
     @property

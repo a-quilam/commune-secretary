@@ -1018,12 +1018,29 @@ class YougilePilot:
         recipients: dict[int, dict] = {}
         seen_recipients: set[int] = set()
         tasks_public = []
+        no_address = 0
         for item in plan_payload["items"]:
             eligible = [a for a in item["assignments"] if a["delivery_eligible"]]
-            if not eligible:
-                continue
             pid = item.get("public_id") or item["task_uuid"]
             tasks_public.append(pid)
+            if not eligible:
+                no_address += 1
+                rows.append(
+                    {
+                        "task_uuid": item["task_uuid"],
+                        "public_id": item.get("public_id"),
+                        "title": item["title"],
+                        "assignee": "не определён (опрос не отправлялся)",
+                        "person_key": None,
+                        "delivery": "prepared",
+                        "state": None,
+                        "status_code": "not_polled",
+                        "comment": None,
+                        "status_label": None,
+                        "url": item.get("url"),
+                    }
+                )
+                continue
             for a in eligible:
                 tid = int(a["tg_user_id"])
                 seen_recipients.add(tid)
@@ -1115,7 +1132,8 @@ class YougilePilot:
         summary.not_polled = list(dict.fromkeys(r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] in ("not_polled", "not_delivered", "delivery_unknown")))
         counters = {
             "tasks": len(tasks_public),
-            "assignments": len(rows),
+            "assignments": sum(1 for r in rows if r["person_key"] is not None),
+            "tasks_without_address": no_address,
             "recipients": len(recipients),
             "recipients_by_status": {
                 k: sum(1 for r in recipients.values() if r["status"] == k)

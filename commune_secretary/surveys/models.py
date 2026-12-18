@@ -7,9 +7,14 @@ from enum import StrEnum
 
 
 class RecipientStatus(StrEnum):
-    """Состояния сопоставления и допуска получателя (ТЗ §26.3)."""
+    """Состояния сопоставления и допуска получателя (ТЗ §26.3).
 
-    RESOLVED = "resolved"  # подтверждённый получатель
+    RESOLVED фиксирует установленную личность (однозначный устойчивый
+    tg_user_id), а не право рассылки: допуск к доставке определяется
+    отдельно строгим гейтом ``Assignment.delivery_eligible`` (Q5 §E, Q6 §4.2).
+    """
+
+    RESOLVED = "resolved"  # личность установлена (не право доставки)
     UNKNOWN_PERSON = "unknown_person"  # имя не сопоставлено
     AMBIGUOUS_PERSON = "ambiguous_person"  # несколько кандидатов
     NOT_REGISTERED = "not_registered"

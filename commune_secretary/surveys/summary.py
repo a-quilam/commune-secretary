@@ -21,7 +21,6 @@ from .models import (
     AnswerState,
     DeliveryState,
     PollFacts,
-    RecipientStatus,
     Response,
     SurveyPlan,
     SurveySummary,
@@ -168,6 +167,7 @@ class SummaryBuilder:
     def _row_for(self, plan, item, person) -> dict:
         """Базовая строка плана: delivery отражает доставку, state — ответ
         (заполняется отдельно из ответов, §19)."""
+        gate = self._gate_assignment(item, person)
         return {
             "task_uuid": item.task_uuid,
             "public_id": item.public_id,
@@ -175,7 +175,7 @@ class SummaryBuilder:
             "assignee": person.member_display_name or person.raw_name,
             "person_key": _person_key(person),
             "assignee_status": person.status.value,
-            "delivery": self._delivery(person, False),
+            "delivery": self._delivery(person, False, gate),
             "state": None,
             "comment": None,
             "url": item.url,
@@ -183,14 +183,50 @@ class SummaryBuilder:
         }
 
     @staticmethod
-    def _delivery(person, has_answer: bool) -> str:
-        # Q5 §G: RESOLVED/допуск не доказывают доставку. Без зафиксированного
-        # факта доставки опрос допущенному получателю — «prepared» (черновик
-        # готов); наличие ответа описывается отдельным полем state (§19).
+    def _gate_assignment(item, person):
+        """Назначение строгого гейта Q5 §E для строки (None — доказательства нет).
+
+        Сопоставление идёт по фактам ``Assignment``: установленный tg_user_id
+        для resolved-назначения, raw_source для несопоставленного/неоднозначного
+        имени, ``yougile_user:<uid>`` для нативного uid вне карты, единственное
+        conflict-назначение для конфликта источников. Совместимый старый план
+        без ``assignments`` доказательства допуска не содержит (Q6 §4.2).
+        """
+        assignments = list(getattr(item, "assignments", None) or [])
+        if not assignments:
+            return None
+        if person.member_tg_id is not None:
+            for a in assignments:
+                if a.tg_user_id == person.member_tg_id and a.identity_status == "resolved":
+                    return a
+        raw = person.raw_name
+        if raw:
+            for a in assignments:
+                if a.raw_source == raw and a.identity_status in ("unresolved", "ambiguous"):
+                    return a
+        for cand in person.candidates or ():
+            if isinstance(cand, str) and cand.startswith("yougile_user:"):
+                uid = cand.split(":", 1)[1]
+                for a in assignments:
+                    if a.raw_source == f"yougile:{uid}":
+                        return a
+        if len(assignments) == 1 and assignments[0].identity_status == "conflict":
+            return assignments[0]
+        return None
+
+    @staticmethod
+    def _delivery(person, has_answer: bool = False, assignment=None) -> str:
+        # Q5 §G, Q6 §4.2: допуск берётся из строгого гейта (Assignment
+        # плана), а не из PersonRef.status: RESOLVED — установленный ID,
+        # не право рассылки. Факта подтверждённой доставки совместимый API
+        # не получает, поэтому доставляемому по гейту получателю
+        # соответствует только PREPARED (DELIVERED здесь не выставляется).
         del has_answer  # параметр оставлен для совместимости подписи
-        if person.status is RecipientStatus.RESOLVED:
+        if assignment is None:
+            return DeliveryState.NOT_PLANNED.value
+        if assignment.delivery_eligible:
             return DeliveryState.PREPARED.value
-        if person.status in (RecipientStatus.NOT_ADMITTED, RecipientStatus.DM_UNAVAILABLE):
+        if assignment.excluded_reason in ("NOT_ADMITTED", "DM_UNAVAILABLE"):
             return DeliveryState.NOT_DELIVERED.value
         return DeliveryState.NOT_PLANNED.value
 
@@ -215,24 +251,25 @@ class SummaryBuilder:
         # Корзина — список карточек: одна карточка попадает в корзину один раз,
         # даже если исполнителей у неё несколько (S2: две строки одного
         # нерезолвленного человека не дублируют «u1,u1»; S1: без двойного счёта).
+        # Q5 §G / Q6 §4.3: ветка no_response допустима только при доказанном
+        # факте доставки и отсутствии валидного ответа. prepared (черновик
+        # готов), not_planned и not_delivered — «не опрошен», не «не ответил».
         if row["state"] == AnswerState.ANSWERED.value:
             if pid not in s.answered:
                 s.answered.append(pid)
         elif row["state"] == AnswerState.PARTIALLY_ANSWERED.value:
             if pid not in s.partially:
                 s.partially.append(pid)
-        elif row["delivery"] == DeliveryState.NOT_DELIVERED.value or row["assignee_status"] in (
-            RecipientStatus.NOT_ADMITTED.value,
-            RecipientStatus.DM_UNAVAILABLE.value,
-            RecipientStatus.NOT_REGISTERED.value,
-            RecipientStatus.AMBIGUOUS_PERSON.value,
-            RecipientStatus.CONFLICTING_ASSIGNMENT.value,
-        ):
-            if pid not in s.not_polled:
-                s.not_polled.append(pid)
-        else:
+        elif row["state"] == AnswerState.NO_RESPONSE.value:
+            # явно переданный ответ «нет ответа» не теряется
             if pid not in s.no_response:
                 s.no_response.append(pid)
+        elif row["delivery"] == DeliveryState.DELIVERED.value and row["state"] is None:
+            if pid not in s.no_response:
+                s.no_response.append(pid)
+        else:
+            if pid not in s.not_polled:
+                s.not_polled.append(pid)
 
 
 def render_summary_text(summary: SurveySummary) -> str:

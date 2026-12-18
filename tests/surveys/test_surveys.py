@@ -21,11 +21,14 @@ PR = "40856c96-3262-4eb5-9c52-541c10be7c57"
 
 
 class M:
-    def __init__(self, tid, dn, state="active", names=()):
+    def __init__(self, tid, dn, state="active", names=(), can_dm=True):
         self.tg_user_id = tid
         self.display_name = dn
         self.membership_state = state
         self.all_names = list(names)
+        # Q6 §4.2: legacy-реестр тестов описывает допущенных участников
+        # с доступным DM; недопуск задаётся state (pending/archived)
+        self.can_dm = can_dm
 
 
 ROSTER = [
@@ -441,15 +444,25 @@ def test_partially_answered_task_only_part_of_tasks():
     assert row_u2["delivery"] == "prepared"
 
 
-def test_nobody_answered_all_no_response():
-    """§19: «никто не ответил» — строки доставлены, состояние пустое."""
+def test_nobody_answered_prepared_is_not_polled():
+    """Q6 §4.3 (P2/14): «никто не ответил» при только подготовленных черновиках.
+
+    Старое ожидание ``s.no_response`` нарушало инвариант Q5 §G: prepared
+    (черновик готов) не доказывает доставку, поэтому ветка no_response
+    недопустима. Поручение не потеряно — оно в not_polled (не опрошено).
+    no_response при подтверждённой доставке проверяется в aggregate_recipient
+    (tests/surveys/test_q6_delivery_gate.py).
+    """
     pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
     tasks = [_t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})]
     plan, _ = pl.build_plan(tasks, cycle_id="c")
     s = SummaryBuilder().build(plan, [])
     assert s.answered == [] and s.partially == []
-    assert s.no_response  # доставлен, но ответа нет — отдельная категория
-    assert s.not_polled == []
+    assert s.no_response == []  # без доказанной доставки «нет ответа» не выносим
+    assert s.not_polled == ["u1"]  # поручение отражено как неопрошенное
+    text = render_summary_text(s)
+    assert "Не удалось опросить: u1" in text
+    assert "Не ответили: —" in text
 
 
 def test_response_for_unknown_task_not_silently_dropped():

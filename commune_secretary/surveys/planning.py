@@ -258,17 +258,11 @@ class SurveyPlanner:
         ):
             # конфликт — карточка целиком: ни один возможный адресат не
             # попадает в доставляемый план; оба множества сохранены в sources
-            reason = (
-                "CONFLICTING_ASSIGNMENT"
-                if code == "CONFLICTING_ASSIGNMENT"
-                else None
-            )
+            reason = "CONFLICTING_ASSIGNMENT" if code == "CONFLICTING_ASSIGNMENT" else None
             a = Assignment(
                 raw_source=t.stickers.get(STICKER_ASSIGNEE),
                 source_kind="merged",
-                identity_status=(
-                    "conflict" if code == "CONFLICTING_ASSIGNMENT" else "unresolved"
-                ),
+                identity_status=("conflict" if code == "CONFLICTING_ASSIGNMENT" else "unresolved"),
                 identity=IdentitySet(
                     ids=frozenset(),
                     unresolved=tuple(sorted(set(st_set.unresolved) | set(nt_set.unresolved))),
@@ -293,9 +287,7 @@ class SurveyPlanner:
                         source_kind="sticker",
                         identity_status=status,
                         identity=IdentitySet(unresolved=(name,), present=True),
-                        excluded_reason=(
-                            "AMBIGUOUS" if status == "ambiguous" else "UNRESOLVED"
-                        ),
+                        excluded_reason=("AMBIGUOUS" if status == "ambiguous" else "UNRESOLVED"),
                     )
                 )
         for uid, status in nt_rows:
@@ -342,9 +334,7 @@ class SurveyPlanner:
                 sources.conflict_detail = sources.conflict_detail or (
                     "sticker and assignedUserIds present and DO NOT match"
                 )
-            row_code = next(
-                (r["code"] for r in sel.rows if r["task_uuid"] == t.uuid), None
-            )
+            row_code = next((r["code"] for r in sel.rows if r["task_uuid"] == t.uuid), None)
             item = SurveyPlanItem(
                 task_uuid=t.uuid,
                 public_id=t.public_id,
@@ -452,9 +442,7 @@ class SurveyPlanner:
             items = ready[tg_id]
             view = self._member_views.get(tg_id)
             name = (view.display_name if view else None) or f"recipient-{no:03d}"
-            docs[f"recipient-{no:03d}.md"] = self.normative_draft(
-                name, items, plan.meeting_date
-            )
+            docs[f"recipient-{no:03d}.md"] = self.normative_draft(name, items, plan.meeting_date)
             index[str(tg_id)] = no
         plan.recipient_index = index
         return docs, ready
@@ -463,6 +451,10 @@ class SurveyPlanner:
         """Черновики по группам получателей (ТЗ §27.1, legacy-контур).
 
         Ключ группы — устойчивая идентичность: member_tg_id, затем raw_name.
+        Это legacy-группировка по идентичности для совместимости и тестов
+        сопоставления; она не является списком адресатов для рассылки.
+        Доставляемые черновики и получателей определяет строгий гейт Q5 §E:
+        ``ready_groups`` / ``build_recipient_documents`` (Q6 §4.2).
         """
         drafts: dict[str, str] = {}
         by_person: dict[str, tuple[PersonRef, list[SurveyPlanItem]]] = {}
@@ -482,17 +474,35 @@ class SurveyPlanner:
 
     @staticmethod
     def confirmed_recipients(plan: SurveyPlan) -> dict[str, PersonRef]:
-        """Только подтверждённые получатели (ТЗ §26.1), ключ — идентичность."""
+        """Только подтверждённые получатели (ТЗ §26.1), ключ — идентичность.
+
+        Право рассылки определяется строгим гейтом Q5 §E: у карточки должно
+        быть ``Assignment.delivery_eligible`` для того же tg_user_id, что и
+        установленная личность. ``PersonRef.status == RESOLVED`` сам по себе
+        допуска не даёт (Q6 §4.2); совместимый старый план без ``assignments``
+        достаточного доказательства допуска не содержит и автоматически
+        пригодным к рассылке не считается.
+        """
         out: dict[str, PersonRef] = {}
         for item in plan.items:
+            eligible_ids = {
+                a.tg_user_id
+                for a in (getattr(item, "assignments", None) or [])
+                if a.delivery_eligible and isinstance(a.tg_user_id, int)
+            }
+            if not eligible_ids:
+                continue
             for person in item.assignees:
-                if person.status is RecipientStatus.RESOLVED:
-                    key = (
-                        str(person.member_tg_id)
-                        if person.member_tg_id
-                        else (person.raw_name or f"yougile:{sorted(person.candidates)}")
-                    )
-                    out.setdefault(key, person)
+                if person.status is not RecipientStatus.RESOLVED:
+                    continue
+                if person.member_tg_id not in eligible_ids:
+                    continue
+                key = (
+                    str(person.member_tg_id)
+                    if person.member_tg_id
+                    else (person.raw_name or f"yougile:{sorted(person.candidates)}")
+                )
+                out.setdefault(key, person)
         return out
 
     @staticmethod
@@ -519,15 +529,25 @@ def collect_assignees_compat(t: Task, resolver: IdentityResolver):
     for uid in src.assigned_user_ids:
         tid = resolver.yougile_user_map.get(uid)
         if tid is not None:
-            m = next(
-                (x for x in resolver.roster if getattr(x, "tg_user_id", None) == tid), None
+            m = next((x for x in resolver.roster if getattr(x, "tg_user_id", None) == tid), None)
+            # статус личности — по тем же правилам членства, что resolve():
+            # pending/archived -> NOT_ADMITTED; can_dm в статус не входит
+            # (право рассылки определяет гейт Q5 §E, Q6 §4.2)
+            state = getattr(m, "membership_state", None) if m is not None else None
+            state_val = getattr(state, "value", state)
+            status = (
+                RecipientStatus.NOT_ADMITTED
+                if state_val in ("archived", "pending")
+                else RecipientStatus.RESOLVED
             )
+            if m is None:
+                status = RecipientStatus.UNKNOWN_PERSON
             refs.append(
                 PersonRef(
                     raw_name=getattr(m, "display_name", None),
                     member_tg_id=tid,
                     member_display_name=getattr(m, "display_name", None),
-                    status=RecipientStatus.RESOLVED if m is not None else RecipientStatus.UNKNOWN_PERSON,
+                    status=status,
                 )
             )
         else:

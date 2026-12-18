@@ -178,7 +178,15 @@ class IdentityResolver:
         return list(roster)
 
     def resolve(self, raw_name: str) -> PersonRef:
-        """Сопоставление одного имени (без выбора случайного кандидата)."""
+        """Сопоставление одного имени (без выбора случайного кандидата).
+
+        Статус — результат сопоставления личности. ``RESOLVED`` означает
+        установленный устойчивый ID и **не** является правом рассылки:
+        для совпавшего участника с неизвестным членством или ``can_dm``
+        не True он остаётся ``RESOLVED`` (Q6 §4.2). Допуск к доставке
+        решает строгий гейт ``SurveyPlanner._assignment_for_id``
+        (``membership.is_admitted`` + ``can_dm``), а не этот статус.
+        """
         ref = PersonRef(raw_name=raw_name)
         key = normalize_name(raw_name or "")
         if not key:

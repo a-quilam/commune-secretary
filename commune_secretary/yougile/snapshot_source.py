@@ -11,11 +11,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .config import YouGileConfig
+from .config import SourceDiagnostics, YouGileConfig
 from .errors import ItemUnavailableError
-from .models import BoardEvent, MeetingPage, StickerDefinition, Task
+from .models import BoardEvent, EventType, MeetingPage, StickerDefinition, Task
 from .snapshots import SNAPSHOT_SCHEMA_VERSION, SnapshotStore
 from .source import BaseSource, Result, RetryPolicy, _resolve_tz
+from .timeparse import parse_api_datetime
+
+# Снимки этих видов без time_metadata — старые (до Q1): зона представления
+# метаданных не подтверждена; зависимые поля пересчитываются по абсолютным
+# событиям, а не принимаются молча (ТЗ Q1 §C).
+_LEGACY_SOURCE_KINDS = frozenset({"real_yougile", "normalized_real"})
 
 
 class SnapshotSource(BaseSource):
@@ -27,12 +33,27 @@ class SnapshotSource(BaseSource):
         super().__init__(retry)
         self.snapshot = snapshot
         self.config = config or YouGileConfig()
-        # Y3c: naive-штампы снимка читаются в зоне источника — из снимка,
-        # иначе из конфига; aware-штампы не меняются.
-        spec = str(self.snapshot.get("timezone") or "")
-        self._naive_tz = (_resolve_tz(spec) if spec else None) or _resolve_tz(
-            self.config.naive_timezone
-        )
+        self.diagnostics = SourceDiagnostics()
+        meta = self.snapshot.get("time_metadata")
+        self.time_metadata: dict | None = meta if isinstance(meta, dict) else None
+        kind = str(self.snapshot.get("source_kind") or "")
+        self.is_legacy_time = self.time_metadata is None and kind in _LEGACY_SOURCE_KINDS
+        if self.is_legacy_time:
+            # Q1 §C: старый снимок — ранее ошибочно размеченное время не
+            # принимается молча; событие абсолютного времени авторитетнее.
+            self.diagnostics.add(
+                "LEGACY_SOURCE_TIMEZONE_UNVERIFIED",
+                "snapshot predates Q1 time metadata; source timezone is unverified",
+                severity="warning",
+                impact="naive/assumed stamps are not silently trusted;"
+                " dependent fields are recomputed from absolute events when available",
+                remediation="re-capture the snapshot or record time_metadata"
+                " with a verified source_naive_timezone",
+            )
+        # Y3c/Q1: naive-штампы снимка читаются только в подтверждённой зоне;
+        # aware-штампы не меняются.
+        spec = self._naive_zone_spec()
+        self._naive_tz = _resolve_tz(spec) if spec else None
         self._events: list[BoardEvent] = []
         for raw in self.snapshot.get("board_events", []):
             self._events.append(_event_from_snapshot(raw, self._naive_tz))
@@ -44,7 +65,55 @@ class SnapshotSource(BaseSource):
             self._histories[uid] = [_event_from_snapshot(r, self._naive_tz) for r in raws]
         page = self.snapshot.get("meeting", {}).get("page")
         self._page: MeetingPage | None = _page_from_snapshot(page, self._naive_tz) if page else None
-        self.source_kind = str(self.snapshot.get("source_kind") or "unknown")
+        self.source_kind = kind or "unknown"
+        if self.is_legacy_time:
+            self._recalc_stamps_from_events()
+
+    def _naive_zone_spec(self) -> str | None:
+        """Подтверждённая зона naive-штампов снимка (ТЗ Q1 §C).
+
+        Новый снимок: зона из time_metadata, и только если её provenance не
+        «unverified». Старый реальный снимок: ранее заявленная зона не
+        подтверждена — naive-штампы остаются неизвестными. Прочие снимки
+        (синтетические фикстуры с явно заявленной зоной) — прежний контракт.
+        """
+        if self.time_metadata is not None:
+            provenance = str(self.time_metadata.get("timezone_provenance") or "unverified")
+            if provenance == "unverified":
+                return None
+            spec = self.time_metadata.get("source_naive_timezone")
+            return str(spec) if spec else None
+        if self.is_legacy_time:
+            return None
+        return str(self.snapshot.get("timezone") or "") or None
+
+    def _recalc_stamps_from_events(self) -> None:
+        """Пересчёт зависимых штампов карточек из абсолютных событий (Q1 §C).
+
+        Достоверные add/done события авторитетнее снимка: earliest add ->
+        created_at, последний done -> completed_at. Штампы без доказательств
+        остаются как есть (aware) или None (naive без подтверждённой зоны).
+        """
+        created_ev: dict[str, datetime] = {}
+        done_ev: dict[str, datetime] = {}
+        all_events = self._events + [e for evs in self._histories.values() for e in evs]
+        for ev in all_events:
+            if ev.timestamp is None or not ev.task_uuid:
+                continue
+            uid = ev.task_uuid
+            if ev.event_type == EventType.TASK_CREATED:
+                known = created_ev.get(uid)
+                if known is None or ev.timestamp < known:
+                    created_ev[uid] = ev.timestamp
+            elif ev.event_type == EventType.TASK_COMPLETED:
+                known = done_ev.get(uid)
+                if known is None or ev.timestamp > known:
+                    done_ev[uid] = ev.timestamp
+        for uid, task in self._tasks.items():
+            if uid in created_ev:
+                task.created_at = created_ev[uid]
+            if uid in done_ev:
+                task.completed_at = done_ev[uid]
 
     @classmethod
     def from_file(cls, path: str | Path, **kwargs: Any) -> SnapshotSource:
@@ -109,11 +178,13 @@ def _in_range(ts: datetime | None, since: datetime | None, until: datetime | Non
     return not (until is not None and ts > until)
 
 
-def _parse_ts(v: str, tz: Any = None) -> datetime:
-    """ISO-штамп: строка без зоны трактуется в зоне источника (tz), с зоной — как есть."""
-    dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-    if dt.tzinfo is None and tz is not None:
-        dt = dt.replace(tzinfo=tz)
+def _parse_ts(v: str, tz: Any = None) -> datetime | None:
+    """ISO-штамп снимка через общий нормализатор (ТЗ Q1 §A).
+
+    Aware-строка -> UTC; naive — только в подтверждённой зоне источника (tz),
+    иначе None (зона не угадывается). Некорректная дата -> None.
+    """
+    dt, _code = parse_api_datetime(str(v), verified_tz=tz)
     return dt
 
 

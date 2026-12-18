@@ -16,7 +16,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timezone
+from datetime import datetime, timezone
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -30,6 +30,7 @@ from .errors import (
     SourceUnavailableError,
 )
 from .models import BoardEvent, EventType, MeetingPage, Task
+from .timeparse import event_time, parse_api_datetime
 
 MAX_PAGES = 50  # разумный предел страниц пагинации (ТЗ §10.1)
 
@@ -252,26 +253,11 @@ def normalize_event(raw: dict, source_name: str) -> BoardEvent:
     заполняются вымышленными значениями.
     """
 
-    def _ts(v: Any) -> datetime | None:
-        if not v:
-            return None
-        if isinstance(v, datetime):
-            return v if v.tzinfo else v.replace(tzinfo=UTC)
-        if isinstance(v, (int, float)):
-            # Unix-время: миллисекунды (реальная форма YouGile) либо секунды.
-            ts = float(v)
-            if ts >= 1e11:
-                ts /= 1000.0
-            return datetime.fromtimestamp(ts, tz=UTC)
-        s = str(v)
-        try:
-            return datetime.fromisoformat(s.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-
     ev = BoardEvent(source=source_name, raw_event=raw)
     ev.event_id = raw.get("id") or raw.get("event_id") or raw.get("eventId")
-    ev.timestamp = _ts(raw.get("timestamp") or raw.get("time") or raw.get("ts"))
+    # Абсолютное время события (ТЗ Q1 §A): timestamp мс — авторитетный,
+    # dateTime с offset; расхождение > 2 c -> код EVENT_TIME_CONFLICT.
+    ev.timestamp, ev.diagnostic_code = event_time(raw)
 
     # task linkage: uuid и публичный id различаются (ТЗ Y3). События
     # не-карточечных сущностей (users и т.п.) не ссылаются на задачу (Y5-fix).
@@ -431,9 +417,10 @@ def normalize_task(
 
     Реальная форма (ТЗ Y3): выполненность — ``complete``, публичный id —
     ``taskId``; старые формы (``completed``, ``publicId``/``title_tag``)
-    остаются поддержанными. Наивные даты источника (createdAt/completeAt)
-    интерпретируются в зоне ``naive_tz`` только если она явно задана,
-    по умолчанию остаются как в источнике (прежнее поведение).
+    остаются поддержанными. Naive-даты источника (createdAt/completeAt/
+    updatedAt) интерпретируются только при явно подтверждённой зоне
+    ``naive_tz`` (Q1 §A: по умолчанию зона представления API неизвестна —
+    штампы остаются None, а не UTC/MSK по догадке).
     stickersInfo сохраняется в raw и не смешивается со stickers.
     """
     t = Task(uuid=raw.get("id") or "", raw=raw)
@@ -468,26 +455,10 @@ def normalize_task(
     ca = raw.get("createdAt") or raw.get("timestamp")
     ua = raw.get("updatedAt")
     comp_at = raw.get("completeAt")  # реальная форма (naive, время источника)
-    # timestamps через общий парсер; naive_tz применяется только явно
-    tz = _resolve_tz(naive_tz) if naive_tz else None
-
-    def _ts(v):
-        if not v:
-            return None
-        if isinstance(v, datetime):
-            # прежнее поведение: наивный datetime трактовался как UTC
-            return v.replace(tzinfo=tz or UTC) if v.tzinfo is None else v
-        try:
-            dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if dt.tzinfo is None and tz is not None:
-            dt = dt.replace(tzinfo=tz)
-        return dt
-
-    t.created_at = _ts(ca)
-    t.updated_at = _ts(ua)
-    t.completed_at = _ts(comp_at)
+    # Q1 §A: единый парсер naive-метаданных; без подтверждённой зоны — None
+    t.created_at, _ = parse_api_datetime(ca, verified_tz=naive_tz)
+    t.updated_at, _ = parse_api_datetime(ua, verified_tz=naive_tz)
+    t.completed_at, _ = parse_api_datetime(comp_at, verified_tz=naive_tz)
     if url_builder is not None:
         try:
             t.url = url_builder(raw)

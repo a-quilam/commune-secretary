@@ -242,8 +242,9 @@ def test_normalize_task_real_form_complete_and_public_id():
     assert t.uuid == "uuid-task"  # id -> uuid
     assert t.public_id == "RNDM-149"  # taskId -> public_id
     assert t.completed is True  # complete, не completed
-    assert t.completed_at == datetime(2026, 12, 15, 22, 27, 8)
-    assert t.created_at == datetime(2026, 12, 15, 22, 21, 1)  # по умолчанию naive
+    # Q1 §A/E.2: naive-штампы без подтверждённой зоны — None, а не догадка
+    assert t.completed_at is None
+    assert t.created_at is None
 
 
 def test_normalize_task_old_form_completed_still_works():
@@ -266,7 +267,8 @@ def test_normalize_task_naive_tz_only_when_given():
     assert aware.created_at.utcoffset().total_seconds() == 10800
     assert (aware.completed_at.hour, aware.completed_at.minute) == (22, 27)
     naive = normalize_task(_REAL_TASK)
-    assert naive.created_at is not None and naive.created_at.tzinfo is None
+    # Q1 §A/E.2: без подтверждённой зоны naive-штампы не угадываются
+    assert naive.created_at is None and naive.completed_at is None
 
 
 # Реальные формы событий (обезличенные; dateTime у инструментов различается)

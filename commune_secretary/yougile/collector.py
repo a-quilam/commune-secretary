@@ -7,12 +7,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+
+from commune_secretary.clock import SystemClock
 
 from .config import SourceDiagnostics, YouGileConfig
 from .errors import SourceError
 from .models import BoardEvent, DataSourceKind, MeetingPage, Task
+from .timeparse import TIME_ALGORITHM_VERSION
 
 
 def event_to_snapshot(e: BoardEvent) -> dict:
@@ -27,6 +31,7 @@ def event_to_snapshot(e: BoardEvent) -> dict:
         "previous_value": e.previous_value,
         "new_value": e.new_value,
         "source": e.source,
+        "diagnostic_code": e.diagnostic_code,
         "raw_event": e.raw_event,
     }
 
@@ -75,6 +80,8 @@ class CollectedData:
     sticker_definitions: list[dict] = field(default_factory=list)
     completeness: dict = field(default_factory=dict)
     diagnostics: SourceDiagnostics = field(default_factory=SourceDiagnostics)
+    # происхождение времени снимка (ТЗ Q1 §C)
+    time_metadata: dict = field(default_factory=dict)
     source_kind: str = DataSourceKind.REAL_YOUGILE.value
 
     def mark_incomplete(self, code: str, message: str, **kw) -> None:
@@ -89,12 +96,30 @@ class MeetingCollector:
     события доски, карточки, истории. Ошибка одного объекта не роняет сбор.
     """
 
-    def __init__(self, source, config: YouGileConfig | None = None, source_kind: str | None = None):
+    def __init__(
+        self,
+        source,
+        config: YouGileConfig | None = None,
+        source_kind: str | None = None,
+        now_provider: Callable[[], datetime] | None = None,
+    ):
         self.source = source
         self.config = config or YouGileConfig()
         self.source_kind = source_kind or getattr(
             source, "source_kind", DataSourceKind.REAL_YOUGILE.value
         )
+        # время только через инжектируемый провайдер (правило clock.py)
+        self._now = now_provider or (lambda: SystemClock().now())
+
+    def time_metadata(self) -> dict:
+        """Метаданные происхождения времени снимка (ТЗ Q1 §C)."""
+        return {
+            "source_naive_timezone": self.config.source_naive_timezone,
+            "timezone_provenance": self.config.source_naive_timezone_provenance,
+            "timezone_verified_range": None,
+            "captured_at": self._now().isoformat(),
+            "time_algorithm_version": TIME_ALGORITHM_VERSION,
+        }
 
     def collect(
         self,
@@ -106,6 +131,7 @@ class MeetingCollector:
         include_histories: bool = True,
     ) -> CollectedData:
         out = CollectedData(source_kind=self.source_kind)
+        out.time_metadata = self.time_metadata()
 
         # 1) страница шапки
         try:
@@ -212,4 +238,5 @@ class MeetingCollector:
             "sticker_definitions": out.sticker_definitions,
             "completeness": out.completeness,
             "errors": errors_payload,
+            "time_metadata": dict(out.time_metadata),
         }

@@ -41,9 +41,20 @@ class YouGileConfig:
     tasks_board_uuid: str = "1b889cc6-f953-4697-9e77-80077d24dffa"
     tasks_board_title: str = "Задачи"
 
-    # Y3b (дефект 1): штампы без смещения (createdAt/completeAt MCP-карточек)
-    # интерпретируются в этой IANA-зоне (время источника). Env-переменной нет.
-    naive_timezone: str = "Europe/Moscow"
+    # Q1 §B: зона собрания — локальное время шапки («Начало 21:52», «Конец
+    # 00:30» пишут люди). Именно она определяет бизнес-цикл.
+    meeting_timezone: str = "Europe/Moscow"
+    # прежнее имя поля зоны собрания — alias/совместимость
+    timezone: str = "Europe/Moscow"
+
+    # Q1 §B: зона представления naive-метаданных API (createdAt/completeAt/
+    # updatedAt). По умолчанию None = НЕИЗВЕСТНА: не берётся из локальной зоны
+    # процесса и не определяется по данным процесса;
+    # naive-штампы без подтверждённой зоны читаются как None (timeparse).
+    # Фиксированное смещение (например "+01:00") допускается только после
+    # подтверждения контрольными парами; происхождение хранится рядом.
+    source_naive_timezone: str | None = None
+    source_naive_timezone_provenance: str = "unverified"  # unverified|control_pairs|legacy_assumed
 
     columns: tuple[Column, ...] = (
         Column("b0927c01-5104-48c3-ae93-46cfb1bdfe60", "Перенос"),

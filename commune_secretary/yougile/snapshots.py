@@ -86,12 +86,15 @@ class SnapshotStore:
         errors: list[dict],
         created_at: datetime | None = None,
         timezone_name: str = "Europe/Moscow",
+        time_metadata: dict | None = None,
         extra: dict | None = None,
     ) -> dict:
         """Собрать структуру снимка с контрольной суммой содержимого.
 
         source_kind — обязательная маркировка происхождения (ТЗ §11.1):
         real_yougile | normalized_real | reconstructed_fixture | synthetic.
+        time_metadata — происхождение времени (ТЗ Q1 §C): попадает в снимок
+        и контрольную сумму; снимки без него при чтении считаются старыми.
         """
         created = created_at or self._now()
         content = {
@@ -109,6 +112,8 @@ class SnapshotStore:
             "completeness": completeness,
             "errors": errors,
         }
+        if time_metadata is not None:
+            content["time_metadata"] = time_metadata
         if extra:
             content["extra"] = extra
         snapshot = dict(content)

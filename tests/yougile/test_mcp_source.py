@@ -976,52 +976,60 @@ class _NaiveTsTransport(FakeTransport):
 _MSK = timezone(timedelta(hours=3))
 
 
-def test_y3b_get_task_naive_created_at_gets_source_timezone():
-    """Дефект 1: createdAt без зоны становится aware в зоне источника (+03:00)."""
+def test_q1_default_naive_stamps_stay_unknown():
+    """Q1 §B: source_naive_timezone по умолчанию неизвестна — штампы None."""
     s = _src(_NaiveTsTransport())
     s.initialize()
     task = s.get_task("u1")
-    assert task.created_at is not None
-    assert task.created_at.tzinfo is not None
-    assert task.created_at.utcoffset() == timedelta(hours=3)
-    assert task.created_at == datetime(2026, 12, 15, 22, 21, 1, tzinfo=_MSK)
+    assert task.created_at is None
+    assert task.completed_at is None
+    assert any(d["code"] == "SOURCE_NAIVE_TIME_UNVERIFIED" for d in s.diagnostics.entries)
 
 
-def test_y3b_get_task_naive_complete_at_gets_source_timezone():
-    """Дефект 1: completeAt без зоны становится aware с +03:00."""
-    s = _src(_NaiveTsTransport())
+def test_q1_verified_offset_applies_control_pair():
+    """Q1 §E.1: подтверждённое +01:00 — контрольная пара 22:21:01 -> 21:21:01Z."""
+    s = MCPSource(
+        lambda: "tok",
+        config=YouGileConfig(
+            source_naive_timezone="+01:00", source_naive_timezone_provenance="control_pairs"
+        ),
+        transport=_NaiveTsTransport(),
+        retry=RetryPolicy(max_attempts=1, sleep=lambda _s: None),
+    )
     s.initialize()
     task = s.get_task("u1")
-    assert task.completed_at is not None
-    assert task.completed_at.tzinfo is not None
-    assert task.completed_at.utcoffset() == timedelta(hours=3)
-    assert task.completed_at == datetime(2026, 12, 16, 10, 0, 0, tzinfo=_MSK)
+    assert task.created_at == datetime(2026, 12, 15, 21, 21, 1, tzinfo=UTC)
+    assert task.completed_at.astimezone(UTC) == datetime(2026, 12, 16, 9, 0, 0, tzinfo=UTC)
 
 
-def test_y3b_search_tasks_naive_timestamps_get_source_timezone():
-    """Дефект 1: элементы списка search_tasks — то же для created_at."""
-    s = _src(_NaiveTsTransport())
+def test_y3b_search_tasks_naive_timestamps_follow_config():
+    """Q1 §B: список search_tasks — то же правило зоны для created_at."""
+    s = MCPSource(
+        lambda: "tok",
+        config=YouGileConfig(source_naive_timezone="+01:00"),
+        transport=_NaiveTsTransport(),
+        retry=RetryPolicy(max_attempts=1, sleep=lambda _s: None),
+    )
     s.initialize()
     res = s.list_open_tasks()
     assert res.complete is True
     assert res.items
     for t in res.items:
         assert t.created_at is not None
-        assert t.created_at.tzinfo is not None
-        assert t.created_at.utcoffset() == timedelta(hours=3)
+        assert t.created_at.utcoffset() == timedelta(hours=1)
 
 
-def test_y3b_invalid_naive_timezone_falls_back_to_utc_with_diagnostic():
-    """Дефект 1: невалидная зона — UTC-фолбэк и diagnostic, без падения."""
+def test_y3b_invalid_naive_timezone_stays_unknown_with_diagnostic():
+    """Q1 §B: невалидная зона — diagnostic и штампы неизвестны, без фолбэка."""
     s = MCPSource(
         lambda: "tok",
-        config=YouGileConfig(naive_timezone="Bogus/Zone"),
+        config=YouGileConfig(source_naive_timezone="Bogus/Zone"),
         transport=_NaiveTsTransport(),
         retry=RetryPolicy(max_attempts=1, sleep=lambda _s: None),
     )
     s.initialize()
     task = s.get_task("u1")
-    assert task.created_at == datetime(2026, 12, 15, 22, 21, 1, tzinfo=UTC)
+    assert task.created_at is None
     assert any(d["code"] == "yougile_naive_tz_invalid" for d in s.diagnostics.entries)
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html as html_mod
 import re
+from datetime import datetime, time
 
 from .models import MeetingHeader
 
@@ -26,6 +27,50 @@ FIELD_PATTERNS = [
 
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}$")
 DATE_RE = re.compile(r"(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})")
+
+# Точное название страницы собрания (ТЗ Q1 §D): «Собрание D.M.YYYY»,
+# ведущие нули и внешние пробелы допустимы; «Шаблон» и похожие — нет.
+PAGE_DATE_RE = re.compile(r"\s*Собрание\s+(\d{1,2})\.(\d{1,2})\.(\d{4})\s*", re.IGNORECASE)
+
+# Локальное время шапки (ТЗ Q1 §D): «21:52», «22.00», «1:27»; разделитель
+# может быть точкой (как пишут люди), секунды не записываются.
+CLOCK_RE = re.compile(r"\s*(\d{1,2})[:.](\d{2})\s*")
+
+
+def page_date(title: str | None) -> str | None:
+    """Дата страницы «Собрание D.M.YYYY» -> «YYYY-MM-DD» (ТЗ Q1 §D).
+
+    Точное совпадение (fullmatch, re.I); внешние пробелы и ведущие нули
+    допустимы. «Шаблон», «Собрание» без даты и невозможные даты (31.02)
+    возвращают None.
+    """
+    if not title:
+        return None
+    m = PAGE_DATE_RE.fullmatch(title)
+    if not m:
+        return None
+    day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        datetime(year, month, day)
+    except ValueError:
+        return None
+    return f"{year}-{month:02d}-{day:02d}"
+
+
+def parse_clock(text: str | None) -> time | None:
+    """Локальное время шапки -> time (ТЗ Q1 §D).
+
+    «22.00», «1:27» -> time; пустая строка, None и мусор -> None.
+    """
+    if not text:
+        return None
+    m = CLOCK_RE.fullmatch(text)
+    if not m:
+        return None
+    try:
+        return time(int(m.group(1)), int(m.group(2)))
+    except ValueError:
+        return None
 
 
 def _norm_label(s: str) -> str:

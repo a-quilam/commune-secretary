@@ -71,6 +71,8 @@ class BoardEvent:
     source: str | None = None  # происхождение события (имя операции/адаптера)
     raw_event: dict | None = None
     event_key: str | None = None  # стабильный ключ дедупликации (event_dedupe_key)
+    # диагностический код разбора времени (Q1 §A): EVENT_TIME_CONFLICT и др.
+    diagnostic_code: str | None = None
 
     def sort_key(self) -> tuple:
         """Стабильная сортировка: время фиксации, затем event_id, затем тип.

@@ -29,7 +29,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from .config import SourceDiagnostics, YouGileConfig
 from .errors import (
@@ -47,6 +46,7 @@ from .source import (
     BaseSource,
     Result,
     RetryPolicy,
+    _resolve_tz,
     classify_http_error,
     event_dedupe_key,
     normalize_event,
@@ -192,29 +192,41 @@ class MCPSource(BaseSource):
         self.transport = transport or _UrllibTransport()
         self.state = MCPSessionState()
         self.diagnostics = SourceDiagnostics()
-        # Y3b (дефект 1): naive createdAt/completeAt MCP-карточек — время
-        # источника; зона резолвится один раз. Невалидная строка — UTC и
-        # diagnostic, без падения.
+        # Q1 §B: naive createdAt/completeAt MCP-карточек — зона представления
+        # API неизвестна по умолчанию; без подтверждённой source_naive_timezone
+        # штампы читаются как None (не угадываем). Установленная зона
+        # валидируется; невалидная — diagnostic и None, без падения.
         self._naive_tz = self._resolve_naive_tz()
         self._reinitializing = False  # защита от рекурсии re-initialize (M2)
 
-    def _resolve_naive_tz(self) -> str:
-        """Валидированное имя зоны для naive-штампов (Y3b); иначе UTC + diagnostic.
+    def _resolve_naive_tz(self) -> str | None:
+        """Подтверждённая зона naive-штампов (Q1 §B); иначе None + diagnostic.
 
-        normalize_task принимает строку и резолвит зону сама, поэтому здесь
-        строка только валидируется: фолбэк на UTC фиксируется diagnostic'ом.
+        normalize_task принимает строку и применяет её только к naive-штампам,
+        поэтому здесь строка только валидируется: зона по умолчанию неизвестна
+        (None = штампы остаются неизвестными), фолбэка на UTC/MSK нет.
         """
-        spec = self.config.naive_timezone
-        try:
-            ZoneInfo(spec)
-        except (KeyError, ValueError):
+        spec = self.config.source_naive_timezone
+        if not spec:
+            self.diagnostics.add(
+                "SOURCE_NAIVE_TIME_UNVERIFIED",
+                "source_naive_timezone is not set; naive API stamps"
+                " (createdAt/completeAt/updatedAt) are read as None",
+                severity="info",
+                impact="naive task timestamps are unknown instead of assumed",
+                remediation="verify the API presentation zone with control pairs"
+                " and set source_naive_timezone with provenance",
+            )
+            return None
+        if _resolve_tz(spec) is None:
             self.diagnostics.add(
                 "yougile_naive_tz_invalid",
-                f"naive_timezone {spec!r} is not a valid IANA zone; falling back to UTC",
-                impact="naive task timestamps are read as UTC instead of source time",
-                remediation="set naive_timezone to a valid IANA zone (e.g. Europe/Moscow)",
+                f"source_naive_timezone {spec!r} is not a valid IANA zone or offset;"
+                " naive stamps stay None",
+                impact="naive task timestamps are unknown",
+                remediation="set source_naive_timezone to a valid IANA zone or fixed offset",
             )
-            return "UTC"
+            return None
         return spec
 
     @classmethod

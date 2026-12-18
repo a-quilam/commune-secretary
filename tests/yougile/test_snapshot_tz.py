@@ -51,17 +51,16 @@ def test_naive_event_timestamp_read_in_source_timezone() -> None:
     assert ev.timestamp.utcoffset().total_seconds() == 3 * 3600
 
 
-def test_fallback_to_config_naive_timezone_when_snapshot_has_no_zone() -> None:
+def test_naive_without_any_zone_stays_unknown() -> None:
+    """Q1 §B/§E.10: зона не заявлена нигде — naive-штамп None, не догадка."""
     snap = _snapshot({"public_id": 1, "created_at": "2026-12-15T22:21:01"}, timezone=None)
-    src = SnapshotSource(snap)  # YouGileConfig.naive_timezone = "Europe/Moscow"
-    task = src.get_task("t1")
-    assert task.created_at.tzinfo is not None
-    assert task.created_at.utcoffset().total_seconds() == 3 * 3600
+    src = SnapshotSource(snap)  # конфиг больше не подставляет Europe/Moscow (Q1 §B)
+    assert src.get_task("t1").created_at is None
 
 
-def test_unresolvable_snapshot_zone_falls_back_to_config() -> None:
+def test_unresolvable_snapshot_zone_stays_unknown() -> None:
+    """Q1 §B: нечитаемая зона снимка — штамп неизвестен, без фолбэка на конфиг."""
     snap = _snapshot({"public_id": 1, "created_at": "2026-12-15T22:21:01"})
     snap["timezone"] = "Europe/Nowhere"
     task = SnapshotSource(snap).get_task("t1")
-    assert task.created_at.tzinfo is not None
-    assert task.created_at.utcoffset().total_seconds() == 3 * 3600
+    assert task.created_at is None

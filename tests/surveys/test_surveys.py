@@ -40,6 +40,7 @@ ROSTER = [
 
 def _t(uuid, col, **kw):
     kw.setdefault("completed", False)
+    kw.setdefault("archived", False)  # полные факты отбора (Q5 §A): None -> uncertain
     return Task(uuid=uuid, column_id=col, **kw)
 
 
@@ -54,13 +55,16 @@ def test_polled_columns_in_work_waiting():
 
 
 def test_polled_column_without_assignee_goes_to_excluded():
-    """Карточка отбирается, но без исполнителя не имеет получателя (ТЗ §25.3 п.6):
-    не исключается молча — попадает в excluded с причиной."""
+    """Карточка отбирается, но без исполнителя не имеет получателя (ТЗ §25.3 п.6,
+    Q5 §E: один SurveyPlanItem на каждое отобранное поручение, даже без готового
+    адресата): не исключается молча — item без delivery_eligible + запись
+    «требует внимания» в unmapped_report."""
     pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
     tasks = [_t("u1", COL_IN_WORK, title="a")]
     plan, sel = pl.build_plan(tasks, cycle_id="c")
-    assert sel.selected and plan.items == []
-    assert any(e["reason"] == "no assignee evidence" for e in plan.excluded)
+    assert sel.selected and len(plan.items) == 1
+    assert not any(a.delivery_eligible for a in plan.items[0].assignments)
+    assert plan.unmapped_report and plan.unmapped_report[0]["task_uuid"] == "u1"
 
 
 def test_free_task_requires_assignee():
@@ -72,6 +76,8 @@ def test_free_task_requires_assignee():
 
 
 def test_transfer_newq_discussed_not_polled_with_diag():
+    """Q5 §A: карточки непопулярных колонок исключаются с нормативными кодами;
+    явные исполнители там дают ASSIGNED_IN_EXCLUDED_COLUMN (диагностика §25.1)."""
     pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
     tasks = [
         _t("u1", COL_TRANSFER, title="p", stickers={SA: "Влад"}),
@@ -80,8 +86,9 @@ def test_transfer_newq_discussed_not_polled_with_diag():
     ]
     plan, sel = pl.build_plan(tasks, cycle_id="c")
     assert plan.items == []
-    codes = [d["code"] for d in plan.diagnostics]
-    assert codes.count("ASSIGNEE_SOURCE_CONFLICT") == 2  # явные исполнители в нетипичных колонках
+    reasons = [e["reason"] for e in plan.excluded]
+    assert reasons.count("ASSIGNED_IN_EXCLUDED_COLUMN") == 2
+    assert reasons.count("EXCLUDED_COLUMN") == 1
 
 
 def test_completed_and_archived_excluded():
@@ -98,8 +105,10 @@ def test_name_in_description_does_not_make_assignee():
     pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
     t = _t("u1", COL_IN_WORK, title="a", description="Пусть Илья посмотрит")
     plan, _ = pl.build_plan([t], cycle_id="c")
-    # без стикера и assignedUserIds назначений нет
-    assert plan.items == []
+    # без стикера и assignedUserIds назначений нет: item есть, адресата нет (Q5 §E)
+    assert len(plan.items) == 1
+    assert plan.items[0].assignments[0].identity_status == "unresolved"
+    assert not any(a.delivery_eligible for a in plan.items[0].assignments)
 
 
 def test_sticker_plus_splitter_and_case():
@@ -130,14 +139,17 @@ def test_no_assignee_diagnostic_not_crash():
     pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
     t = _t("u1", COL_IN_WORK, title="без исполнителя")
     plan, _ = pl.build_plan([t], cycle_id="c")
-    assert any(e["reason"] == "no assignee evidence" for e in plan.excluded)
+    assert len(plan.items) == 1
+    assert plan.unmapped_report[0]["task_uuid"] == "u1"
 
 
 def test_who_raised_is_not_assignee():
     pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
     t = _t("u1", COL_IN_WORK, title="x", stickers={"ffc60111-b5d0-4f03-b354-1721f00c89dd": "Илья"})
     plan, _ = pl.build_plan([t], cycle_id="c")
-    assert plan.items == []  # «Кто поднял вопрос?» не исполнитель
+    # «Кто поднял вопрос?» не исполнитель: item без доставляемого адресата (Q5 §E)
+    assert len(plan.items) == 1
+    assert not any(a.delivery_eligible for a in plan.items[0].assignments)
 
 
 def test_unknown_and_ambiguous():
@@ -399,9 +411,10 @@ def test_delivered_regardless_of_answer_state():
     s = SummaryBuilder().build(plan, responses)
     row_yes = next(r for r in s.rows if r["task_uuid"] == "u1")
     row_no = next(r for r in s.rows if r["task_uuid"] == "u2")
-    # Доставлен в обоих случаях — независимо от наличия/свежести ответа.
-    assert row_yes["delivery"] == "delivered"
-    assert row_no["delivery"] == "delivered"
+    # Q5 §G: RESOLVED не доказывает доставку — черновик готов (prepared) в обоих
+    # случаях, независимо от наличия/свежести ответа; delivered только по факту.
+    assert row_yes["delivery"] == "prepared"
+    assert row_no["delivery"] == "prepared"
     # Наличие ответа описывается отдельным полем state.
     assert row_yes["state"] == "answered"
     assert row_no["state"] is None
@@ -423,9 +436,9 @@ def test_partially_answered_task_only_part_of_tasks():
     row_u2 = next(r for r in s.rows if r["task_uuid"] == "u2")
     assert row_u1["state"] == "answered"
     assert row_u2["state"] is None
-    # Обе строки считаются доставленными (опрос один и тот же).
-    assert row_u1["delivery"] == "delivered"
-    assert row_u2["delivery"] == "delivered"
+    # Обе строки prepared (черновик готов): доставка не доказана (Q5 §G).
+    assert row_u1["delivery"] == "prepared"
+    assert row_u2["delivery"] == "prepared"
 
 
 def test_nobody_answered_all_no_response():
@@ -495,7 +508,7 @@ def test_response_matched_by_identity_not_object():
     s = SummaryBuilder().build(plan, [Response("u1", same_person, AnswerState.ANSWERED)])
     row = s.rows[0]
     assert row["state"] == "answered"
-    assert row["delivery"] == "delivered"
+    assert row["delivery"] == "prepared"  # Q5 §G: RESOLVED не доказывает доставку
 
 
 def test_not_delivered_row_for_dm_unavailable():

@@ -1,48 +1,317 @@
-"""План персональных опросов и черновики сообщений (ТЗ §27).
+"""План персональных опросов и черновики сообщений (ТЗ §27, Q5 §E–F).
 
-Один получатель — одно начальное сообщение со всеми его задачами. Карточка
-с двумя исполнителями попадает в опрос каждого. Дубликаты внутри опроса
-одного человека исключаются. Стабильная идентичность: цикл + карточка +
-получатель. Отправка не выполняется.
+Один SurveyPlanItem на каждое отобранное поручение — даже без готового
+адресата (незавершённые поручения без исполнителя остаются в списке задач,
+требующих внимания, но не порождают адресата — Q5 §A). Группировка и ключ
+строки опроса — только по числовому tg_user_id. Отправка не выполняется:
+dry_run=True, actual_delivery=False.
 """
 
 from __future__ import annotations
 
+import re
+
+from commune_secretary.membership import is_admitted
 from commune_secretary.yougile.config import YouGileConfig
 from commune_secretary.yougile.links import NO_LINK_LABEL
 from commune_secretary.yougile.models import Task
 
-from .identity import IdentityResolver, collect_assignees
-from .models import PersonRef, RecipientStatus, SurveyPlan, SurveyPlanItem
-from .task_selection import STICKER_PRIORITY, SelectionResult, TaskSelector
+from .identity import (
+    IdentityResolver,
+    MemberView,
+    build_name_index,
+    membership_state_enum,
+    merge_assignment_sources,
+    normalize_name,
+    split_assignees,
+)
+from .models import (
+    AnswerState,
+    Assignment,
+    IdentitySet,
+    PersonRef,
+    RecipientStatus,
+    SurveyPlan,
+    SurveyPlanItem,
+)
+from .task_selection import (
+    STICKER_ASSIGNEE,
+    STICKER_PRIORITY,
+    SelectionResult,
+    TaskSelector,
+)
+
+_DIGITS = re.compile(r"(\d+)")
+
+
+def stable_task_sort_key(public_id: str | None, uuid: str) -> tuple:
+    """Натуральная сортировка публичного ID (ТЗ Q5 §E): RNDM-9 перед RNDM-10.
+
+    UUID — tie-breaker. Числовые фрагменты сравниваются как числа.
+    """
+    pid = public_id or ""
+
+    def chunks(s: str) -> tuple:
+        parts = []
+        for p in _DIGITS.split(s):
+            if p == "":
+                continue
+            parts.append((int(p), "") if p.isdigit() else (-1, p))
+        return tuple(parts)
+
+    return (chunks(pid), uuid)
 
 
 def _sort_key(item: SurveyPlanItem) -> tuple:
-    """Детерминированная сортировка: приоритет (если задан), дедлайн (если
-    задан), человекочитаемый ID, uuid. Отсутствующие значения не выдумываются
-    (ТЗ §27)."""
+    """Детерминированная сортировка черновика: приоритет/дедлайн (если есть),
+    затем натуральный публичный ID и uuid. Отсутствующие значения не
+    выдумываются (ТЗ §27)."""
     prio_rank = 0 if item.priority else 1
     return (
         prio_rank,
         item.priority or "",
         item.deadline or "9999-12-31",
-        item.public_id or "",
-        item.task_uuid,
-    )
+    ) + stable_task_sort_key(item.public_id, item.task_uuid)
+
+
+def poll_row_key(cycle_id: str, plan_version: int, task_uuid: str, tg_user_id: int) -> tuple:
+    """Ключ строки опроса (ТЗ Q5 §E): (cycle_id, plan_version, task_uuid, tg_user_id)."""
+    return (cycle_id, plan_version, task_uuid, tg_user_id)
+
+
+def _item_signature(item: SurveyPlanItem) -> tuple:
+    """Подпись для сравнения дублей карточки (ТЗ Q5 §E)."""
+    ids = tuple(sorted(a.tg_user_id for a in item.assignments if a.tg_user_id is not None))
+    return (item.task_uuid, item.public_id, item.title, item.column_title, ids)
+
+
+def ready_groups(plan: SurveyPlan) -> tuple[dict[int, list[SurveyPlanItem]], list[dict]]:
+    """Готовый план по числовому tg_user_id (ТЗ Q5 §E).
+
+    Конфликт дублей task_uuid (разное содержимое) — карточка исключается из
+    готового плана с диагностической записью; остальные опросы не рушатся.
+    Идентичный дубль — одна строка. Пустой/неизвестный ключ не допускается.
+    """
+    by_uuid: dict[str, list[SurveyPlanItem]] = {}
+    for it in plan.items:
+        by_uuid.setdefault(it.task_uuid, []).append(it)
+    ready: dict[int, list[SurveyPlanItem]] = {}
+    conflicts: list[dict] = []
+    for uuid, lst in by_uuid.items():
+        if len(lst) > 1:
+            sigs = {_item_signature(i) for i in lst}
+            if len(sigs) > 1:
+                conflicts.append(
+                    {
+                        "code": "DUPLICATE_TASK_CONFLICT",
+                        "task_uuid": uuid,
+                        "copies": len(lst),
+                        "message": "duplicate task_uuid with different content",
+                    }
+                )
+                continue
+            lst = [lst[0]]  # идентичный дубль — одна строка
+        it = lst[0]
+        for a in it.assignments:
+            if a.delivery_eligible and isinstance(a.tg_user_id, int):
+                ready.setdefault(a.tg_user_id, []).append(it)
+    for tid in ready:
+        ready[tid].sort(key=_sort_key)
+    return ready, conflicts
 
 
 class SurveyPlanner:
-    """Формирование канонического плана опросов."""
+    """Формирование канонического плана опросов (ТЗ §27, Q5 §E)."""
 
     def __init__(
         self,
         resolver: IdentityResolver | None = None,
         config: YouGileConfig | None = None,
         selector: TaskSelector | None = None,
+        admin_id: int | None = None,
     ):
         self.resolver = resolver or IdentityResolver()
         self.config = config or YouGileConfig()
         self.selector = selector or TaskSelector(self.config)
+        self.admin_id = admin_id
+        self._member_views: dict[int, MemberView] = {}
+        for m in self.resolver.roster:
+            tid = getattr(m, "tg_user_id", None)
+            if tid is None:
+                continue
+            state = membership_state_enum(getattr(m, "membership_state", None))
+            can_dm = getattr(m, "can_dm", None)
+            self._member_views[tid] = MemberView(
+                tg_user_id=tid,
+                display_name=getattr(m, "display_name", None),
+                names=tuple(getattr(m, "all_names", None) or ()),
+                membership_state=state,
+                can_dm=can_dm if isinstance(can_dm, bool) else None,
+            )
+        self._name_index = build_name_index(self.resolver.roster)
+
+    # ==== Идентичность назначений (Q5 §D) ====
+
+    def _sticker_identity(self, t: Task) -> tuple[IdentitySet, list[tuple[str, str]]]:
+        """IdentitySet стикера + (raw, статус) по каждому имени."""
+        raw = t.stickers.get(STICKER_ASSIGNEE)
+        if raw is None:
+            return IdentitySet(present=False), []
+        parts = split_assignees(raw)
+        # пустая часть после «+» — диагностика исходного значения (Q5 §D)
+        empties = len([p for p in raw.split("+") if not p.strip()])
+        ids_all: set[int] = set()
+        unresolved: list[str] = []
+        per_name: list[tuple[str, str]] = []
+        for name in parts:
+            ids = self._name_index.get(normalize_name(name), set())
+            if len(ids) == 1:
+                ids_all |= ids
+                per_name.append((name, "resolved"))
+            elif len(ids) > 1:
+                unresolved.append(name)
+                per_name.append((name, "ambiguous"))
+            else:
+                unresolved.append(name)
+                per_name.append((name, "unresolved"))
+        for _ in range(empties):
+            per_name.append(("", "empty_part"))
+        return (
+            IdentitySet(
+                ids=frozenset(ids_all),
+                unresolved=tuple(unresolved),
+                # present = источник содержит назначение; полученный пустой
+                # стикер — это «нет назначения», а не неполнота (Q5 §D)
+                present=bool(ids_all or unresolved),
+                complete=True,
+            ),
+            per_name,
+        )
+
+    def _native_identity(self, t: Task) -> tuple[IdentitySet, list[tuple[str, str]]]:
+        """IdentitySet assignedUserIds + (uid, статус); карта обязательна (Q5 §C):
+        отсутствующая карта = пустая, без auto-match по именам."""
+        uids = list(t.assignee_user_ids)
+        # источник получен, когда карточка построена из ответа источника:
+        # полученный пустой список — это «пусто», а не «не получено» (Q5 §D)
+        obtained = bool(uids) or t.raw is not None
+        if not obtained:
+            return IdentitySet(present=False), []
+        ids: set[int] = set()
+        unresolved: list[str] = []
+        per_uid: list[tuple[str, str]] = []
+        for uid in uids:
+            tid = self.resolver.yougile_user_map.get(uid)
+            if tid is None:
+                unresolved.append(f"yougile:{uid}")
+                per_uid.append((uid, "unmapped"))
+            else:
+                ids.add(int(tid))
+                per_uid.append((uid, "resolved"))
+        complete = not any(s == "unmapped" for _, s in per_uid)
+        return (
+            IdentitySet(
+                ids=frozenset(ids),
+                unresolved=tuple(unresolved),
+                # present = источник содержит назначение (Q5 §D): полученный
+                # пустой assignedUserIds — «нет назначения», не неполнота
+                present=bool(ids or unresolved),
+                complete=complete,
+            ),
+            per_uid,
+        )
+
+    def _assignment_for_id(self, tg_id: int) -> Assignment:
+        view = self._member_views.get(tg_id)
+        admitted = is_admitted(view.as_admission_member() if view else None, self.admin_id)
+        can_dm = view.can_dm if view else None
+        a = Assignment(
+            source_kind="merged",
+            identity_status="resolved",
+            identity=IdentitySet(ids=frozenset({tg_id}), present=True),
+            tg_user_id=tg_id,
+            admitted=admitted,
+            can_dm=can_dm,
+        )
+        if not admitted:
+            a.excluded_reason = "NOT_ADMITTED"
+        elif can_dm is None:
+            a.excluded_reason = "DM_UNVERIFIED"
+        elif can_dm is False:
+            a.excluded_reason = "DM_UNAVAILABLE"
+        else:
+            a.delivery_eligible = True
+        return a
+
+    def _build_assignments(self, t: Task, sources) -> tuple[list[Assignment], str]:
+        """Назначения карточки + код слияния источников (Q5 §D–E)."""
+        st_set, st_rows = self._sticker_identity(t)
+        nt_set, nt_rows = self._native_identity(t)
+        ids, code = merge_assignment_sources(st_set, nt_set)
+        assignments: list[Assignment] = []
+
+        if code in (
+            "CONFLICTING_ASSIGNMENT",
+            "ASSIGNMENT_SOURCE_INCOMPLETE",
+            "ASSIGNMENT_UNRESOLVED",
+            "UNASSIGNED",
+        ):
+            # конфликт — карточка целиком: ни один возможный адресат не
+            # попадает в доставляемый план; оба множества сохранены в sources
+            reason = (
+                "CONFLICTING_ASSIGNMENT"
+                if code == "CONFLICTING_ASSIGNMENT"
+                else None
+            )
+            a = Assignment(
+                raw_source=t.stickers.get(STICKER_ASSIGNEE),
+                source_kind="merged",
+                identity_status=(
+                    "conflict" if code == "CONFLICTING_ASSIGNMENT" else "unresolved"
+                ),
+                identity=IdentitySet(
+                    ids=frozenset(),
+                    unresolved=tuple(sorted(set(st_set.unresolved) | set(nt_set.unresolved))),
+                    present=st_set.present or nt_set.present,
+                    complete=st_set.complete and nt_set.complete,
+                ),
+                admitted=None,
+                can_dm=None,
+                excluded_reason=reason,
+            )
+            assignments.append(a)
+            return assignments, code
+
+        # доказанные id + несопоставленные имена (PARTIAL_IDENTITY и т.п.)
+        for tg_id in sorted(ids):
+            assignments.append(self._assignment_for_id(tg_id))
+        for name, status in st_rows:
+            if status in ("unresolved", "ambiguous"):
+                assignments.append(
+                    Assignment(
+                        raw_source=name,
+                        source_kind="sticker",
+                        identity_status=status,
+                        identity=IdentitySet(unresolved=(name,), present=True),
+                        excluded_reason=(
+                            "AMBIGUOUS" if status == "ambiguous" else "UNRESOLVED"
+                        ),
+                    )
+                )
+        for uid, status in nt_rows:
+            if status == "unmapped":
+                assignments.append(
+                    Assignment(
+                        raw_source=f"yougile:{uid}",
+                        source_kind="native",
+                        identity_status="unresolved",
+                        identity=IdentitySet(unresolved=(f"yougile:{uid}",), present=True),
+                        excluded_reason="UNRESOLVED",
+                    )
+                )
+        return assignments, code
+
+    # ==== План (Q5 §E) ====
 
     def build_plan(
         self,
@@ -51,20 +320,31 @@ class SurveyPlanner:
         cycle_id: str,
         meeting_date: str | None = None,
         collected_at: str | None = None,
+        snapshot_checksum: str | None = None,
+        roster_version: str | None = None,
+        page_complete: bool | None = None,
     ) -> tuple[SurveyPlan, SelectionResult]:
         sel = self.selector.select(tasks)
-        plan = SurveyPlan(cycle_id=cycle_id, meeting_date=meeting_date, collected_at=collected_at)
+        plan = SurveyPlan(
+            cycle_id=cycle_id,
+            meeting_date=meeting_date,
+            collected_at=collected_at,
+            snapshot_checksum=snapshot_checksum,
+            roster_version=roster_version,
+            status="partial" if page_complete is False else "complete",
+            selection_rows=list(sel.rows),
+        )
         for t in sel.selected:
-            refs, sources = collect_assignees(t, self.resolver)
-            if not refs:
-                plan.excluded.append(
-                    {
-                        "task_uuid": t.uuid,
-                        "public_id": t.public_id,
-                        "reason": "no assignee evidence",
-                    }
+            refs, sources = collect_assignees_compat(t, self.resolver)
+            assignments, code = self._build_assignments(t, sources)
+            if code == "CONFLICTING_ASSIGNMENT":
+                sources.conflict = True
+                sources.conflict_detail = sources.conflict_detail or (
+                    "sticker and assignedUserIds present and DO NOT match"
                 )
-                continue
+            row_code = next(
+                (r["code"] for r in sel.rows if r["task_uuid"] == t.uuid), None
+            )
             item = SurveyPlanItem(
                 task_uuid=t.uuid,
                 public_id=t.public_id,
@@ -75,20 +355,35 @@ class SurveyPlanner:
                 sources=sources,
                 priority=t.sticker_value(STICKER_PRIORITY),
                 deadline=None,  # дедлайн добавляется при подтверждении поля источника
+                assignments=assignments,
+                selection_code=row_code,
+                merge_code=code,
             )
             plan.items.append(item)
+            if not any(a.delivery_eligible for a in assignments):
+                # в списке задач, требующих внимания, но без адресата (Q5 §A)
+                plan.unmapped_report.append(
+                    {
+                        "task_uuid": t.uuid,
+                        "public_id": t.public_id,
+                        "title": t.title,
+                        "merge_code": code,
+                        "reasons": sorted(
+                            {a.excluded_reason for a in assignments if a.excluded_reason}
+                        ),
+                    }
+                )
         for ex in sel.excluded:
             plan.excluded.append(ex)
         plan.diagnostics = list(sel.diagnostics)
-        # сортировка по получателям: у каждого получателя детерминированный порядок
         plan.items.sort(key=_sort_key)
         return plan, sel
 
-    # ==== Черновики сообщений (ТЗ §27.1) ====
+    # ==== Черновики сообщений (ТЗ §27.1, Q5 §F) ====
 
     @staticmethod
-    def draft_for_person(person: PersonRef, items: list[SurveyPlanItem], plan: SurveyPlan) -> str:
-        """Черновик одного начального сообщения со всеми задачами."""
+    def draft_for_person(person, items: list[SurveyPlanItem], plan: SurveyPlan) -> str:
+        """Legacy-черновик (ТЗ §27.1): сохранён для старого контура тестов."""
         lines = [
             "Подготовка к собранию",
             "",
@@ -109,15 +404,65 @@ class SurveyPlanner:
         lines.append("«Есть препятствие», комментарий.")
         return "\n".join(lines)
 
-    def build_drafts(self, plan: SurveyPlan) -> dict[str, str]:
-        """Черновики по группам получателей (ТЗ §27.1).
+    @staticmethod
+    def normative_draft(
+        display_name: str, items: list[SurveyPlanItem], meeting_date: str | None
+    ) -> str:
+        """Черновик нормативного вида (ТЗ Q5 §F) — точный текст.
 
-        Ключ группы — устойчивая идентичность человека (§27.3, как в
-        assignment_key): member_tg_id, затем raw_name, затем yougile-кандидаты.
-        Отображаемое имя влияет только на текст черновика, не на группировку:
-        один человек со стикером «Лёша» и display_name «Алексей» получает один
-        черновик. Отдельно возвращаются группы с неподтверждёнными
-        получателями — они не готовы к отправке (ТЗ §26.4).
+        Состояние карточки — название колонки; сроки не выдумываются; чужие
+        поручения не подмешиваются. Контекст — только дословный при
+        необходимости, без LLM-пересказа.
+        """
+        date_ru = ""
+        if meeting_date:
+            parts = meeting_date.split("-")
+            if len(parts) == 3:
+                date_ru = f"{parts[2]}.{parts[1]}.{parts[0]}"
+        lines = [f"Опрос по поручениям к собранию {date_ru}".rstrip(), ""]
+        n = len(items)
+        lines.append(f"{display_name}, у тебя {n} открытых поручений.")
+        lines.append("")
+        for i, item in enumerate(items, 1):
+            pid = item.public_id or item.task_uuid
+            lines.append(f"{i}. {item.title} ({pid})")
+            lines.append(f"   Состояние в YouGile: {item.column_title or 'неизвестно'}")
+            if item.url:
+                lines.append(f"   Ссылка: {item.url}")
+            else:
+                lines.append(f"   Ссылка: {pid} (ссылка не подтверждена)")
+            lines.append("")
+        lines.append("Отметь актуальное состояние каждого поручения.")
+        lines.append("При необходимости оставь комментарий.")
+        return "\n".join(lines) + "\n"
+
+    def build_recipient_documents(
+        self, plan: SurveyPlan
+    ) -> tuple[dict[str, str], dict[int, list[SurveyPlanItem]]]:
+        """Файлы recipient-NNN.md + приватная карта индекса (ТЗ Q5 §F).
+
+        Имена файлов без имён/токенов/path traversal: только порядковый номер.
+        Недоставляемые документы не создаются: только delivery_eligible.
+        """
+        ready, _conflicts = ready_groups(plan)
+        docs: dict[str, str] = {}
+        index: dict[str, int] = {}
+        ordered_ids = sorted(ready)
+        for no, tg_id in enumerate(ordered_ids, 1):
+            items = ready[tg_id]
+            view = self._member_views.get(tg_id)
+            name = (view.display_name if view else None) or f"recipient-{no:03d}"
+            docs[f"recipient-{no:03d}.md"] = self.normative_draft(
+                name, items, plan.meeting_date
+            )
+            index[str(tg_id)] = no
+        plan.recipient_index = index
+        return docs, ready
+
+    def build_drafts(self, plan: SurveyPlan) -> dict[str, str]:
+        """Черновики по группам получателей (ТЗ §27.1, legacy-контур).
+
+        Ключ группы — устойчивая идентичность: member_tg_id, затем raw_name.
         """
         drafts: dict[str, str] = {}
         by_person: dict[str, tuple[PersonRef, list[SurveyPlanItem]]] = {}
@@ -155,3 +500,46 @@ class SurveyPlanner:
         """Стабильная идентичность пары (ТЗ §27.3)."""
         ident = person.member_tg_id if person.member_tg_id else person.raw_name
         return f"{cycle_id}:{task_uuid}:{ident}"
+
+
+def collect_assignees_compat(t: Task, resolver: IdentityResolver):
+    """Сбор PersonRef (legacy-совместимость) + источников назначения.
+
+    Автор и «Кто поднял вопрос?» не используются (ТЗ §25.3 п.7–8).
+    """
+    src = resolver.resolve_task(t)
+    refs: list[PersonRef] = []
+    seen: set[str] = set()
+    for name in src.sticker_names:
+        key = normalize_name(name)
+        if key in seen:
+            continue
+        seen.add(key)
+        refs.append(resolver.resolve(name))
+    for uid in src.assigned_user_ids:
+        tid = resolver.yougile_user_map.get(uid)
+        if tid is not None:
+            m = next(
+                (x for x in resolver.roster if getattr(x, "tg_user_id", None) == tid), None
+            )
+            refs.append(
+                PersonRef(
+                    raw_name=getattr(m, "display_name", None),
+                    member_tg_id=tid,
+                    member_display_name=getattr(m, "display_name", None),
+                    status=RecipientStatus.RESOLVED if m is not None else RecipientStatus.UNKNOWN_PERSON,
+                )
+            )
+        else:
+            refs.append(
+                PersonRef(
+                    raw_name=None,
+                    status=RecipientStatus.UNKNOWN_PERSON,
+                    candidates=[f"yougile_user:{uid}"],
+                )
+            )
+    return refs, src
+
+
+# Ответы исполнителя описываются только действующим enum (ТЗ Q5 §F).
+ANSWER_ACTIONS = tuple(s.value for s in AnswerState)

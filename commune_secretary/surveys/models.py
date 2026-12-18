@@ -27,11 +27,51 @@ class AnswerState(StrEnum):
 
 
 class DeliveryState(StrEnum):
-    """Состояние доставки опроса (не смешивается с ответом, ТЗ §28)."""
+    """Состояние доставки опроса (не смешивается с ответом, ТЗ §28/Q5 §G)."""
 
     DELIVERED = "delivered"
+    PREPARED = "prepared"  # черновик готов; факт доставки не зафиксирован
+    FAILED = "failed"
+    UNKNOWN = "unknown"
     NOT_DELIVERED = "not_delivered"
     NOT_PLANNED = "not_planned"  # черновик без подтверждённого получателя
+
+
+class AnswerFact(StrEnum):
+    """Ответ получателя (ТЗ Q5 §G): none | partial | complete."""
+
+    NONE = "none"
+    PARTIAL = "partial"
+    COMPLETE = "complete"
+
+
+@dataclass(frozen=True)
+class PollFacts:
+    """Факты одной строки опроса (ТЗ Q5 §G, вход aggregate_recipient)."""
+
+    task_uuid: str
+    delivery: str = "not_planned"  # not_planned|prepared|failed|unknown|delivered
+    answer: str = "none"  # none|partial|complete
+    invalid: bool = False  # ответ без доставки и т.п. — только диагностика
+
+
+@dataclass(frozen=True)
+class IdentitySet:
+    """Идентичность назначения (ТЗ Q5 §D).
+
+    ids — подтверждённые Telegram ID; unresolved — имена/uid, не
+    сопоставленные с реестром; present — источник получен; complete —
+    сведения полны (False = источник прочитан частично, это не «пусто»).
+    """
+
+    ids: frozenset[int] = frozenset()
+    unresolved: tuple[str, ...] = ()
+    present: bool = False
+    complete: bool = True
+
+    @property
+    def empty(self) -> bool:
+        return not self.ids and not self.unresolved
 
 
 @dataclass
@@ -57,6 +97,27 @@ class AssigneeSource:
 
 
 @dataclass
+class Assignment:
+    """Назначение в плане (ТЗ Q5 §E): сырой источник, идентичность, допуск.
+
+    delivery_eligible — отдельное поле: статус resolved И допуск И can_dm is
+    True. excluded_reason — причина недоступности адресата:
+    DM_UNVERIFIED | DM_UNAVAILABLE | NOT_ADMITTED | UNRESOLVED | AMBIGUOUS |
+    CONFLICTING_ASSIGNMENT.
+    """
+
+    raw_source: str | None = None  # дословное значение стикера / native uid
+    source_kind: str = "sticker"  # sticker | native | merged
+    identity_status: str = "unresolved"  # resolved | unresolved | ambiguous | conflict
+    identity: IdentitySet | None = None
+    tg_user_id: int | None = None
+    admitted: bool | None = None
+    can_dm: bool | None = None
+    delivery_eligible: bool = False
+    excluded_reason: str | None = None
+
+
+@dataclass
 class SurveyPlanItem:
     """Задача в плане опроса (ТЗ §27)."""
 
@@ -69,6 +130,10 @@ class SurveyPlanItem:
     sources: AssigneeSource
     priority: str | None = None
     deadline: str | None = None
+    # Q5 §E: назначения с полными фактами допуска и причина исключения
+    assignments: list[Assignment] = field(default_factory=list)
+    selection_code: str | None = None  # код нормативного отбора (§A)
+    merge_code: str | None = None  # код слияния источников назначения (§D)
 
 
 @dataclass
@@ -82,6 +147,17 @@ class SurveyPlan:
     items: list[SurveyPlanItem] = field(default_factory=list)
     excluded: list[dict] = field(default_factory=list)  # диагностические причины исключения
     diagnostics: list[dict] = field(default_factory=list)
+    # Q5 §E: провенанс плана. dry_run/actual_delivery фиксируют, что план —
+    # черновик: никакой отправки этим контуром не выполняется.
+    snapshot_checksum: str | None = None
+    roster_version: str | None = None
+    rules_version: str = "q5-1"
+    dry_run: bool = True
+    actual_delivery: bool = False
+    status: str = "complete"  # complete | partial (неполный снимок)
+    selection_rows: list[dict] = field(default_factory=list)  # решение по каждой карточке
+    recipient_index: dict[str, int] = field(default_factory=dict)  # приватная карта: tg id -> №
+    unmapped_report: list[dict] = field(default_factory=list)  # несопоставленные назначения
 
     def by_recipient(self) -> dict[str, list[SurveyPlanItem]]:
         """Группировка по получателю: один человек — один опрос (ТЗ §27)."""

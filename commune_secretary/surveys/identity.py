@@ -12,16 +12,115 @@ from __future__ import annotations
 
 import unicodedata
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from commune_secretary.yougile.models import Task
 
-from .models import AssigneeSource, PersonRef, RecipientStatus
+from .models import AssigneeSource, IdentitySet, PersonRef, RecipientStatus
 from .task_selection import STICKER_ASSIGNEE
 
 ASSIGNEE_STICKER = STICKER_ASSIGNEE
 WHO_RAISED_STICKER = "ffc60111-b5d0-4f03-b354-1721f00c89dd"  # «Кто поднял вопрос?»
 
 ASSIGNEE_SPLITTERS = ("+",)  # подтверждённый разделитель (ТЗ §25.4)
+
+
+def membership_state_enum(value: object):
+    """Строгое приведение состояния к MembershipState (ТЗ Q5 §C).
+
+    Отсутствующее/неизвестное значение НЕ становится active: возвращает None
+    (= unknown), is_admitted для такой записи — False.
+    """
+    from commune_secretary.domain import MembershipState
+    from commune_secretary.membership import MEMBERSHIP_STATES
+
+    if value is None:
+        return None
+    if isinstance(value, MembershipState):
+        return value
+    v = str(getattr(value, "value", value)).strip().casefold()
+    for st in MEMBERSHIP_STATES:
+        if st.value == v:
+            return st
+    return None  # неизвестное состояние — не догадка
+
+
+@dataclass
+class MemberView:
+    """Нормализованный вид участника реестра для допуска (ТЗ Q5 §C–E)."""
+
+    tg_user_id: int | None
+    display_name: str | None
+    names: tuple[str, ...] = ()
+    membership_state: object = None  # MembershipState | None (None = unknown)
+    can_dm: bool | None = None  # None = unknown: нет сохранённого свидетельства
+
+    def as_admission_member(self):
+        """Объект для membership.is_admitted (саму функцию не менять, Q5 §E)."""
+        from commune_secretary.domain import MembershipState
+
+        class _M:
+            pass
+
+        obj = _M()
+        obj.tg_user_id = self.tg_user_id
+        obj.membership_state = (
+            self.membership_state if isinstance(self.membership_state, MembershipState) else None
+        )
+        return obj
+
+
+def build_name_index(
+    members, explicit_aliases: Mapping[str, int] | None = None
+) -> dict[str, set[int]]:
+    """Имя -> множество tg id (ТЗ Q5 §D): не выбирается один победитель.
+
+    Два разных имени одного человека объединяются по tg_user_id (в множестве
+    один id); два человека с одинаковым именем — неоднозначность (два id).
+    Псевдоним на отсутствующую запись участника не создаёт — отбрасывается.
+    """
+    index: dict[str, set[int]] = {}
+    for m in members:
+        tid = getattr(m, "tg_user_id", None)
+        if tid is None:
+            continue  # запись без ID — только диагностика несопоставленных
+        names = [getattr(m, "display_name", None) or ""]
+        names += [n for n in (getattr(m, "all_names", None) or []) if n]
+        for n in names:
+            key = normalize_name(n)
+            if key:
+                index.setdefault(key, set()).add(tid)
+    known_ids = {tid for ids in index.values() for tid in ids}
+    for alias, tid in (explicit_aliases or {}).items():
+        key = normalize_name(alias)
+        if key and tid in known_ids:
+            index.setdefault(key, set()).add(tid)
+    return index
+
+
+def merge_assignment_sources(
+    sticker: IdentitySet, native: IdentitySet
+) -> tuple[frozenset[int], str]:
+    """Слияние двух источников назначения (ТЗ Q5 §D).
+
+    Возвращает (ids, code). Конфликт -> пустое множество: ни один из
+    возможных адресатов карточки не попадает в доставляемый план; оба
+    множества и неизвестные значения сохраняет вызывающий (модель плана).
+    """
+    if not sticker.complete or not native.complete:
+        return frozenset(), "ASSIGNMENT_SOURCE_INCOMPLETE"
+    if sticker.present and native.present:
+        if sticker.unresolved or native.unresolved or sticker.ids != native.ids:
+            return frozenset(), "CONFLICTING_ASSIGNMENT"
+        if not sticker.ids:
+            return frozenset(), "ASSIGNMENT_UNRESOLVED"
+        return sticker.ids, "SOURCES_MATCH"
+    if not sticker.present and not native.present:
+        return frozenset(), "UNASSIGNED"
+    only = sticker if sticker.present else native
+    if only.unresolved:
+        return only.ids, "PARTIAL_IDENTITY"
+    return only.ids, "IDENTITY_RESOLVED"
 
 
 def normalize_name(name: str) -> str:

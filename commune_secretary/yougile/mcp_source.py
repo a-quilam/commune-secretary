@@ -479,6 +479,7 @@ class MCPSource(BaseSource):
         cursor: str | None = None
         complete = True
         page_errors: list = []
+        total: int | None = None  # Q5 §B: заявленный источником totalItems
 
         for _ in range(MAX_PAGES):
             call_args = dict(args)
@@ -490,6 +491,10 @@ class MCPSource(BaseSource):
                 complete = False
                 break
             raw_pages.append(data)
+            for tv in (data.get("totalItems"), data.get("total")):
+                if isinstance(tv, int) and not isinstance(tv, bool):
+                    total = tv
+                    break
             nxt = data.get("nextCursor") or data.get("cursor") or None
             page = None
             for key in list_keys:
@@ -499,7 +504,13 @@ class MCPSource(BaseSource):
             if page is None:
                 if nxt in ("", None):
                     # последняя пустая страница без ключа списка — пустой результат
-                    return Result(items=items, complete=True, raw_pages=raw_pages)
+                    return Result(
+                        items=items,
+                        complete=True,
+                        raw_pages=raw_pages,
+                        total=total,
+                        pages=len(raw_pages),
+                    )
                 # Y1: страница без ожидаемого ключа списка и с курсором —
                 # не «пусто», а незавершённая пагинация
                 page_errors.append(
@@ -521,7 +532,9 @@ class MCPSource(BaseSource):
                     seen_ids.add(eid)
                 items.append(raw)
             if nxt in ("", None):
-                return Result(items=items, complete=True, raw_pages=raw_pages)
+                return Result(
+                    items=items, complete=True, raw_pages=raw_pages, total=total, pages=len(raw_pages)
+                )
             if nxt in seen_cursors:
                 complete = False  # повторяющийся курсор — полнота не гарантируется
                 break
@@ -537,7 +550,14 @@ class MCPSource(BaseSource):
                     last_cursor=cursor,
                 )
             )
-        return Result(items=items, complete=False, errors=page_errors, raw_pages=raw_pages)
+        return Result(
+            items=items,
+            complete=False,
+            errors=page_errors,
+            raw_pages=raw_pages,
+            total=total,
+            pages=len(raw_pages),
+        )
 
     def get_project_structure(self) -> dict:
         return self.call_tool(

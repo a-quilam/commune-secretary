@@ -15,14 +15,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime, time, timedelta
+
 from .models import (
     AnswerState,
     DeliveryState,
+    PollFacts,
     RecipientStatus,
     Response,
     SurveyPlan,
     SurveySummary,
 )
+from .planning import poll_row_key
 
 
 def _person_key(person) -> str:
@@ -180,12 +184,12 @@ class SummaryBuilder:
 
     @staticmethod
     def _delivery(person, has_answer: bool) -> str:
-        # Состояние доставки описывает доставку опроса, а не наличие ответа:
-        # для допущенного получателя опрос считается доставленным; наличие
-        # ответа описывается отдельным полем state (§19 сводки).
+        # Q5 §G: RESOLVED/допуск не доказывают доставку. Без зафиксированного
+        # факта доставки опрос допущенному получателю — «prepared» (черновик
+        # готов); наличие ответа описывается отдельным полем state (§19).
         del has_answer  # параметр оставлен для совместимости подписи
         if person.status is RecipientStatus.RESOLVED:
-            return DeliveryState.DELIVERED.value
+            return DeliveryState.PREPARED.value
         if person.status in (RecipientStatus.NOT_ADMITTED, RecipientStatus.DM_UNAVAILABLE):
             return DeliveryState.NOT_DELIVERED.value
         return DeliveryState.NOT_PLANNED.value
@@ -268,3 +272,206 @@ def render_summary_text(summary: SurveySummary) -> str:
 
 def _uniq(seq: list[str]) -> list[str]:
     return list(dict.fromkeys(seq))
+
+
+# ==== Q5 §G: агрегат по получателю, дедлайн, сценарии §11.3 ====
+
+_DELIVERY_STATES = ("not_planned", "prepared", "failed", "unknown", "delivered")
+_ANSWER_STATES = ("none", "partial", "complete")
+
+
+def aggregate_recipient(rows: tuple[PollFacts, ...]) -> dict:
+    """Сводка одного получателя по §11.2 (ТЗ Q5 §G).
+
+    Дубликат task_uuid -> ValueError("duplicate expected task"). Delivery и
+    Answer независимы: RESOLVED/can_dm не доказывают доставку. Статус:
+    answered | partially_answered | no_response | not_polled; dry-run без
+    моделирования доставки (все prepared) -> not_polled, никто не «не
+    ответивший». Ответ без доставки -> invalid-счётчик, без искусственного
+    receipt.
+    """
+    seen: set[str] = set()
+    for r in rows:
+        if r.task_uuid in seen:
+            raise ValueError("duplicate expected task")
+        seen.add(r.task_uuid)
+
+    counters = {
+        "expected": len(rows),
+        "delivered": 0,
+        "prepared": 0,
+        "not_planned": 0,
+        "failed_delivery": 0,
+        "unknown_delivery": 0,
+        "completed": 0,
+        "partial": 0,
+        "no_response": 0,
+        "invalid": 0,
+    }
+    for r in rows:
+        if r.delivery not in _DELIVERY_STATES or r.answer not in _ANSWER_STATES:
+            counters["invalid"] += 1
+            continue
+        is_invalid = r.invalid or (r.delivery != "delivered" and r.answer != "none")
+        if is_invalid:
+            counters["invalid"] += 1  # ответ без доставки — только диагностика
+        if r.delivery == "delivered":
+            counters["delivered"] += 1
+        elif r.delivery == "prepared":
+            counters["prepared"] += 1
+        elif r.delivery == "not_planned":
+            counters["not_planned"] += 1
+        elif r.delivery == "failed":
+            counters["failed_delivery"] += 1
+        elif r.delivery == "unknown":
+            counters["unknown_delivery"] += 1
+        if r.answer == "complete":
+            counters["completed"] += 1  # факт ответа отдельно (ТЗ §97: раздельные счётчики)
+        elif r.answer == "partial":
+            counters["partial"] += 1
+        if not is_invalid and r.delivery == "delivered" and r.answer == "none":
+            counters["no_response"] += 1
+
+    delivered_rows = [r for r in rows if r.delivery == "delivered"]
+    if any(r.answer == "complete" for r in delivered_rows):
+        status = "answered"
+    elif any(r.answer == "partial" for r in delivered_rows):
+        status = "partially_answered"
+    elif delivered_rows and all(r.answer == "none" for r in delivered_rows):
+        status = "no_response"
+    else:
+        status = "not_polled"
+    return {"status": status, **counters}
+
+
+def surveys_deadline(now: datetime) -> datetime:
+    """Строгий дедлайн ответа (ТЗ Q5 §G): вторник 21:30 MSK, t < deadline.
+
+    Часовой пояс фиксированный (Europe/Moscow); текущее время процесса не
+    используется — now передаётся через Clock (в тестах FakeClock). В зазоре
+    вторника 21:30..22:00 (конец цикла до старта нового) ответ отвергается.
+    """
+    from zoneinfo import ZoneInfo
+
+    msk = ZoneInfo("Europe/Moscow")
+    local = now.astimezone(msk)
+    d = local.date()
+    days_since_tue = (d.weekday() - 1) % 7  # вторник текущей недели
+    d0 = datetime.combine(d - timedelta(days=days_since_tue), time(21, 30), tzinfo=msk)
+    if local < d0:
+        return d0  # будущий дедлайн текущего цикла
+    if local < d0.replace(hour=22, minute=0):
+        return d0  # зазор вт 21:30..22:00: t >= deadline -> отвергнуто
+    return d0 + timedelta(days=7)  # новый цикл: дедлайн следующего вторника
+
+
+def accept_response_at(now: datetime) -> bool:
+    """Ответ принимается строго ДО вторника 21:30 MSK; при t == deadline — нет."""
+    return now < surveys_deadline(now)
+
+
+class AnswerAcceptor:
+    """Приём ответов по ключу (cycle_id, plan_version, task_uuid, tg_user_id).
+
+    Чужой цикл / старая версия / неизвестный UUID / чужой получатель ->
+    отвергнуты с диагностикой (ТЗ Q5 §G). Повтор идентичного ответа
+    идемпотентен; иной payload — диагностируемый конфликт. Дедлайн — строго
+    t < вторник 21:30 MSK через переданный момент времени (Clock в тестах),
+    не текущее время процесса. Никакого write-back.
+    """
+
+    def __init__(self, plan, *, ready: dict[int, list] | None = None):
+        self.plan = plan
+        from .planning import ready_groups
+
+        self.ready = ready if ready is not None else ready_groups(plan)[0]
+        self.known_uuids = {it.task_uuid for it in plan.items}
+        self._received: dict[tuple, list[dict]] = {}
+
+    def accept(
+        self,
+        *,
+        cycle_id: str,
+        plan_version: int,
+        task_uuid: str,
+        tg_user_id: int,
+        payload: dict,
+        now: datetime,
+    ) -> tuple[bool, str]:
+        """Приём ответа; момент now обязателен — дедлайн проверяется всегда."""
+        if cycle_id != self.plan.cycle_id:
+            return False, "foreign_cycle"
+        if plan_version != self.plan.version:
+            return False, "stale_plan_version"
+        if task_uuid not in self.known_uuids:
+            return False, "unknown_task"
+        if tg_user_id not in self.ready or task_uuid not in {
+            i.task_uuid for i in self.ready[tg_user_id]
+        }:
+            return False, "unknown_recipient"
+        if not accept_response_at(now):
+            return False, "deadline_passed"
+        key = poll_row_key(cycle_id, plan_version, task_uuid, tg_user_id)
+        prev = self._received.get(key)
+        if prev:
+            if prev[-1] == payload:
+                return True, "idempotent"  # повтор идентичного ответа — без изменений
+            return False, "conflicting_payload"  # иной payload — конфликт
+        self._received[key] = [dict(payload)]
+        return True, "accepted"
+
+
+def build_scenario_facts(
+    plan,
+    scenario: str,
+    *,
+    clock=None,
+) -> tuple[dict[int, list[PollFacts]], list[dict]]:
+    """Детерминированные факты сценария §11.3 (ТЗ Q5 §G).
+
+    Возвращает (факты по каждому delivery_eligible получателю — ключ
+    числовой tg id, события-диагностики сценария). Никакой сети и
+    настоящей доставки: delivery только синтетический.
+    """
+    from .planning import ready_groups
+
+    ready, conflicts = ready_groups(plan)
+    facts: dict[int, list[PollFacts]] = {}
+    events: list[dict] = []
+    for tg_id, items in sorted(ready.items()):
+        rows: list[PollFacts] = []
+        for item in items:
+            if scenario == "s01_dry_run":
+                rows.append(PollFacts(task_uuid=item.task_uuid, delivery="prepared"))
+            elif scenario == "s02_all_answered":
+                rows.append(
+                    PollFacts(task_uuid=item.task_uuid, delivery="delivered", answer="complete")
+                )
+            elif scenario == "s03_no_responses":
+                rows.append(PollFacts(task_uuid=item.task_uuid, delivery="delivered"))
+            elif scenario == "s04_partial":
+                rows.append(
+                    PollFacts(task_uuid=item.task_uuid, delivery="delivered", answer="partial")
+                )
+            elif scenario == "s05_answer_without_delivery":
+                rows.append(
+                    PollFacts(
+                        task_uuid=item.task_uuid,
+                        delivery="prepared",
+                        answer="complete",
+                        invalid=True,
+                    )
+                )
+                events.append(
+                    {"code": "invalid_answer_without_delivery", "task_uuid": item.task_uuid}
+                )
+            elif scenario == "s06_delivery_failed":
+                rows.append(PollFacts(task_uuid=item.task_uuid, delivery="failed"))
+            elif scenario == "s07_delivery_unknown":
+                rows.append(PollFacts(task_uuid=item.task_uuid, delivery="unknown"))
+            else:
+                raise ValueError(f"unknown scenario: {scenario}")
+        facts[tg_id] = rows
+    for c in conflicts:
+        events.append({"code": c["code"], "task_uuid": c["task_uuid"]})
+    return facts, events

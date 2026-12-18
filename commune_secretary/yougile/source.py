@@ -47,6 +47,10 @@ class Result:
     complete: bool = True
     errors: list = field(default_factory=list)  # неполные/ошибочные объекты
     raw_pages: list = field(default_factory=list)  # сырые ответы страниц (для снимка)
+    # Q5 §B: итог пагинации. total — заявленный источником totalItems (если
+    # получен); pages — число прочитанных страниц. None/0 = сведения не получены.
+    total: int | None = None
+    pages: int = 0
 
     @property
     def errors_by_id(self) -> dict[str, Exception]:

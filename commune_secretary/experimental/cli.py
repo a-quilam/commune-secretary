@@ -18,8 +18,9 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import MutableMapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from commune_secretary.meeting.diagnostics import build_diagnostics_json, build_diagnostics_markdown
 from commune_secretary.meeting.models import Completeness
@@ -36,6 +37,10 @@ from commune_secretary.yougile.config import SourceDiagnostics, YouGileConfig
 from commune_secretary.yougile.mcp_source import MCP_ENDPOINT_DEFAULT, MCPSource
 from commune_secretary.yougile.snapshot_source import SnapshotSource
 from commune_secretary.yougile.snapshots import SnapshotStore
+
+if TYPE_CHECKING:
+    from commune_secretary.surveys.models import SurveyPlan
+    from commune_secretary.surveys.planning import SurveyPlanner
 
 EXIT_OK = 0
 EXIT_SOURCE_ERROR = 2
@@ -828,58 +833,337 @@ def cmd_list_tools(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+TASKS_SNAPSHOT_SCHEMA = "surveys-tasks/1"
+
+
+def _task_json_entry(t) -> dict:
+    """Машинное представление карточки для снимка/плана (без description)."""
+    return {
+        "uuid": t.uuid,
+        "public_id": t.public_id,
+        "title": t.title,
+        "column_id": t.column_id,
+        "completed": t.completed,
+        "archived": getattr(t, "archived", None),
+        "stickers": dict(t.stickers),
+        "assigned_user_ids": list(getattr(t, "assigned_user_ids", ()) or ()),
+        "url": getattr(t, "url", None),
+    }
+
+
+def _tasks_corpus_checksum(origin: str, tasks: list, stickers: list) -> str:
+    """Checksum корпуса задач (ТЗ Q5 §B): тот же подсчёт, что и в снимке."""
+    from commune_secretary.yougile.snapshots import content_sha256
+
+    body = {
+        "data_origin": origin,
+        "tasks": [_task_json_entry(t) for t in tasks],
+        "stickers": [
+            {"uuid": s.uuid, "title": s.title, "value_type": getattr(s, "value_type", None)}
+            for s in stickers
+        ],
+    }
+    return content_sha256(body)
+
+
+def _tasks_snapshot_payload(
+    *, origin: str, tasks: list, stickers: list, page_complete: bool, total: int | None, pages: int
+) -> dict:
+    """Полный снимок открытых карточек доски (ТЗ Q5 §B).
+
+    Переписки не читаются; description не сохраняется (кандидаты отбираются
+    позже, на фазе плана); стикеры — uuid -> сырой текст.
+    """
+    from commune_secretary.clock import SystemClock
+    from commune_secretary.yougile.snapshots import content_sha256
+
+    body = {
+        "data_origin": origin,
+        "tasks": [_task_json_entry(t) for t in tasks],
+        "stickers": [
+            {"uuid": s.uuid, "title": s.title, "value_type": getattr(s, "value_type", None)}
+            for s in stickers
+        ],
+    }
+
+    return {
+        "kind": "surveys_tasks_snapshot",
+        "schema_version": TASKS_SNAPSHOT_SCHEMA,
+        "config_version": CORE_VERSION,
+        "collected_at": SystemClock().now().astimezone(UTC).isoformat(),
+        "page_complete": bool(page_complete),
+        "total": total,
+        "pages": pages,
+        "checksum": content_sha256(body),
+        **body,
+    }
+
+
+def _validate_out_path(outdir: Path, name: str) -> Path:
+    """Путь внутри защищённого каталога (ТЗ Q5 §B): обход через «..» запрещён."""
+    full = (outdir / name).resolve()
+    base = outdir.resolve()
+    if base != full and base not in full.parents:
+        raise ValueError(f"output path escapes protected directory: {name}")
+    return full
+
+
+def _read_tasks_snapshot_file(path: str) -> dict | None:
+    """Читает файл и распознаёт tasks-снимок по kind (ТЗ Q5 §B).
+
+    Возвращает dict снимка, если это surveys_tasks_snapshot, иначе None
+    (обычный meeting-снимок обрабатывается SnapshotSource).
+    """
+    try:
+        head = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(head, dict) and head.get("kind") == "surveys_tasks_snapshot":
+        return head
+    return None
+
+
 def cmd_capture_tasks(args: argparse.Namespace) -> int:
-    """Снимок открытых задач доски (ТЗ §15/§23) с сохранением в файл."""
-    src = _open_source(args)
-    if src is None:
-        print("choose exactly one source: --mcp | --snapshot <file> | --synthetic")
+    """Снимок ВСЕХ открытых карточек целевой доски (ТЗ Q5 §B).
+
+    --mcp: полный перечень (все колонки, включая неподходящие) с
+    пагинацией; --snapshot <file>: чтение сохранённого tasks-снимка без
+    сети (kind распознаётся ДО _open_source, чтобы tasks-снимок не попадал
+    в meeting-схему); checksum снимка проверяется повторным подсчётом.
+    Никакого fallback MCP->синтетика. Файл 0600 с момента создания,
+    каталог 0700, запись атомарная, существующий снимок не
+    перезаписывается; провенанс (collected_at/data_origin/checksum)
+    сохраняется из исходного снимка.
+    """
+    outdir_arg = getattr(args, "out", None)
+    if not outdir_arg:
+        print("capture-tasks requires --out DIR (protected output directory)")
         return EXIT_VALIDATION
     try:
-        if isinstance(src, MCPSource):
-            src.initialize()
-            origin = "real_yougile"
+        from commune_secretary.yougile.snapshots import content_sha256
+
+        tasks_snap = None
+        snap_file = getattr(args, "snapshot", None)
+        if snap_file and not getattr(args, "mcp", False):
+            tasks_snap = _read_tasks_snapshot_file(snap_file)
+        if tasks_snap is not None:
+            # replay tasks-снимка без сети и без _open_source (ТЗ Q5 §B)
+            body = {
+                "data_origin": tasks_snap.get("data_origin") or "snapshot",
+                "tasks": tasks_snap.get("tasks") or [],
+                "stickers": tasks_snap.get("stickers") or [],
+            }
+            checksum = content_sha256(body)
+            if tasks_snap.get("checksum") not in (None, checksum):
+                print("VALIDATION_ERROR: tasks snapshot checksum mismatch")
+                return EXIT_VALIDATION
+            payload = {
+                "kind": "surveys_tasks_snapshot",
+                "schema_version": TASKS_SNAPSHOT_SCHEMA,
+                "config_version": CORE_VERSION,
+                # провенанс исходного снимка сохраняется, не время replay
+                "collected_at": tasks_snap.get("collected_at"),
+                "page_complete": bool(tasks_snap.get("page_complete")),
+                "total": tasks_snap.get("total"),
+                "pages": int(tasks_snap.get("pages") or 0),
+                "checksum": checksum,
+                **body,
+            }
+            tasks_count = len(payload["tasks"])
+            origin = payload["data_origin"]
         else:
-            origin = getattr(src, "source_kind", "synthetic")
-        tasks = list(src.list_open_tasks().items)
-        stickers = list(src.list_stickers().items)
-        outdir = Path(args.out) if args.out else Path("research/yougile-core/tasks")
+            src = _open_source(args)
+            if src is None:
+                print("choose exactly one source: --mcp | --snapshot <file>")
+                return EXIT_VALIDATION
+            if isinstance(src, MCPSource):
+                src.initialize()
+                res = src.list_open_tasks()
+                payload = _tasks_snapshot_payload(
+                    origin="real_yougile",
+                    tasks=list(res.items),
+                    stickers=list(src.list_stickers().items),
+                    page_complete=bool(res.complete),
+                    total=res.total,
+                    pages=res.pages,
+                )
+            elif isinstance(src, SnapshotSource) and snap_file:
+                # meeting-снимок загружен, но это не tasks-снимок (ТЗ Q5 §B):
+                # capture-tasks работает только со своим снимком
+                print("VALIDATION_ERROR: not a surveys tasks snapshot")
+                return EXIT_VALIDATION
+            else:
+                print("capture-tasks requires --mcp or --snapshot <file> (no synthetic fallback)")
+                return EXIT_VALIDATION
+            tasks_count = len(payload["tasks"])
+            origin = payload["data_origin"]
+        outdir = Path(outdir_arg)
         outdir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "data_origin": origin,
-            "tasks": [_task_json(t) for t in tasks],
-            "stickers": [
-                {"uuid": s.uuid, "title": s.title, "value_type": getattr(s, "value_type", None)}
-                for s in stickers
-            ],
-        }
-        path = outdir / "open_tasks.json"
+        os.chmod(outdir, 0o700)
+        ts = (payload["collected_at"] or "").replace("-", "").replace(":", "").replace("+00:00", "Z")
+        name = f"surveys-tasks-{ts}.json"
+        path = _validate_out_path(outdir, name)
+        if path.exists():
+            # новая версия = новый файл; перезапись снимка запрещена (ТЗ Q5 §B)
+            print(f"VALIDATION_ERROR: snapshot already exists: {path}")
+            return EXIT_VALIDATION
         _write(path, json.dumps(payload, ensure_ascii=False, indent=1))
-        print(f"tasks captured: {len(tasks)}; origin: {origin}; artifacts: {path}")
+        print(f"tasks captured: {tasks_count}; origin: {origin}")
+        print(f"page_complete: {payload['page_complete']}; total: {payload['total']}; pages: {payload['pages']}")
+        print(f"checksum: {payload['checksum']}")
+        print(f"artifacts: {path}")
         return EXIT_OK
+    except ValueError as e:
+        print(f"VALIDATION_ERROR: {_safe_err(e)}")
+        return EXIT_VALIDATION
     except Exception as e:  # noqa: BLE001
         print(f"capture-tasks failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
 
 
-def _task_json(t) -> dict:
+def _plan_payload(plan: SurveyPlan) -> dict:
+    """Машинный артефакта плана (ТЗ Q5 §E–F): dry_run, провенанс, действия UI."""
+    from commune_secretary.surveys.planning import ANSWER_ACTIONS
+
     return {
-        "uuid": t.uuid,
-        "public_id": t.public_id,
-        "title": t.title,
-        "completed": t.completed,
-        "archived": getattr(t, "archived", None),
-        "column_id": t.column_id,
-        "stickers": t.stickers,
-        "assigned_user_ids": getattr(t, "assigned_user_ids", None),
-        "url": getattr(t, "url", None),
+        "kind": "surveys_plan",
+        "cycle_id": plan.cycle_id,
+        "plan_version": plan.version,
+        "meeting_date": plan.meeting_date,
+        "status": plan.status,
+        "dry_run": plan.dry_run,
+        "actual_delivery": plan.actual_delivery,
+        "rules_version": plan.rules_version,
+        "snapshot_checksum": plan.snapshot_checksum,
+        "roster_version": plan.roster_version,
+        "collected_at": plan.collected_at,
+        "actions": {
+            "statuses": list(ANSWER_ACTIONS),
+            "comment": True,
+        },
+        "recipient_index": plan.recipient_index,
+        "selection_rows": plan.selection_rows,
+        "items": [
+            {
+                "task_uuid": i.task_uuid,
+                "public_id": i.public_id,
+                "title": i.title,
+                "column": i.column_title,
+                "url": i.url,
+                "selection_code": i.selection_code,
+                "assignments": [
+                    {
+                        "raw_source": a.raw_source,
+                        "source_kind": a.source_kind,
+                        "identity_status": a.identity_status,
+                        "tg_user_id": a.tg_user_id,
+                        "admitted": a.admitted,
+                        "can_dm": a.can_dm,
+                        "delivery_eligible": a.delivery_eligible,
+                        "excluded_reason": a.excluded_reason,
+                    }
+                    for a in i.assignments
+                ],
+            }
+            for i in plan.items
+        ],
+        "unmapped_report": plan.unmapped_report,
+        "excluded": plan.excluded,
+        "diagnostics": plan.diagnostics,
     }
 
 
-def cmd_simulate_summary(args: argparse.Namespace) -> int:
-    """Моделирование сводки (ТЗ §19/§23): план опросов + синтетические ответы.
+def _write_plan_artifacts(outdir: Path, plan: SurveyPlan, planner: SurveyPlanner) -> list[Path]:
+    """plan.json + drafts/recipient-NNN.md (ТЗ Q5 §E–F); приватная карта внутри плана."""
+    from commune_secretary.yougile.snapshots import content_sha256
 
-    Ответы только синтетические и явно маркированные (synthetic=True,
-    §19): настоящая доставка Telegram на этом этапе не выполняется.
+    docs, _ready = planner.build_recipient_documents(plan)
+    payload = _plan_payload(plan)
+    ddir = outdir / "drafts"
+    ddir.mkdir(parents=True, exist_ok=True)
+    written = []
+    plan_body = {k: v for k, v in payload.items() if k != "checksum"}
+    payload["checksum"] = content_sha256(plan_body)
+    _write(outdir / "plan.json", json.dumps(payload, ensure_ascii=False, indent=1))
+    written.append(outdir / "plan.json")
+    for name, text in docs.items():
+        _write(ddir / name, text)
+        written.append(ddir / name)
+    return written
+
+
+def cmd_plan_surveys(args: argparse.Namespace) -> int:
+    """План опросов из источника задач (ТЗ §27, Q5 §E–F)."""
+    src = _open_source(args)
+    if src is None:
+        print("choose exactly one source: --mcp | --snapshot <file> | --synthetic")
+        return EXIT_VALIDATION
+    try:
+        from commune_secretary.surveys.identity import IdentityResolver
+        from commune_secretary.surveys.planning import SurveyPlanner
+
+        roster, roster_diag = _load_roster(args)
+        yougile_user_map = _load_youglie_map(args)
+        resolver = IdentityResolver(roster, yougile_user_map=yougile_user_map)
+        from commune_secretary.clock import SystemClock
+
+        planner = SurveyPlanner(resolver=resolver)
+        cycle = _meeting_date(args) or SystemClock().moscow_now().date().isoformat()
+        if isinstance(src, MCPSource):
+            src.initialize()
+            origin = "real_yougile"
+            res = src.list_open_tasks()
+        else:
+            res = src.list_open_tasks()
+            origin = getattr(src, "source_kind", "synthetic")
+        tasks = list(res.items)
+        stickers = list(src.list_stickers().items) if isinstance(src, MCPSource) else []
+        plan, _sel = planner.build_plan(
+            tasks,
+            cycle_id=f"c-{cycle}",
+            meeting_date=cycle,
+            collected_at=SystemClock().now().isoformat(),
+            roster_version=getattr(args, "roster", None),
+            # checksum корпуса задач: тот же подсчёт, что в снимке (ТЗ Q5 §E)
+            snapshot_checksum=_tasks_corpus_checksum(origin, tasks, stickers),
+            page_complete=bool(res.complete),
+        )
+        for d in roster_diag:
+            plan.diagnostics.append(d)
+        outdir = Path(args.out) if args.out else Path("surveys")
+        err = _secure_outdir(outdir, real_data=origin == "real_yougile")
+        if err is not None:
+            return err
+        written = _write_plan_artifacts(outdir, plan, planner)
+        ready_count = len(plan.recipient_index)
+        print(f"plan items: {len(plan.items)}; recipients: {ready_count}; artifacts: {outdir}")
+        print(f"plan checksum: {plan.snapshot_checksum or ''}")
+        print(f"selection rows: {len(plan.selection_rows)}; excluded: {len(plan.excluded)}")
+        del written
+        return EXIT_OK
+    except Exception as e:  # noqa: BLE001
+        print(f"plan-surveys failed: {_safe_err(e)}")
+        return EXIT_SOURCE_ERROR
+
+
+# ожидаемый статус получателя по сценарию §11.3 (для expected_projection)
+_SCENARIO_EXPECTED_STATUS = {
+    "s01_dry_run": "not_polled",
+    "s02_all_answered": "answered",
+    "s03_no_responses": "no_response",
+    "s04_partial": "partially_answered",
+    "s05_answer_without_delivery": "not_polled",
+    "s06_delivery_failed": "not_polled",
+    "s07_delivery_unknown": "not_polled",
+}
+
+
+def cmd_simulate_summary(args: argparse.Namespace) -> int:
+    """Моделирование сводки (ТЗ §19/§23, Q5 §G): план + синтетический сценарий.
+
+    Ответы и доставки только синтетические; real_telegram_calls=0 — никакой
+    сети. Сценарий выбирается явно (--scenario), сухой прогон без
+    моделирования доставки даёт все prepared и статус not_polled.
     """
     src = _open_source(args)
     if src is None:
@@ -887,53 +1171,76 @@ def cmd_simulate_summary(args: argparse.Namespace) -> int:
         return EXIT_VALIDATION
     try:
         from commune_secretary.surveys.identity import IdentityResolver
-        from commune_secretary.surveys.models import AnswerState, Response
-        from commune_secretary.surveys.planning import SurveyPlanner
-        from commune_secretary.surveys.summary import SummaryBuilder, render_summary_text
+        from commune_secretary.surveys.planning import ANSWER_ACTIONS, SurveyPlanner
+        from commune_secretary.surveys.summary import (
+            aggregate_recipient,
+            build_scenario_facts,
+        )
+        from commune_secretary.yougile.snapshots import content_sha256
 
-        roster = _load_roster(args)
-        planner = SurveyPlanner(resolver=IdentityResolver(roster))
+        roster, roster_diag = _load_roster(args)
+        yougile_user_map = _load_youglie_map(args)
+        resolver = IdentityResolver(roster, yougile_user_map=yougile_user_map)
+        planner = SurveyPlanner(resolver=resolver)
         cycle = _meeting_date(args) or "cycle"
+        scenario = getattr(args, "scenario", None) or "s01_dry_run"
         if isinstance(src, MCPSource):
             src.initialize()
             origin = "real_yougile"
+            res = src.list_open_tasks()
         else:
+            res = src.list_open_tasks()
             origin = getattr(src, "source_kind", "synthetic")
-        tasks = list(src.list_open_tasks().items)
-        plan, _sel = planner.build_plan(tasks, cycle_id=f"c-{cycle}")
-        # синтетические ответы: по одному на каждого RESOLVED-получателя,
-        # покрывают все его поручения (сценарий «все ответили», §19)
-        responses = [
-            Response(
-                task_uuid=i.task_uuid,
-                person=p,
-                state=AnswerState.ANSWERED,
-                comment="(синтетический ответ — сценарий все-ответили)",
-                plan_version=plan.version,
-                synthetic=True,
-            )
-            for i in plan.items
-            for p in i.assignees
-            if p.status.value == "resolved"
-        ]
-        summary = SummaryBuilder().build(plan, responses)
+        tasks = list(res.items)
+        plan, _sel = planner.build_plan(
+            tasks,
+            cycle_id=f"c-{cycle}",
+            meeting_date=cycle,
+            roster_version=getattr(args, "roster", None),
+            page_complete=bool(res.complete),
+        )
+        for d in roster_diag:
+            plan.diagnostics.append(d)
+        facts_by_recipient, events = build_scenario_facts(plan, scenario)
+        projections: dict[str, dict] = {}
+        for tg_id, rows in sorted(facts_by_recipient.items()):
+            projections[str(tg_id)] = aggregate_recipient(tuple(rows))
+        plan_payload = _plan_payload(plan)
+        plan_checksum = content_sha256({k: v for k, v in plan_payload.items() if k != "checksum"})
         outdir = Path(args.out) if args.out else Path("research/yougile-core/summaries")
-        outdir.mkdir(parents=True, exist_ok=True)
+        # реальные данные (tg id) требуют защищённого каталога (ТЗ Q3 §D)
+        err = _secure_outdir(outdir, real_data=origin == "real_yougile")
+        if err is not None:
+            return err
         payload = {
-            "cycle_id": summary.cycle_id,
+            "kind": "surveys_summary_simulation",
+            "cycle_id": plan.cycle_id,
+            "scenario_id": scenario,
             "data_origin": origin,
             "responses_synthetic": True,
-            "answered": summary.answered,
-            "partially": summary.partially,
-            "no_response": summary.no_response,
-            "not_polled": summary.not_polled,
-            "rows": summary.rows,
+            "deliveries_synthetic": True,
+            "real_telegram_calls": 0,
+            "plan_checksum": plan_checksum,
+            "actions": {"statuses": list(ANSWER_ACTIONS), "comment": True},
+            "input_events": events,
+            "expected_projection": {
+                str(tg_id): {
+                    "status": _SCENARIO_EXPECTED_STATUS.get(scenario, "not_polled"),
+                    "expected": len(rows),
+                }
+                for tg_id, rows in sorted(facts_by_recipient.items())
+            },
+            "actual_projection": projections,
+            "diagnostics": plan.diagnostics,
         }
         path = outdir / "summary.json"
         _write(path, json.dumps(payload, ensure_ascii=False, indent=1))
-        _write(outdir / "summary.txt", render_summary_text(summary))
-        print(f"summary rows: {len(summary.rows)}; artifacts: {outdir}")
+        print(f"scenario: {scenario}; recipients: {len(facts_by_recipient)}; artifacts: {outdir}")
+        print(f"real_telegram_calls: 0; plan checksum: {plan_checksum[:12]}")
         return EXIT_OK
+    except ValueError as e:
+        print(f"VALIDATION_ERROR: {_safe_err(e)}")
+        return EXIT_VALIDATION
     except Exception as e:  # noqa: BLE001
         print(f"simulate-summary failed: {_safe_err(e)}")
         return EXIT_SOURCE_ERROR
@@ -942,15 +1249,25 @@ def cmd_simulate_summary(args: argparse.Namespace) -> int:
 def _load_roster(args: argparse.Namespace):
     """Реестр: --roster <файл> (JSON из защищённого экспорта §17) или пустой.
 
-    Синтетический реестр используется только при явном --synthetic (§23:
-    синтетический режим выбирается явно, без неявного fallback).
+    Q5 §C: permissive defaults убраны. Отсутствующее/неизвестное
+    membership_state НЕ становится active (остаётся None = unknown);
+    отсутствующее can_dm НЕ становится True (None = unknown: нет
+    сохранённого свидетельства). Дубликат tg_user_id с конфликтующими
+    данными не разрешается выбором последнего: конфликт сохраняется,
+    получатель не допускается (admission-поля нейтрализуются). Записи без
+    ID — несопоставленные в диагностике. Синтетический реестр — только при
+    явном --synthetic (§23, без неявного fallback).
+
+    Возвращает (members, diagnostics: list[dict]).
     """
     roster_path = getattr(args, "roster", None)
     if roster_path:
         data = json.loads(Path(roster_path).read_text(encoding="utf-8"))
         members = data.get("members") if isinstance(data, dict) else data
-        out = []
-        for m in members or []:
+        out: list = []
+        diagnostics: list[dict] = []
+        by_id: dict[object, dict] = {}
+        for i, m in enumerate(members or []):
             mv = m if isinstance(m, dict) else {}
 
             class _M:
@@ -961,76 +1278,78 @@ def _load_roster(args: argparse.Namespace):
             obj.display_name = mv.get("display_name")
             nv = mv.get("name_variants") or []
             obj.all_names = nv if isinstance(nv, list) else []
-            obj.membership_state = mv.get("membership_state", "active")
-            obj.can_dm = mv.get("can_dm", True)
+            # строго: отсутствующее/неизвестное состояние — None (не active)
+            obj.membership_state = mv.get("membership_state")
+            # строго: отсутствующее can_dm — None (не True)
+            obj.can_dm = mv.get("can_dm")
+            if obj.tg_user_id is None:
+                diagnostics.append(
+                    {
+                        "code": "ROSTER_ENTRY_WITHOUT_ID",
+                        "index": i,
+                        "display_name": obj.display_name,
+                        "message": "roster entry without tg_user_id: unmatched",
+                    }
+                )
+                out.append(obj)
+                continue
+            prev = by_id.get(obj.tg_user_id)
+            if prev is not None:
+                raw_variants = nv if isinstance(nv, list) else []
+                conflict_fields = [
+                    f
+                    for f in ("display_name", "membership_state", "can_dm", "name_variants")
+                    if prev[f] != mv.get(f) and not (
+                        f == "name_variants" and prev[f] == raw_variants
+                    )
+                ]
+                if conflict_fields:
+                    # конфликт не разрешается выбором последнего: получатель
+                    # не допускается (состояние/допуск нейтрализуются)
+                    diagnostics.append(
+                        {
+                            "code": "ROSTER_DUPLICATE_CONFLICT",
+                            "tg_user_id": obj.tg_user_id,
+                            "fields": conflict_fields,
+                            "message": "duplicate tg_user_id with conflicting data",
+                        }
+                    )
+                    prev_obj = prev["_obj"]
+                    prev_obj.membership_state = None
+                    prev_obj.can_dm = None
+                    continue
+                continue  # идентичный дубль — одна запись
+            by_id[obj.tg_user_id] = {
+                "display_name": mv.get("display_name"),
+                "membership_state": mv.get("membership_state"),
+                "can_dm": mv.get("can_dm"),
+                "name_variants": nv if isinstance(nv, list) else [],
+                "_obj": obj,
+            }
             out.append(obj)
-        return out
+        return out, diagnostics
     if getattr(args, "synthetic", False):
         from commune_secretary.experimental.fixtures import synthetic_roster
 
-        return synthetic_roster()
-    return []  # без реестра: все имена остаются несопоставленными (§26.4)
+        return list(synthetic_roster()), []
+    return [], []  # без реестра: все имена остаются несопоставленными (§26.4)
 
 
-def cmd_plan_surveys(args: argparse.Namespace) -> int:
-    """План опросов из источника задач (ТЗ §25, §27)."""
-    src = _open_source(args)
-    if src is None:
-        print("choose exactly one source: --mcp | --snapshot <file> | --synthetic")
-        return EXIT_VALIDATION
-    try:
-        from commune_secretary.surveys.identity import IdentityResolver
-        from commune_secretary.surveys.planning import SurveyPlanner
+def _load_youglie_map(args: argparse.Namespace) -> dict[str, int]:
+    """Карта YouGile UUID -> Telegram ID (ТЗ Q5 §C): --yougile-map <file>.
 
-        roster = _load_roster(args)
-        from commune_secretary.clock import SystemClock
-
-        planner = SurveyPlanner(resolver=IdentityResolver(roster))
-        cycle = _meeting_date(args) or SystemClock().moscow_now().date().isoformat()
-        if isinstance(src, MCPSource):
-            src.initialize()
-            tasks = list(src.list_open_tasks().items)
-            origin = "real_yougile"
-        else:
-            tasks = list(src.list_open_tasks().items)
-            origin = getattr(src, "source_kind", "synthetic")
-        plan, sel = planner.build_plan(tasks, cycle_id=f"c-{cycle}")
-        outdir = Path(args.out) if args.out else Path("surveys")
-        outdir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "cycle_id": plan.cycle_id,
-            "data_origin": origin,
-            "selected": [
-                {
-                    "task_uuid": i.task_uuid,
-                    "public_id": i.public_id,
-                    "title": i.title,
-                    "column": i.column_title,
-                    "assignees": [
-                        {"raw": p.raw_name, "status": p.status.value, "tg_id": p.member_tg_id}
-                        for p in i.assignees
-                    ],
-                }
-                for i in plan.items
-            ],
-            "excluded": plan.excluded,
-            "diagnostics": plan.diagnostics,
-        }
-        _write(outdir / "task_selection.json", json.dumps(payload, ensure_ascii=False, indent=1))
-        drafts = planner.build_drafts(plan)
-        ddir = outdir / "drafts"
-        ddir.mkdir(exist_ok=True)
-        for key, text in drafts.items():
-            safe = (
-                "".join(c for c in key if c.isalnum() or c in "-_ ")[:40].strip().replace(" ", "_")
-                or "unknown"
-            )
-            _write(ddir / f"{safe}.txt", text)
-        print(f"plan items: {len(plan.items)}; drafts: {len(drafts)}; artifacts: {outdir}")
-        return EXIT_OK
-    except Exception as e:  # noqa: BLE001
-        print(f"plan-surveys failed: {_safe_err(e)}")
-        return EXIT_SOURCE_ERROR
+    Отсутствующая карта = пустая: без auto-match по именам. Нечислительный
+    tg id в карте — запись отбрасывается (не догадка).
+    """
+    path = getattr(args, "yougile_map", None)
+    if not path:
+        return {}
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    out: dict[str, int] = {}
+    for k, v in data.items():
+        if isinstance(v, int) and not isinstance(v, bool):
+            out[str(k)] = v
+    return out
 
 
 def build_parser(env: dict) -> argparse.ArgumentParser:
@@ -1080,9 +1399,20 @@ def build_parser(env: dict) -> argparse.ArgumentParser:
     sp = sub.add_parser("plan-surveys", help="survey plan from open tasks (TZ 27)")
     common(sp)
     sp.add_argument("--roster", help="JSON roster file (protected export, TZ 17)")
+    sp.add_argument(
+        "--yougile-map", help="JSON map YouGile UUID -> Telegram ID (Q5 C, protected export)"
+    )
     sp = sub.add_parser("simulate-summary", help="build summary with synthetic answers (TZ 19)")
     common(sp)
     sp.add_argument("--roster", help="JSON roster file (protected export, TZ 17)")
+    sp.add_argument(
+        "--yougile-map", help="JSON map YouGile UUID -> Telegram ID (Q5 C, protected export)"
+    )
+    sp.add_argument(
+        "--scenario",
+        default="s01_dry_run",
+        help="synthetic scenario id (Q5 G: s01_dry_run..s07_delivery_unknown)",
+    )
     return p
 
 

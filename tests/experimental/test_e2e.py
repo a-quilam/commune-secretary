@@ -157,6 +157,7 @@ def test_survey_e2e_pipeline():
             title="Задача А",
             column_id=COL_IN_WORK,
             completed=False,
+            archived=False,  # полные факты отбора (Q5 §A)
             stickers={SA: "Участник А"},
             url="https://yougile.example/SYN-1",
         ),
@@ -166,6 +167,7 @@ def test_survey_e2e_pipeline():
             title="Задача Б",
             column_id=COL_IN_WORK,
             completed=False,
+            archived=False,
             stickers={SA: "Участник Б"},
         ),
     ]

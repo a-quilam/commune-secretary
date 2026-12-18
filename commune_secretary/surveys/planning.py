@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from commune_secretary.yougile.config import YouGileConfig
+from commune_secretary.yougile.links import NO_LINK_LABEL
 from commune_secretary.yougile.models import Task
 
 from .identity import IdentityResolver, collect_assignees
@@ -100,9 +101,9 @@ class SurveyPlanner:
             if item.url:
                 lines.append(f"   {item.url}")
             elif item.public_id:
-                lines.append(f"   YouGile: {item.public_id} (ссылка недоступна)")
+                lines.append(f"   YouGile: {item.public_id} ({NO_LINK_LABEL})")
             else:
-                lines.append("   YouGile: ссылка недоступна")
+                lines.append(f"   YouGile: {NO_LINK_LABEL}")
         lines.append("")
         lines.append("Действия по каждой задаче: «Готово», «В работе», «Отложено»,")
         lines.append("«Есть препятствие», комментарий.")

@@ -125,8 +125,165 @@ def test_no_link_no_invented_url():
         )
     )
     text = render_strict_text(out.doc)
-    assert "ссылка недоступна" in text
+    assert "Ссылка не подтверждена" in text
     assert "yougile.com/RNDM-101" not in text  # придуманный URL отсутствует
+
+
+def test_limitations_block_has_no_internal_codes():
+    """Дефект реконструкции 15.12: коды диагностики запрещены в protocol.md (ТЗ Q3 §B)."""
+    page = MeetingPage(
+        page_uuid="p",
+        title="Собрание 15.12.2026",
+        content_markdown=(
+            "Ведущий собрания: Илья\nПрисутствуют: Влад\nНачало собрания: 21:00\n"
+        ),
+    )
+    tasks = {
+        "u1": Task(
+            uuid="u1",
+            public_id="RNDM-110",
+            title="Без решения",
+            column_id=COL_NEW_QUESTIONS,
+            created_at=ts("2026-12-16T00:21:00+03:00"),
+        ),
+    }
+    events = [
+        BoardEvent(
+            event_id="e1",
+            timestamp=ts("2026-12-16T00:21:00+03:00"),
+            task_uuid="u1",
+            event_type=EventType.TASK_CREATED,
+        )
+    ]
+    out = MeetingBuilder().build(
+        BuildInput(
+            page=page,
+            meeting_date="2026-12-15",
+            board_events=events,
+            tasks=tasks,
+            task_histories={"u1": events},
+            data_origin="synthetic",
+        )
+    )
+    md = render_markdown(out.doc)
+    for code in ("DECISION_NOT_FOUND", "DECISION_VERSION_UNKNOWN", "MEETING_HEADER_CONFLICT"):
+        assert code not in md
+    assert "Ограничения документа" in md
+    assert "Черновик" in md  # заметный блок о неполноте истории
+    assert "Ссылка не подтверждена" not in md or "RNDM-110" in md
+
+
+def test_empty_section_marked_by_proven_completeness():
+    """Пустой раздел: полная полнота — «Нет зафиксированных вопросов», иначе честная формулировка."""
+    out = _build()
+    # только «Новые вопросы» заполнены; old/carried пусты при неполном источнике
+    txt = render_strict_text(out.doc)
+    assert "II. Старые вопросы" in txt
+    assert "Зафиксированных вопросов в доступных данных нет" in txt
+    assert "Нет зафиксированных вопросов" not in txt
+    md = render_markdown(out.doc)
+    assert "Зафиксированных вопросов в доступных данных нет" in md
+
+
+def test_empty_section_complete_source():
+    """Доказанно полный отбор → «Нет зафиксированных вопросов» (ТЗ Q3 §B)."""
+    page = MeetingPage(
+        page_uuid="p",
+        title="Собрание 15.12.2026",
+        content_markdown=(
+            "Ведущий собрания: Илья\nПрисутствуют: Влад\n"
+            "Начало собрания: 21:00\nКонец собрания: 23:00\n"
+        ),
+    )
+    out = MeetingBuilder().build(
+        BuildInput(
+            page=page,
+            meeting_date="2026-12-15",
+            board_events=[],
+            tasks={},
+            task_histories={},
+            data_origin="synthetic",
+            agenda_at_start={},
+            agenda_at_start_complete=True,
+            coverage_complete=True,
+            source_complete=True,
+            page_updated_at=ts("2026-12-16T05:00:00+03:00"),
+        )
+    )
+    assert out.model.completeness is Completeness.COMPLETE
+    txt = render_strict_text(out.doc)
+    assert "Нет зафиксированных вопросов" in txt
+
+
+def test_decision_class_labels():
+    """Метки классов решения по ТЗ Q3 §B: предыдущая запись, кандидат, не зафиксировано."""
+    out = _build()
+    txt = render_strict_text(out.doc)
+    # описание «15.12 Решение текущего собрания» — датированная запись текущего собрания
+    assert "Решение текущего собрания" in txt
+    assert "Предыдущее решение" not in txt
+    assert "Кандидат записанного решения" not in txt
+
+
+def test_agenda_only_unconfirmed_and_unknown_blocks():
+    """ТЗ Q3 §B: компактный подраздел повестки и блоки неопределённостей."""
+
+    from commune_secretary.meeting.models import (
+        DecisionKind,
+        Disposition,
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-15",
+        header=MeetingHeader(meeting_date="2026-12-15"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(task_uuid="a", public_id="RNDM-1", title="Повестка"),
+                section=Section.OLD_QUESTIONS,
+                origin=QuestionOrigin.OLD,
+                membership=Membership.AGENDA_ONLY,
+                disposition=Disposition.UNKNOWN,
+                decision_kind=DecisionKind.NOT_RECORDED,
+            ),
+            Question(
+                card=TaskCard(task_uuid="b", public_id="RNDM-2", title="Неизвестная категория"),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.UNKNOWN,
+                membership=Membership.CONFIRMED,
+                decision_kind=DecisionKind.NOT_RECORDED,
+            ),
+            Question(
+                card=TaskCard(task_uuid="c", public_id="RNDM-3", title="Сомнительная"),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.NEW,
+                membership=Membership.UNCERTAIN,
+                decision_kind=DecisionKind.NOT_RECORDED,
+            ),
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-15"),
+    )
+    doc = ProtocolDoc(meeting=m, generated_from_version="test")
+    txt = render_strict_text(doc)
+    md = render_markdown(doc)
+    rich = str(render_rich_json(doc))
+    assert "В повестке без зафиксированной обработки" in txt
+    assert "Категория не подтверждена:" in txt
+    assert "Не удалось подтвердить принадлежность:" in txt
+    for s in (txt, md, rich):
+        assert "Повестка" in s
+        assert "Неизвестная категория" in s
+        assert "Сомнительная" in s
 
 
 def test_html_escaped_in_rich():

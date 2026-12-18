@@ -13,6 +13,7 @@ from typing import Any
 
 from .config import SourceDiagnostics, YouGileConfig
 from .errors import ItemUnavailableError
+from .links import make_url_builder
 from .models import BoardEvent, EventType, MeetingPage, StickerDefinition, Task
 from .snapshots import SNAPSHOT_SCHEMA_VERSION, SnapshotStore
 from .source import BaseSource, Result, RetryPolicy, _resolve_tz
@@ -58,8 +59,14 @@ class SnapshotSource(BaseSource):
         for raw in self.snapshot.get("board_events", []):
             self._events.append(_event_from_snapshot(raw, self._naive_tz))
         self._tasks: dict[str, Task] = {}
+        # Q3 §A: единый построитель ссылок; при заданной team_base сохранённые
+        # ссылки перевалидируются при каждом чтении (фиктивные не проходят)
+        self._url_builder = make_url_builder(self.config.team_base)
         for uid, raw in (self.snapshot.get("tasks") or {}).items():
-            self._tasks[uid] = _task_from_snapshot(uid, raw, self._naive_tz)
+            t = _task_from_snapshot(uid, raw, self._naive_tz)
+            if self.config.team_base:
+                t.url = self._url_builder(raw)
+            self._tasks[uid] = t
         self._histories: dict[str, list[BoardEvent]] = {}
         for uid, raws in (self.snapshot.get("task_histories") or {}).items():
             self._histories[uid] = [_event_from_snapshot(r, self._naive_tz) for r in raws]
@@ -175,6 +182,10 @@ class SnapshotSource(BaseSource):
                 for uid, v in agenda.items()
                 if isinstance(v, dict)
             ]
+            if self.config.team_base:
+                # Q3 §A: тот же построитель ссылок, что и для протокола
+                for t, (_, v) in zip(items, agenda.items(), strict=False):
+                    t.url = self._url_builder({"public_id": v.get("public_id")})
             # флаг полноты: отсутствующий флаг не считается полным списком
             return Result(items=items, complete=bool(extra.get("agenda_at_start_complete")))
         items = [t for t in self._tasks.values() if t.completed is False and t.archived is not True]

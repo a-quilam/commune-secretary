@@ -56,6 +56,14 @@ class YouGileConfig:
     source_naive_timezone: str | None = None
     source_naive_timezone_provenance: str = "unverified"  # unverified|control_pairs|legacy_assumed
 
+    # Q3 §A: подтверждённая team base для ссылок на карточки (ТЗ §6.1).
+    # Конкретный team-slug в код не попадает: значение задаётся локальным
+    # не секретным конфигом владельца; происхождение фиксируется рядом
+    # (owner_copied_link | ui_confirmed | unverified). Без базы ссылки
+    # не генерируются — только публичный ID и «Ссылка не подтверждена».
+    team_base: str | None = None
+    team_base_provenance: str = "unverified"
+
     columns: tuple[Column, ...] = (
         Column("b0927c01-5104-48c3-ae93-46cfb1bdfe60", "Перенос"),
         Column("04f52f1b-3569-4bf6-aaab-6b3d6cd963ed", "Новые вопросы"),

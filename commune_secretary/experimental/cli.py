@@ -10,10 +10,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import sys
+import tempfile
+from collections import Counter
 from collections.abc import MutableMapping
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -22,6 +25,8 @@ from commune_secretary.meeting.diagnostics import build_diagnostics_json, build_
 from commune_secretary.meeting.models import Completeness
 from commune_secretary.meeting.protocol import BuildInput, MeetingBuilder
 from commune_secretary.meeting.rendering import (
+    _decision_lines,
+    build_rich_message,
     render_markdown,
     render_rich_json,
     render_strict_text,
@@ -464,7 +469,10 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
             return EXIT_NOT_FOUND
 
         outdir = Path(args.out) if args.out else Path(f"experiments/{date}")
-        outdir.mkdir(parents=True, exist_ok=True)
+        real_data = isinstance(src, MCPSource)
+        err = _secure_outdir(outdir, real_data=real_data)
+        if err is not None:
+            return err
         _write(
             outdir / "meeting_model.json",
             json.dumps(_model_json(out), ensure_ascii=False, indent=1),
@@ -495,10 +503,23 @@ def cmd_reconstruct_meeting(args: argparse.Namespace) -> int:
                 indent=1,
             ),
         )
+        # артефакты качества и сопоставления представлений (ТЗ Q3 §D)
+        quality = _quality_report(out, _cfg(args))
+        comparison = _comparison_report(out)
+        _write(outdir / "quality.json", json.dumps(quality, ensure_ascii=False, indent=1))
+        _write(outdir / "candidates.tsv", _candidates_tsv(out))
+        _write(outdir / "comparison.md", _comparison_markdown(comparison))
         print(f"completeness: {comp.value}")
         print(f"source_complete: {bool(out.model.source_complete)}")
         print(f"historical_version: {out.model.historical_version}")
         print(f"artifacts: {outdir}")
+        lc = quality["link_coverage"]
+        print(
+            "link_coverage:"
+            f" checked={lc['checked']} linked={lc['linked']} unavailable={lc['unavailable']}"
+        )
+        print(f"rich_status: {quality['rich_status']}")
+        print(f"representations: {'identical' if comparison['identical'] else 'differences'}")
         if comp is Completeness.FAILED:
             print("ERROR RECONSTRUCTION_FAILED: draft is written but completeness failed")
             return EXIT_SOURCE_ERROR
@@ -538,7 +559,204 @@ def _model_json(out) -> dict:
 
 
 def _write(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
+    """Атомарная запись с 0600 С МОМЕНТА СОЗДАНИЯ (ТЗ Q3 §D).
+
+    tempfile.mkstemp создаёт файл с 0600; os.replace атомарен, поэтому
+    ни на одном шаге файл не существует с более широкими правами.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _secure_outdir(outdir: Path, *, real_data: bool) -> int | None:
+    """Закрытый каталог артефактов 0700 (ТЗ Q3 §D).
+
+    Для реальных данных широкий каталог — ошибка валидации, а не тихий chmod:
+    владелец должен осознанно указывать защищённый путь.
+    """
+    if outdir.exists() and not outdir.is_dir():
+        print(f"VALIDATION_ERROR: output path is not a directory: {outdir}")
+        return EXIT_VALIDATION
+    if real_data and outdir.exists():
+        mode = outdir.stat().st_mode & 0o777
+        if mode & 0o077:
+            print(
+                "VALIDATION_ERROR: output directory for real data must be private (0700);"
+                f" current mode {oct(mode)}"
+            )
+            return EXIT_VALIDATION
+    outdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(outdir, 0o700)
+    return None
+
+
+def _tsv_field(value) -> str:
+    """Поле TSV: табуляция и переводы строк не могут ломать колонки."""
+    return str(value if value is not None else "").replace("\t", " ").replace("\n", " ")
+
+
+def _candidates_tsv(out) -> str:
+    """Кандидаты с осями классификации, включая исключённые (ТЗ Q3 §D)."""
+    header = (
+        "task_uuid\tpublic_id\ttitle\tmembership\torigin\tdisposition\tsection"
+        "\treason_code\treasons"
+    )
+    rows = [header]
+    for cc in out.classified:
+        rows.append(
+            "\t".join(
+                _tsv_field(x)
+                for x in (
+                    cc.card.task_uuid,
+                    cc.card.public_id,
+                    cc.card.title,
+                    cc.membership.value,
+                    cc.origin.value,
+                    cc.disposition.value,
+                    cc.section.value if cc.section else "excluded",
+                    cc.reason_code,
+                    "; ".join(cc.membership_reasons + cc.classification_reasons),
+                )
+            )
+        )
+    return "\n".join(rows) + "\n"
+
+
+def _link_coverage(out, config) -> dict:
+    """Покрытие ссылками: checked / linked / unavailable + причины (ТЗ Q3 §A)."""
+    has_base = bool(config.team_base)
+    checked = linked = 0
+    reasons: Counter = Counter()
+    for q in out.model.questions:
+        checked += 1
+        if q.card.url:
+            linked += 1
+        elif not has_base:
+            reasons["team_base_unverified"] += 1
+        elif not q.card.public_id:
+            reasons["no_public_id"] += 1
+        else:
+            reasons["public_id_invalid_for_url"] += 1
+    return {
+        "checked": checked,
+        "linked": linked,
+        "unavailable": checked - linked,
+        "reasons": dict(sorted(reasons.items())),
+    }
+
+
+def _quality_report(out, config) -> dict:
+    """Машиночитаемый отчёт качества реконструкции (ТЗ Q3 §D)."""
+    m = out.model
+    rb = build_rich_message(out.doc)
+    rich_status = "limit_exceeded" if rb.exceeds_limits else "ok"
+    diags = out.diagnostics
+    boundaries_verified = bool(
+        m.boundaries.start is not None
+        and m.boundaries.end is not None
+        and "BOUNDARY_CONFLICT" not in diags.codes()
+    )
+    return {
+        "draft_generated": True,
+        "source_complete": bool(m.source_complete),
+        "reconstruction_completeness": m.completeness.value,
+        "historical_header_version": m.historical_version,
+        "boundaries_verified": boundaries_verified,
+        "candidates": {
+            "membership": dict(sorted(Counter(c.membership.value for c in out.classified).items())),
+            "origin": dict(sorted(Counter(c.origin.value for c in out.classified).items())),
+            "disposition": dict(
+                sorted(Counter(c.disposition.value for c in out.classified).items())
+            ),
+        },
+        "decisions_by_class": dict(
+            sorted(Counter(q.decision_kind.value for q in m.questions).items())
+        ),
+        "link_coverage": _link_coverage(out, config),
+        "rich_status": rich_status,
+        "rich_blocks": rb.blocks_count,
+        "rich_chars": rb.chars,
+        "rich_api_contract": "verified per official Bot API rich-messages docs (2026-12)",
+    }
+
+
+def _flat_rich_text(payload: dict) -> str:
+    """Плоский текст Rich-блоков «как читатель» (переиспользование rich_adapter)."""
+    from commune_secretary.tg.rich_adapter import flat_text_of
+
+    return flat_text_of((payload.get("rich_message") or {}).get("blocks") or [])
+
+
+def _comparison_report(out) -> dict:
+    """Равенство содержательных элементов трёх представлений (ТЗ Q3 §D).
+
+    Сравниваются не строки/длины, а элементы: заголовки вопросов, публичные
+    ID, ссылки и строки решений в protocol.txt, protocol.md и плоском тексте
+    rich_payload.json.
+    """
+    txt = render_strict_text(out.doc)
+    md = render_markdown(out.doc)
+    rich_payload = render_rich_json(out.doc)
+    rich_flat = _flat_rich_text(rich_payload)
+    rich_raw = json.dumps(rich_payload, ensure_ascii=False)
+    views = (("protocol.txt", txt), ("protocol.md", md), ("rich_payload.json", rich_flat))
+    link_views = (("protocol.txt", txt), ("protocol.md", md), ("rich_payload.json", rich_raw))
+    issues: list[str] = []
+    for q in out.model.questions:
+        title = q.card.title or q.card.public_id or q.card.task_uuid
+        for name, s in views:
+            if title not in s:
+                issues.append(f"question title missing in {name}: {title}")
+        pid = q.card.public_id
+        if pid:
+            for name, s in views:
+                if pid not in s:
+                    issues.append(f"public id missing in {name}: {pid}")
+        if q.card.url:
+            for name, s in link_views:
+                if q.card.url not in s:
+                    issues.append(f"link missing in {name}: {q.card.url}")
+        for line in _decision_lines(q):
+            for name, s in views:
+                if line not in s:
+                    issues.append(f"decision line missing in {name}: {line}")
+    return {"questions": len(out.model.questions), "identical": not issues, "issues": issues}
+
+
+def _comparison_markdown(rep: dict) -> str:
+    lines = [
+        "# Сравнение представлений протокола",
+        "",
+        "Представления: protocol.txt (строгий текст), protocol.md (Markdown),"
+        " rich_payload.json (Rich-блоки, плоский текст).",
+        "",
+        f"- Вопросов в модели: {rep['questions']}",
+        f"- Результат: {'все содержательные элементы совпадают' if rep['identical'] else 'ЕСТЬ РАСХОЖДЕНИЯ'}",
+        "",
+        "## Проверенные элементы",
+        "",
+        "- заголовки вопросов",
+        "- публичные ID карточек",
+        "- ссылки на карточки (или отсутствие — без фиктивных URL)",
+        "- строки решений и итогов",
+        "",
+        "## Расхождения",
+        "",
+    ]
+    if rep["issues"]:
+        lines += [f"- {i}" for i in rep["issues"]]
+    else:
+        lines.append("- нет")
+    return "\n".join(lines) + "\n"
 
 
 def cmd_validate_snapshot(args: argparse.Namespace) -> int:

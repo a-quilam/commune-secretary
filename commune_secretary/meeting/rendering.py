@@ -12,8 +12,18 @@ import html as html_mod
 import json
 from dataclasses import dataclass
 
-from .decisions import kind_label
-from .models import Completeness, MeetingModel, ProtocolDoc, Section
+from ..yougile.links import NO_LINK_LABEL
+from .decisions import DecisionKind, kind_label
+from .models import (
+    Completeness,
+    Disposition,
+    MeetingModel,
+    Membership,
+    ProtocolDoc,
+    Question,
+    QuestionOrigin,
+    Section,
+)
 
 SECTION_TITLES = {
     Section.OLD_QUESTIONS: "II. Старые вопросы",
@@ -50,11 +60,15 @@ def _format_date_human(meeting_date: str | None) -> str:
 
 
 def _link_or_id(card) -> str:
-    """Ссылка на карточку либо идентификатор с диагностикой (ТЗ §21.3)."""
+    """Ссылка на карточку либо идентификатор с нейтральной подписью (ТЗ §21.3, Q3 §A).
+
+    Фиктивные ссылки не генерируются: без подтверждённой team base — публичный
+    ID и «Ссылка не подтверждена» (ТЗ Q3 §A).
+    """
     if card.url:
         return card.url
     pid = card.public_id or card.task_uuid
-    return f"{pid} (ссылка недоступна)"
+    return f"{pid} — {NO_LINK_LABEL}"
 
 
 def questions_by_section(model: MeetingModel) -> dict[Section, list]:
@@ -65,39 +79,101 @@ def questions_by_section(model: MeetingModel) -> dict[Section, list]:
     return out
 
 
-def _decision_lines(q) -> list[str]:
-    """Строки решения вопроса: дословный текст + честная формулировка (ТЗ §19.7).
+AGENDA_SUBSECTION_TITLE = "В повестке без зафиксированной обработки"
 
-    Кандидат решения НЕ помечается словом «Решение» — только честной меткой
-    (§19.5): недатированный текст карточки, созданной в собрании, не доказан
-    как коллективное решение.
+
+def _split_agenda(qs: list[Question]) -> tuple[list[Question], list[Question]]:
+    """agenda_only — компактный подраздел, не полные карточки (ТЗ Q3 §B)."""
+    main = [q for q in qs if q.membership is not Membership.AGENDA_ONLY]
+    agenda = [q for q in qs if q.membership is Membership.AGENDA_ONLY]
+    return main, agenda
+
+
+def _compact_line(q: Question) -> str:
+    """Компактная строка карточки: название + видимый ID/ссылка (ТЗ Q3 §B)."""
+    return f"- {q.card.title or q.card.public_id or q.card.task_uuid} — {_link_or_id(q.card)}"
+
+
+def _extra_blocks(m: MeetingModel) -> list[str]:
+    """Блоки неопределённостей после трёх разделов (ТЗ Q3 §B).
+
+    unknown origin — «Категория не подтверждена»; uncertain — «Не удалось
+    подтвердить принадлежность». Нет таких карточек — блоки не выводятся.
+    """
+    lines: list[str] = []
+    unknown = [q for q in m.questions if q.origin is QuestionOrigin.UNKNOWN]
+    if unknown:
+        lines.append("Категория не подтверждена:")
+        lines.extend(_compact_line(q) for q in unknown)
+    uncertain = [q for q in m.questions if q.membership is Membership.UNCERTAIN]
+    if uncertain:
+        lines.append("Не удалось подтвердить принадлежность:")
+        lines.extend(_compact_line(q) for q in uncertain)
+    return lines
+
+
+def _decision_lines(q) -> list[str]:
+    """Строки решения вопроса: дословный текст + метка класса решения (ТЗ §19.7, Q3 §B).
+
+    Метки классов (ТЗ Q3 §B): подтверждённое — «Решение:», историческое —
+    «Предыдущая запись», кандидат — «Запись в карточке (датировка не
+    подтверждена)», не зафиксировано — «Решение не зафиксировано» (полный
+    источник) / «Не удалось установить запись решения» (источник неполный).
+    Отсутствующие необязательные поля (дата записи) не показываются.
     """
     lines: list[str] = []
     if q.decision_kind.name == "CONFLICTING":
         lines.append("Противоречивые свидетельства о решении — см. исследовательский отчёт.")
-    is_candidate = q.decision_kind.value in (
-        "candidate_current_decision",
-        "decision_date_unknown",
-    )
+    outcome = _outcome_line(q)
+    if outcome:
+        lines.append(outcome)
+    is_confirmed = q.decision_kind is DecisionKind.CONFIRMED_CURRENT
     for d in q.decisions:
         if d.belongs_to == "historical":
-            lines.append(f"Предыдущее решение ({d.recorded_date}): {d.text}")
-        elif d.belongs_to == "current":
-            if is_candidate:
-                lines.append(
-                    f"Кандидат записанного решения (дословно, статус не доказан): {d.text}"
-                )
-            else:
-                lines.append(f"Решение: {d.text}")
-        elif d.belongs_to == "unknown":
-            lines.append(f"Записанный текст (датировка не установлена): {d.text}")
+            when = f" ({d.recorded_date})" if d.recorded_date else ""
+            lines.append(f"Предыдущая запись{when}: {d.text}")
+        elif d.belongs_to == "current" and is_confirmed:
+            lines.append(f"Решение: {d.text}")
+        else:
+            # current без подтверждения и unknown: запись есть, датировка не доказана
+            lines.append(f"Запись в карточке (датировка не подтверждена): {d.text}")
     if not q.decisions or all(d.belongs_to == "historical" for d in q.decisions):
-        label = kind_label(q.decision_kind)
-        if q.carried_note:
-            lines.append("Вопрос перенесён")
-        elif label not in ("Записанное решение",):
+        label = _decision_class_label(q.decision_kind)
+        if label:
             lines.append(label)
     return lines
+
+
+# Человекочитаемые итоги состояния карточки в YouGile (ТЗ Q3 §B)
+DISPOSITION_LABELS = {
+    Disposition.COMPLETED: "отмечено выполненным",
+    Disposition.DEFERRED: "перенесено",
+    Disposition.IN_PROGRESS: "в работе",
+    Disposition.WAITING: "ждёт",
+    Disposition.FREE: "свободная задача",
+    Disposition.DISCUSSED: "обсуждено",
+}
+
+
+def _outcome_line(q) -> str | None:
+    """«Итог в YouGile: …» — по подтверждённому состоянию, без догадок."""
+    if q.carried_note:
+        return "Итог в YouGile: перенесено"
+    label = DISPOSITION_LABELS.get(q.disposition)
+    return f"Итог в YouGile: {label}" if label else None
+
+
+def _decision_class_label(kind: DecisionKind) -> str:
+    """Метка класса решения, когда текущая запись не показана (ТЗ Q3 §B)."""
+    return {
+        DecisionKind.NOT_RECORDED: "Решение не зафиксировано",
+        DecisionKind.SOURCE_UNAVAILABLE: "Не удалось установить запись решения",
+        DecisionKind.HISTORICAL: "Решение не зафиксировано (запись относится к предыдущему собранию)",
+        DecisionKind.CANDIDATE_CURRENT: kind_label(kind),
+        DecisionKind.DATE_UNKNOWN: kind_label(kind),
+        DecisionKind.CONFLICTING: kind_label(kind),
+        DecisionKind.CONFIRMED_CURRENT: "",
+    }[kind]
 
 
 def render_strict_text(doc: ProtocolDoc) -> str:
@@ -132,12 +208,14 @@ def render_strict_text(doc: ProtocolDoc) -> str:
     }
     for sec in SECTION_ORDER:
         roman_n = romans[sec.value]
-        qs = sections[sec]
-        if not qs:
-            continue
         out.append("")
         out.append(f"{roman_n}. {titles[sec]}")
-        for q in qs:
+        qs = sections[sec]
+        if not qs:
+            out.append(_empty_section_line(m))
+            continue
+        main_qs, agenda_qs = _split_agenda(qs)
+        for q in main_qs:
             out.append("")
             out.append(q.card.title or q.card.public_id or q.card.task_uuid)
             pid = q.card.public_id
@@ -145,6 +223,16 @@ def render_strict_text(doc: ProtocolDoc) -> str:
                 out.append(f"[{pid}] {_link_or_id(q.card)}")
             for line in _decision_lines(q):
                 out.append(line)
+        if agenda_qs:
+            out.append("")
+            out.append(AGENDA_SUBSECTION_TITLE)
+            for q in agenda_qs:
+                out.append(_compact_line(q))
+
+    extra = _extra_blocks(m)
+    if extra:
+        out.append("")
+        out.extend(extra)
 
     return "\n".join(out).strip() + "\n"
 
@@ -185,35 +273,109 @@ def render_markdown(doc: ProtocolDoc) -> str:
         ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"],
         strict=True,
     ):
-        qs = sections[sec]
-        if not qs:
-            continue
         out.append(f"## {roman_n}. {title}")
         out.append("")
-        for q in qs:
+        qs = sections[sec]
+        if not qs:
+            out.append(_empty_section_line(m))
+            out.append("")
+            continue
+        main_qs, agenda_qs = _split_agenda(qs)
+        for q in main_qs:
             out.append(f"### {q.card.title or q.card.public_id or q.card.task_uuid}")
             pid = q.card.public_id
             if pid:
                 if q.card.url:
                     out.append(f"[{pid}]({q.card.url})")
                 else:
-                    out.append(f"`{pid}` — ссылка недоступна")
+                    out.append(f"`{pid}` — {NO_LINK_LABEL}")
             for line in _decision_lines(q):
                 out.append(line)
             out.append("")
+        if agenda_qs:
+            out.append(f"**{AGENDA_SUBSECTION_TITLE}**")
+            out.append("")
+            for q in agenda_qs:
+                out.append(_compact_line(q))
+            out.append("")
+
+    extra = _extra_blocks(m)
+    if extra:
+        out.extend(extra)
+        out.append("")
     out.append(_completeness_footer(m))
     return "\n".join(out).strip() + "\n"
 
 
+def _empty_section_line(m: MeetingModel) -> str:
+    """Пустой раздел — только при доказанно полном отборе (ТЗ Q3 §B).
+
+    Полный источник: «Нет зафиксированных вопросов». Иначе полнота отбора
+    не доказана — честная формулировка без утверждений об отсутствии.
+    """
+    if m.source_complete is True and m.completeness is Completeness.COMPLETE:
+        return "Нет зафиксированных вопросов"
+    return "Зафиксированных вопросов в доступных данных нет"
+
+
+# Человекочитаемые формулировки диагностических кодов для протокола (ТЗ Q3 §B):
+# внутренние коды в пользовательском тексте запрещены. Код вне словаря
+# превращается в нейтральную фразу, а не в сырой идентификатор.
+_DIAGNOSTIC_PHRASES = {
+    "DECISION_NOT_FOUND": "Для части вопросов запись решения не найдена в доступных данных",
+    "DECISION_VERSION_UNKNOWN": (
+        "Датировка записей решений не подтверждена: историческая версия описания недоступна"
+    ),
+    "MEETING_HEADER_CONFLICT": "Записи шапки противоречивы; шапка приведена в текущей редакции",
+    "MEETING_START_UNKNOWN": "Время начала собрания не записано",
+    "MEETING_END_UNKNOWN": "Время конца собрания не записано",
+    "BOUNDARY_CONFLICT": "Временные границы собрания противоречивы",
+    "MEETING_DURATION_ANOMALY": "Длительность собрания аномальна; границы проверены частично",
+    "HISTORY_CHAIN_CONFLICT": "История части карточек противоречива",
+    "HISTORY_COVERAGE_UNKNOWN": "Полнота истории части карточек не подтверждена",
+    "PREHISTORY_UNAVAILABLE": "Предыстория вопросов недоступна",
+    "TASK_HISTORY_INCOMPLETE": "Истории части карточек получены не полностью",
+    "SOURCE_ITEM_UNAVAILABLE": "Часть объектов источника недоступна",
+    "SOURCE_UNAVAILABLE": "Источник данных был доступен не полностью",
+    "DECISION_SOURCE_UNAVAILABLE": "Источник записей решений недоступен",
+    "BOARD_STRUCTURE_UNAVAILABLE": "Структура доски не получена",
+    "AGENDA_INCOMPLETE": "Повестка на момент начала собрания получена не полностью",
+    "LEGACY_SOURCE_TIMEZONE_UNVERIFIED": "Зона времени источника не подтверждена",
+}
+_DIAGNOSTIC_NEUTRAL = "Часть сведений собрания не удалось подтвердить"
+
+
+def _diagnostic_phrase(code: str) -> str:
+    """Человекочитаемая фраза по фактической причине (ТЗ Q3 §B, дефект 15.12)."""
+    base = code.split(":")[0].strip()
+    return _DIAGNOSTIC_PHRASES.get(base, _DIAGNOSTIC_NEUTRAL)
+
+
 def _completeness_footer(m: MeetingModel) -> str:
+    """Блок ограничений без внутренних кодов и сырых данных (ТЗ Q3 §B).
+
+    Содержание — по фактам diagnostics: каждая запись превращается в
+    человекочитаемую фразу; при неподтверждённой исторической версии шапки
+    добавляется краткое предупреждение о черновике.
+    """
     if m.completeness is Completeness.COMPLETE:
         return ""
     lines = ["> **Ограничения документа:**"]
     if m.completeness is Completeness.PARTIAL:
-        for lim in m.reconstruction_limits:
-            lines.append(f"> - {lim}")
-        for amb in m.ambiguities[:10]:
-            lines.append(f"> - диагностика: {amb}")
+        for code in m.ambiguities:
+            lines.append(f"> - {_diagnostic_phrase(code)}")
+        if m.boundaries.end is None:
+            lines.append(
+                "> - Время конца собрания не записано: интервал ограничен технической"
+                " границей сбора (06:00 МСК)"
+            )
+        if m.boundaries.start is None:
+            lines.append("> - Состояние на начало собрания не восстановлено")
+    if m.historical_version != "as_of_verified":
+        lines.append(
+            "> - Черновик: часть исторических сведений недоступна. Шапка приведена"
+            " в текущей редакции; точность состояния на 06:00 не подтверждена"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -239,10 +401,19 @@ def _esc(text: str) -> str:
 
 
 def build_rich_message(doc: ProtocolDoc) -> RichBuild:
-    """Rich Message из канонической модели (ТЗ §22.1–22.3).
+    """Rich Message из канонической модели (ТЗ §22, Q3 §C).
 
-    Заголовки, абзацы, списки, разделители. Содержимое экранируется;
-    произвольные HTML-элементы из YouGile не переносятся.
+    Контракт InputRichBlock подтверждён официальной документацией Bot API
+    (core.telegram.org/bots/api/rich-messages, прочитана 18.12.2026):
+    InputRichBlockParagraph — {type:"paragraph", text: RichText};
+    InputRichBlockSectionHeading — {type:"heading", text, size: 1..6};
+    InputRichBlockDivider — {type:"divider"}; RichText — строка, массив
+    RichText или объект RichText*; ссылка — {"type":"url","text":...,"url":...},
+    жирный — {"type":"bold","text":...}. Узла {"type":"plain"} НЕ существует —
+    простой текст кладётся строкой (живой дефект 16.11.2026).
+    Лимиты: 32768 UTF-8 символов, 500 блоков (с учётом вложенных).
+    Содержимое экранируется; произвольные HTML-элементы из YouGile
+    не переносятся.
     """
     m = doc.meeting
     h = m.header
@@ -253,8 +424,8 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
         b.update(kw)
         blocks.append(b)
 
-    block("heading", text=_esc("СОБРАНИЕ КОММУНЫ"), level=1)
-    block("paragraph", elements=[_esc(_format_date_human(m.meeting_date))])
+    block("heading", text=_esc("СОБРАНИЕ КОММУНЫ"), size=1)
+    block("paragraph", text=_esc(_format_date_human(m.meeting_date)))
     block("divider")
     header_lines = [
         f"Ведущий: {h.host or '—'}",
@@ -266,20 +437,18 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
     ]
     for line in header_lines:
         parts = line.split(":", 1)
-        block(
-            "paragraph",
-            elements=[
-                {"type": "bold", "content": _esc(parts[0] + ":")},
-                _esc(parts[1] if len(parts) > 1 else ""),
-            ],
-        )
+        text: list[object] = [{"type": "bold", "text": _esc(parts[0] + ":")}]
+        rest = _esc(parts[1] if len(parts) > 1 else "")
+        if rest:
+            text.append(rest)
+        block("paragraph", text=text)
     block("divider")
 
     if m.duties:
-        block("heading", text=_esc("I. Дежурные пункты"), level=2)
+        block("heading", text=_esc("I. Дежурные пункты"), size=2)
         for b in m.duties:
             for line in b.text.split("\n"):
-                block("paragraph", elements=[_esc(line)])
+                block("paragraph", text=_esc(line))
         block("divider")
 
     sections = questions_by_section(m)
@@ -289,25 +458,38 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
         ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"],
         strict=True,
     ):
+        block("heading", text=_esc(f"{roman_n}. {title}"), size=2)
         qs = sections[sec]
         if not qs:
+            block("paragraph", text=_esc(_empty_section_line(m)))
             continue
-        block("heading", text=_esc(f"{roman_n}. {title}"), level=2)
-        for q in qs:
+        main_qs, agenda_qs = _split_agenda(qs)
+        for q in main_qs:
             block(
-                "heading", text=_esc(q.card.title or q.card.public_id or q.card.task_uuid), level=3
+                "heading", text=_esc(q.card.title or q.card.public_id or q.card.task_uuid), size=3
             )
             pid = q.card.public_id
             if pid:
                 if q.card.url:
                     block(
                         "paragraph",
-                        elements=[{"type": "link", "content": _esc(pid), "url": q.card.url}],
+                        text=[{"type": "url", "text": _esc(pid), "url": q.card.url}],
                     )
                 else:
-                    block("paragraph", elements=[_esc(f"{pid} — ссылка недоступна")])
+                    block("paragraph", text=_esc(f"{pid} — {NO_LINK_LABEL}"))
             for line in _decision_lines(q):
-                block("paragraph", elements=[_esc(line)])
+                block("paragraph", text=_esc(line))
+        if agenda_qs:
+            block(
+                "paragraph",
+                text=[{"type": "bold", "text": _esc(AGENDA_SUBSECTION_TITLE)}],
+            )
+            for q in agenda_qs:
+                block("paragraph", text=_esc(_compact_line(q)))
+
+    extra = _extra_blocks(m)
+    for line in extra:
+        block("paragraph", text=_esc(line))
 
     chars = sum(len(json.dumps(b, ensure_ascii=False)) for b in blocks)
     exceeds = chars > RICH_LIMIT_CHARS or len(blocks) > RICH_LIMIT_BLOCKS

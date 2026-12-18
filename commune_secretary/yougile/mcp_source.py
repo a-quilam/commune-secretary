@@ -41,6 +41,7 @@ from .errors import (
     SourceTimeoutError,
     SourceUnavailableError,
 )
+from .links import make_url_builder
 from .models import MeetingPage, StickerDefinition, Task
 from .source import (
     BaseSource,
@@ -197,6 +198,9 @@ class MCPSource(BaseSource):
         # штампы читаются как None (не угадываем). Установленная зона
         # валидируется; невалидная — diagnostic и None, без падения.
         self._naive_tz = self._resolve_naive_tz()
+        # Q3 §A: единый построитель ссылок карточек (протокол и опросы);
+        # без подтверждённой team_base возвращает None — фиктивных ссылок нет
+        self._url_builder = make_url_builder(self.config.team_base)
         self._reinitializing = False  # защита от рекурсии re-initialize (M2)
 
     def _resolve_naive_tz(self) -> str | None:
@@ -641,7 +645,9 @@ class MCPSource(BaseSource):
         raw = data.get("taskFullInfo")
         if not isinstance(raw, dict):
             raise SchemaMismatchError("get_task_data: response has no 'taskFullInfo' object")
-        return normalize_task(raw, source_name="mcp", naive_tz=self._naive_tz)
+        return normalize_task(
+            raw, source_name="mcp", naive_tz=self._naive_tz, url_builder=self._url_builder
+        )
 
     def list_open_tasks(self) -> Result:
         # Y2 (probe15): search_tasks фильтрует по boardId, список — в items.
@@ -649,7 +655,10 @@ class MCPSource(BaseSource):
             "search_tasks", {"boardId": self.config.tasks_board_uuid}, ("items",)
         )
         res.items = [
-            normalize_task(raw, source_name="mcp", naive_tz=self._naive_tz) for raw in res.items
+            normalize_task(
+                raw, source_name="mcp", naive_tz=self._naive_tz, url_builder=self._url_builder
+            )
+            for raw in res.items
         ]
         return res
 

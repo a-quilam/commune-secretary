@@ -177,6 +177,15 @@ async def test_g4_06_hold_accepts_comment_without_external_send(tmp_path):
     p, repo, api, *_ = make_pilot(tmp_path)
     await p.tick(msk(2026, 12, 22, 12, 0))
     await _answer_cb(p, repo, U1, idx=0)
+    poll = _poll(repo, U1)
+    await p.handle_callback(
+        "cq-comment",
+        U1,
+        U1,
+        int(poll["message_id"]),
+        f"yg:c:{p._cycle_tag()}:0:1",
+        msk(2026, 12, 22, 12, 5),
+    )
     p.mode = "delivery_hold"
     before = len(api.calls)
     ok = await p.handle_text(U1, U1, "комментарий в hold", msk(2026, 12, 22, 12, 10))
@@ -216,51 +225,87 @@ async def test_g4_09_summary_only_counts_frozen_poll_pairs(tmp_path):
     assert snap["counters"]["tasks_without_address"] == 1
 
 
-# G4-10: без нажатия текст не комментарий; /start и ошибка edit не двигают фокус
+# G4-10: комментарий только по явному «✏️ Комментарий», одноразово; /start и ошибка edit его снимают
 @pytest.mark.asyncio
 async def test_g4_10_comment_requires_explicit_focus(tmp_path):
     tasks = [task("t1", "T-1", "Аня"), task("t2", "T-2", "Аня"), task("t3", "T-3", "Боря")]
     p, repo, api, *_ = make_pilot(tmp_path, source=FakeSource(tasks=tasks))
     await p.tick(msk(2026, 12, 22, 12, 0))
-    assert _poll(repo, U1)["focus_idx"] is None
-    ok = await p.handle_text(U1, U1, "привет", msk(2026, 12, 22, 12, 5))
-    assert ok is True
+    assert _poll(repo, U1)["comment_focus"] is None
+    # без нажатия кнопки текст не перехватывается и не удаляется
+    assert await p.handle_text(U1, U1, "привет", msk(2026, 12, 22, 12, 5)) is False
     assert (
         repo.conn.execute(
             "SELECT COUNT(*) AS n FROM yougile_answers WHERE tg_user_id=?", (U1,)
         ).fetchone()["n"]
         == 0
     )
-    # /start не сохраняется комментарием и снимает фокус
+    # /start не сохраняется комментарием
     await _answer_cb(p, repo, U1, idx=0)
-    assert _poll(repo, U1)["focus_idx"] == 0
+    assert _poll(repo, U1)["comment_focus"] is None
     assert await p.handle_text(U1, U1, "/start", msk(2026, 12, 22, 12, 6)) is False
-    p.reset_focus(U1)
-    assert _poll(repo, U1)["focus_idx"] is None
-    # ошибка edit при навигации не меняет фокус
-    await _answer_cb(p, repo, U1, idx=0)
-    assert _poll(repo, U1)["focus_idx"] == 0
-    api.fail("editMessageText", TelegramError(500, "edit failed"))
     poll = _poll(repo, U1)
+    await p.handle_callback(
+        "cq-comment",
+        U1,
+        U1,
+        int(poll["message_id"]),
+        f"yg:c:{p._cycle_tag()}:0:1",
+        msk(2026, 12, 22, 12, 6, 30),
+    )
+    assert _poll(repo, U1)["comment_focus"] == 0
+    assert await p.handle_text(U1, U1, "сохранённый комментарий", msk(2026, 12, 22, 12, 7)) is True
+    assert _poll(repo, U1)["comment_focus"] is None
+    assert (
+        repo.conn.execute(
+            "SELECT comment FROM yougile_answers WHERE tg_user_id=?", (U1,)
+        ).fetchone()["comment"]
+        == "сохранённый комментарий"
+    )
+    # второй случайный текст больше не перетирает комментарий
+    assert await p.handle_text(U1, U1, "ещё текст", msk(2026, 12, 22, 12, 8)) is False
+    assert (
+        repo.conn.execute(
+            "SELECT comment FROM yougile_answers WHERE tg_user_id=?", (U1,)
+        ).fetchone()["comment"]
+        == "сохранённый комментарий"
+    )
+    # ошибка edit при навигации снимает ожидание комментария (неоднозначный экран)
+    poll = _poll(repo, U1)
+    await p.handle_callback(
+        "cq-comment2",
+        U1,
+        U1,
+        int(poll["message_id"]),
+        f"yg:c:{p._cycle_tag()}:0:1",
+        msk(2026, 12, 22, 12, 8, 30),
+    )
+    assert _poll(repo, U1)["comment_focus"] == 0
+    api.fail("editMessageText", TelegramError(500, "edit failed"))
     await p.handle_callback(
         "cq-nav",
         U1,
         U1,
         int(poll["message_id"]),
         f"yg:n:{p._cycle_tag()}:1:1",
-        msk(2026, 12, 22, 12, 7),
+        msk(2026, 12, 22, 12, 9),
     )
-    assert _poll(repo, U1)["focus_idx"] == 0
+    assert _poll(repo, U1)["comment_focus"] is None
 
 
-# G4-11: reconcile не обрывает свежий sending; recover — принудительно
+# G4-11: reconcile не обрывает свежий/живой sending; recover не трогает живой PID
 @pytest.mark.asyncio
 async def test_g4_11_reconcile_respects_fresh_sending_and_recover_force(tmp_path):
+    import os
+
     p, repo, *_ = make_pilot(tmp_path)
     await p.tick(msk(2026, 12, 22, 12, 0))
     akey = action_key("survey", p.pilot_date, str(U1))
     with repo.tx() as c:
-        c.execute("UPDATE yougile_delivery SET state='sending' WHERE action_key=?", (akey,))
+        c.execute(
+            "UPDATE yougile_delivery SET state='sending', owner_pid=999999 WHERE action_key=?",
+            (akey,),
+        )
         c.execute("UPDATE yougile_polls SET state='sending' WHERE tg_user_id=?", (U1,))
 
     def ledger():
@@ -273,11 +318,35 @@ async def test_g4_11_reconcile_respects_fresh_sending_and_recover_force(tmp_path
     p._reconcile_unknown(msk(2026, 12, 22, 12, 3), stale_seconds=120)
     assert ledger() == "delivery_unknown"
     assert _poll(repo, U1)["state"] == "delivery_unknown"
+    # живой PID-владелец: recover не имеет права объявлять unknown
     with repo.tx() as c:
-        c.execute("UPDATE yougile_delivery SET state='sending' WHERE action_key=?", (akey,))
+        c.execute(
+            "UPDATE yougile_delivery SET state='sending', owner_pid=? WHERE action_key=?",
+            (os.getpid(), akey),
+        )
         c.execute("UPDATE yougile_polls SET state='sending' WHERE tg_user_id=?", (U1,))
     p.recover(msk(2026, 12, 22, 12, 1))
+    assert ledger() == "sending"
+    # мёртвый PID (краш) -> recover принудительно unknown
+    with repo.tx() as c:
+        c.execute("UPDATE yougile_delivery SET owner_pid=999999 WHERE action_key=?", (akey,))
+    p.recover(msk(2026, 12, 22, 12, 1))
     assert ledger() == "delivery_unknown"
+    # отправка протокола, оборванная крашем: protocol_state тоже unknown
+    pakey = action_key("protocol", p.pilot_date, "-100500:77")
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_cycles SET protocol_state='ready', protocol_rich_json='{}'"
+            " WHERE cycle_date=?",
+            (p.cycle_date_str(),),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO yougile_delivery(action_key, cycle_date, kind, state,"
+            " owner_pid, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
+            (pakey, p.cycle_date_str(), "protocol", "sending", 999999, "x", "x"),
+        )
+    p.recover(msk(2026, 12, 22, 12, 1))
+    assert p._cycle_row()["protocol_state"] == "delivery_unknown"
 
 
 # G4-12 + G4-13: owns_scheduler только в окне; shadow создаёт durable ledger
@@ -526,3 +595,272 @@ async def test_t21_restart_after_cycle_cutoff_no_actions(tmp_path):
     await p2.tick(msk(2026, 12, 23, 12, 1))  # после protocol_retry_until
     await p2.tick(msk(2026, 12, 29, 12, 0))  # не пилотная дата
     assert api2.calls == []
+
+
+# ---- Второй круг G4 (re-review 59b9095) ----
+def test_g4r2_focus_migration_from_old_schema(tmp_path):
+    """Старая yougile_polls (focus_idx NOT NULL DEFAULT 0) мигрирует без потери."""
+    import sqlite3
+
+    from commune_secretary.storage import connect
+
+    db = tmp_path / "old.db"
+    raw = sqlite3.connect(db)
+    raw.executescript(
+        "CREATE TABLE yougile_polls (cycle_date TEXT NOT NULL, tg_user_id INTEGER NOT NULL,"
+        " version INTEGER NOT NULL DEFAULT 1, items_json TEXT NOT NULL, message_id INTEGER,"
+        " state TEXT NOT NULL DEFAULT 'prepared', focus_idx INTEGER NOT NULL DEFAULT 0,"
+        " delivered_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        " PRIMARY KEY (cycle_date, tg_user_id, version));"
+        "INSERT INTO yougile_polls(cycle_date,tg_user_id,version,items_json,state,"
+        " focus_idx,created_at,updated_at) VALUES('2026-12-22',1,1,'[]','delivered',0,'x','x');"
+    )
+    raw.commit()
+    raw.close()
+    conn = connect(str(db))
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(yougile_polls)")}
+    assert "comment_focus" in cols and "focus_idx" in cols
+    row = conn.execute("SELECT focus_idx, comment_focus FROM yougile_polls").fetchone()
+    assert row["focus_idx"] == 0 and row["comment_focus"] is None
+    conn.execute("UPDATE yougile_polls SET comment_focus=NULL WHERE tg_user_id=1")
+    conn.execute("UPDATE yougile_polls SET comment_focus=0 WHERE tg_user_id=1")
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_g4r2_deadline_after_claim_prevents_send(tmp_path):
+    p, repo, api, clock, *_ = make_pilot(tmp_path, clock_now=msk(2026, 12, 22, 21, 29, 59))
+    orig = p._claim_action
+
+    def claim_then_cross(akey, now):
+        ok = orig(akey, now)
+        if ok:
+            clock.set(msk(2026, 12, 22, 21, 30, 1))
+        return ok
+
+    p._claim_action = claim_then_cross
+    await p.tick(msk(2026, 12, 22, 21, 29, 59))
+    assert api.messages(U1, "sendMessage") == []
+    assert api.messages(U2, "sendMessage") == []
+    states = {
+        int(r["tg_user_id"]): r["state"]
+        for r in repo.conn.execute(
+            "SELECT tg_user_id, state FROM yougile_delivery WHERE kind='survey'"
+        ).fetchall()
+    }
+    assert states[U1] == "not_delivered" and states[U2] == "prepared"
+
+
+@pytest.mark.asyncio
+async def test_g4r2_429_at_deadline_finalizes_not_delivered(tmp_path):
+    p, repo, _api, clock, *_ = make_pilot(tmp_path, clock_now=msk(2026, 12, 22, 12, 0))
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    akey = action_key("survey", p.pilot_date, str(U1))
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_delivery SET state='prepared', attempts=1 WHERE action_key=?",
+            (akey,),
+        )
+        c.execute("UPDATE yougile_polls SET state='prepared' WHERE tg_user_id=?", (U1,))
+    assert p._claim_action(akey, msk(2026, 12, 22, 21, 29, 59)) is True
+    clock.set(msk(2026, 12, 22, 21, 30, 1))
+    outcome = p._retry_or_fail(
+        akey,
+        msk(2026, 12, 22, 21, 29, 59),
+        TelegramError(429, "retry_after 5"),
+        p.bounds["deadline"],
+    )
+    assert outcome == "not_delivered"
+    assert (
+        repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (akey,)
+        ).fetchone()["state"]
+        == "not_delivered"
+    )
+
+
+@pytest.mark.asyncio
+async def test_g4r2_summary_render_cross_midnight_not_sent(tmp_path):
+    p, repo, api, clock, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await p._freeze_summary(msk(2026, 12, 22, 21, 30))
+    assert p._cycle_row()["summary_snapshot"]
+    clock.set(msk(2026, 12, 22, 23, 59, 59))
+    orig = p._render_summary
+
+    def slow(snap):
+        text = orig(snap)
+        clock.set(msk(2026, 12, 23, 0, 0, 1))
+        return text
+
+    p._render_summary = slow
+    await p._publish_summary(msk(2026, 12, 22, 23, 59, 59))
+    assert api.messages(-100500, "sendMessage") == []
+    row = repo.conn.execute("SELECT state FROM yougile_delivery WHERE kind='summary'").fetchone()
+    assert row["state"] == "not_delivered"
+
+
+@pytest.mark.asyncio
+async def test_g4r2_stale_answer_update_does_not_override_newer(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "cq-new", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    await p.handle_callback(
+        "cq-old", U1, U1, mid, f"yg:s:{tag}:0:1:w", msk(2026, 12, 22, 12, 4), update_id=99
+    )
+    row = repo.conn.execute(
+        "SELECT status FROM yougile_answers WHERE tg_user_id=?", (U1,)
+    ).fetchone()
+    assert row["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_g4r2_recover_replays_timely_answer_before_summary(tmp_path):
+    from commune_secretary.app import App
+    from commune_secretary.llm.mock import MockLLM
+
+    p, repo, api, clock, src, s = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    tag = p._cycle_tag()
+    upd = {
+        "update_id": 501,
+        "callback_query": {
+            "id": "late-by-restart",
+            "from": {"id": U1},
+            "data": f"yg:s:{tag}:0:1:d",
+            "message": {
+                "message_id": int(poll["message_id"]),
+                "chat": {"id": U1, "type": "private"},
+            },
+        },
+    }
+    repo.enqueue_update(501, json.dumps(upd, ensure_ascii=False))
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE update_queue SET received_at=? WHERE update_id=501",
+            ("2026-12-22T18:29:59+00:00",),  # 21:29:59 MSK
+        )
+    clock.set(msk(2026, 12, 22, 21, 30, 0))
+    app2 = App(s, repo, api, clock, MockLLM())
+    await app2.recover()
+    assert repo.get_update_row(501)["status"] == "done"
+    row = repo.conn.execute(
+        "SELECT status FROM yougile_answers WHERE tg_user_id=?", (U1,)
+    ).fetchone()
+    assert row["status"] == "done"
+    snap = json.loads(p._cycle_row()["summary_snapshot"])
+    assert any(
+        r["person_key"] == f"tg:{U1}" and r["status_code"] == "answered" for r in snap["rows"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_g4r2_summary_waits_for_pending_timely_update(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    repo.enqueue_update(601, "{}")
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE update_queue SET received_at=? WHERE update_id=601",
+            ("2026-12-22T18:29:59+00:00",),
+        )
+    await p.tick(msk(2026, 12, 22, 21, 30))
+    assert p._cycle_row()["summary_snapshot"] is None
+    repo.finish_update(601)
+    await p.tick(msk(2026, 12, 22, 21, 30))
+    assert p._cycle_row()["summary_snapshot"] is not None
+
+
+@pytest.mark.asyncio
+async def test_g4r2_old_plan_without_ledger_backfills_and_sends(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    # эмуляция плана, замороженного старым 0.2.0 в shadow (без ledger)
+    with repo.tx() as c:
+        c.execute("DELETE FROM yougile_delivery")
+        c.execute("UPDATE yougile_polls SET state='prepared', message_id=NULL")
+    api2 = type(api)()
+    p.api = api2
+    await p.tick(msk(2026, 12, 22, 12, 1))
+    assert len(api2.messages(U1, "sendMessage")) == 1
+    assert len(api2.messages(U2, "sendMessage")) == 1
+
+
+@pytest.mark.asyncio
+async def test_g4r2_positive_tg_id_required(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    assert p._may_send(0) is False
+    assert p._may_send(-5) is False
+    assert p._may_send(U1) is True
+
+
+@pytest.mark.asyncio
+async def test_g4r2_explicit_no_response_row_state_normalized(tmp_path):
+    from tests.surveys.test_surveys import COL_IN_WORK, ROSTER, SA, _t
+
+    pl = SurveyPlanner(resolver=IdentityResolver(ROSTER))
+    tasks = [_t("u1", COL_IN_WORK, title="A", stickers={SA: "Илья"})]
+    plan, _ = pl.build_plan(tasks, cycle_id="c")
+    person = next(p for i in plan.items for p in i.assignees)
+    s = SummaryBuilder().build(plan, [Response("u1", person, AnswerState.NO_RESPONSE, None)])
+    assert s.rows[0]["state"] is None
+    assert s.not_polled == ["u1"] and s.no_response == []
+
+
+def test_g4r2_readable_mixed_html_preserves_angle_text():
+    raw = "Первая <br> Вторая <ID> mail <a@example.invalid> A &amp; B"
+    out = html_to_readable(raw)
+    assert "Первая" in out and "Вторая" in out
+    assert "<ID>" in out and "<a@example.invalid>" in out
+    assert "A & B" in out
+    assert html_to_readable("A &amp; B") == "A & B"
+
+
+@pytest.mark.asyncio
+async def test_g4r2_protocol_history_incomplete_marks_partial(tmp_path):
+    from commune_secretary.yougile.models import BoardEvent, EventType
+
+    class HistIncompleteSource(FakeSource):
+        def get_board_events(self, board_uuid):
+            from commune_secretary.yougile.source import Result
+
+            ev = BoardEvent(
+                event_id="e1",
+                timestamp=msk(2026, 12, 22, 22, 0),
+                task_uuid="t1",
+                event_type=EventType.TASK_CREATED,
+            )
+            return Result(items=[ev], complete=True)
+
+        def get_task(self, uid):
+            return task(uid, "T-1", title="Задача")
+
+        def get_task_history(self, uid):
+            from commune_secretary.yougile.source import Result
+
+            return Result(items=[], complete=False)
+
+    p, *_ = make_pilot(tmp_path, source=HistIncompleteSource())
+    text, meta, _rich = await p._build_protocol(msk(2026, 12, 23, 6, 0))
+    assert text is not None
+    assert meta["source_complete"] is False
+    assert "Ограничения документа" in text
+
+
+@pytest.mark.asyncio
+async def test_g4r2_shadow_does_not_log_summary_missed(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path, mode="shadow")
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await p.tick(msk(2026, 12, 23, 10, 0))
+    n = repo.conn.execute(
+        "SELECT COUNT(*) AS n FROM event_log WHERE kind='yougile_summary_missed'"
+    ).fetchone()["n"]
+    assert n == 0

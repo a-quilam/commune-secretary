@@ -258,6 +258,9 @@ async def test_t05_t06_callback_ownership_idempotency_and_comment(tmp_path):
     assert len(rows) == 1 and rows[0]["status"] == "done"
     # комментарий дословно, включая разметку/эмодзи
     comment = "  <b>Сделано</b> & проверено 😀  "
+    await p.handle_callback(
+        "cq-comment", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 6, 30)
+    )
     assert await p.handle_text(U1, U1, comment, msk(2026, 12, 22, 12, 7)) is True
     row = repo.conn.execute(
         "SELECT comment FROM yougile_answers WHERE tg_user_id=? AND task_uuid='t1'", (U1,)
@@ -413,7 +416,10 @@ async def test_t11_crash_429_400_5xx_safety(tmp_path):
     await p.tick(msk(2026, 12, 22, 12, 0))
     akey = action_key("survey", PILOT_DATE, str(U1))
     with repo.tx() as c:
-        c.execute("UPDATE yougile_delivery SET state='sending' WHERE action_key=?", (akey,))
+        c.execute(
+            "UPDATE yougile_delivery SET state='sending', owner_pid=999999 WHERE action_key=?",
+            (akey,),
+        )
     p._reconcile_unknown(msk(2026, 12, 22, 12, 1))
     assert (
         repo.conn.execute(
@@ -582,6 +588,9 @@ async def test_t22_full_replay_with_restarts(tmp_path):
     tag = p._cycle_tag()
     await p.handle_callback(
         "c1", U1, U1, poll["message_id"], f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 30)
+    )
+    await p.handle_callback(
+        "c1-comment", U1, U1, poll["message_id"], f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 30, 30)
     )
     await p.handle_text(U1, U1, "Готово дословно", msk(2026, 12, 22, 12, 31))
     # рестарт перед 18:00

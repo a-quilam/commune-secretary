@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import re
 from html.parser import HTMLParser
 
@@ -36,6 +37,22 @@ _BLOCK_TAGS = {
     "pre",
 }
 _SKIP_TAGS = {"script", "style"}
+_KNOWN_TAGS = _BLOCK_TAGS | {
+    "table",
+    "td",
+    "th",
+    "ul",
+    "ol",
+    "b",
+    "strong",
+    "i",
+    "em",
+    "u",
+    "s",
+    "span",
+    "a",
+    "code",
+}
 
 
 class _ReadableParser(HTMLParser):
@@ -51,15 +68,25 @@ class _ReadableParser(HTMLParser):
             return
         if self._skip_depth:
             return
-        if t in _BLOCK_TAGS:
-            if self.parts and not self.parts[-1].endswith("\n"):
-                self.parts.append("\n")
-            if t == "li":
-                self.parts.append("- ")
+        if t in _KNOWN_TAGS:
+            if t in _BLOCK_TAGS:
+                if self.parts and not self.parts[-1].endswith("\n"):
+                    self.parts.append("\n")
+                if t == "li":
+                    self.parts.append("- ")
+            return
+        # неизвестный «тег» — это обычный текст (<ID>, <https://...> и т.п.)
+        self.parts.append(self.get_starttag_text() or f"<{tag}>")
 
     def handle_startendtag(self, tag: str, attrs) -> None:  # noqa: ANN001
-        if tag.lower() in _BLOCK_TAGS and not self._skip_depth:
-            self.parts.append("\n")
+        t = tag.lower()
+        if self._skip_depth:
+            return
+        if t in _KNOWN_TAGS:
+            if t in _BLOCK_TAGS:
+                self.parts.append("\n")
+            return
+        self.parts.append(self.get_starttag_text() or f"<{tag}/>")
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -69,8 +96,11 @@ class _ReadableParser(HTMLParser):
             return
         if self._skip_depth:
             return
-        if t in _BLOCK_TAGS and self.parts and not self.parts[-1].endswith("\n"):
-            self.parts.append("\n")
+        if t in _KNOWN_TAGS:
+            if t in _BLOCK_TAGS and self.parts and not self.parts[-1].endswith("\n"):
+                self.parts.append("\n")
+            return
+        self.parts.append(f"</{tag}>")
 
     def handle_data(self, data: str) -> None:
         if not self._skip_depth:
@@ -86,7 +116,8 @@ def html_to_readable(text: str | None) -> str:
     if not text:
         return ""
     if not _HTML_TAG_RE.search(text):
-        return text
+        # обычный текст: декодируем только HTML-сущности, не трогая угловые скобки
+        return _html.unescape(text) if "&" in text else text
     p = _ReadableParser()
     p.feed(text)
     p.close()

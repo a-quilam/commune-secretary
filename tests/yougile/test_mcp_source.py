@@ -399,6 +399,131 @@ def test_pagination_follows_cursor_and_dedupes():
     assert len(t.page_requests) == 2  # nextCursor: null — последняя страница
 
 
+class _SearchTasksTransport(FakeTransport):
+    def __init__(self, pages_by_cursor):
+        super().__init__()
+        self.pages_by_cursor = pages_by_cursor
+
+    def post(self, url, payload, headers, timeout):
+        if payload.get("method") == "tools/call" and payload["params"]["name"] == "search_tasks":
+            cursor = payload["params"]["arguments"].get("cursor")
+            result = self.pages_by_cursor[cursor]
+            return 200, {"result": result}, {}, ""
+        return super().post(url, payload, headers, timeout)
+
+
+def test_conflicting_duplicate_on_later_page_keeps_pagination_complete_false():
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "items": [
+                                    {"id": "A", "title": "X"},
+                                    {"id": "B", "title": "X"},
+                                ],
+                                "nextCursor": "2",
+                            }
+                        ),
+                    }
+                ]
+            },
+            "2": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "items": [
+                                    {"id": "A", "title": "Y"},
+                                    {"id": "C", "title": "Z"},
+                                ],
+                                "nextCursor": None,
+                            }
+                        ),
+                    }
+                ]
+            },
+        }
+    )
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert [x.uuid for x in res.items] == ["B", "C"]
+    assert res.complete is False
+    assert any("conflicting duplicate id A" in str(e) for e in res.errors)
+
+
+def test_structured_total_without_list_key_is_error():
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "structuredContent": {"totalItems": 1},
+            }
+        }
+    )
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.items == []
+    assert res.complete is False
+    assert any("missing list key" in str(e) for e in res.errors)
+
+
+def test_text_and_structured_content_disagreement_is_error():
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps({"items": [{"id": "A", "title": "X"}]}),
+                    }
+                ],
+                "structuredContent": {"items": [{"id": "B", "title": "Y"}]},
+            }
+        }
+    )
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SchemaMismatchError):
+        s.list_open_tasks()
+
+
+def test_non_json_text_with_structured_error_is_error():
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "content": [{"type": "text", "text": "plain text error"}],
+                "structuredContent": {"error": "boom"},
+            }
+        }
+    )
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SchemaMismatchError):
+        s.list_open_tasks()
+
+
+def test_empty_text_json_with_structured_items_reads_items():
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "content": [{"type": "text", "text": "{}"}],
+                "structuredContent": {"items": [{"id": "A", "title": "X"}], "totalItems": 1},
+            }
+        }
+    )
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert [x.uuid for x in res.items] == ["A"]
+    assert res.complete is True
+
+
 def test_list_open_tasks_reads_structured_content_only():
     """G4-08: ответ только со structuredContent не должен выглядеть пустым списком."""
     t = StructuredOnlyTransport()

@@ -292,7 +292,8 @@ CREATE TABLE IF NOT EXISTS yougile_polls (
     items_json TEXT NOT NULL,
     message_id INTEGER,
     state TEXT NOT NULL DEFAULT 'prepared',
-    focus_idx INTEGER,
+    focus_idx INTEGER NOT NULL DEFAULT 0,
+    comment_focus INTEGER,
     delivered_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -307,6 +308,7 @@ CREATE TABLE IF NOT EXISTS yougile_answers (
     comment TEXT,
     answered_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    source_update_id INTEGER,
     PRIMARY KEY (cycle_date, plan_version, task_uuid, tg_user_id)
 );
 -- Единый журнал внешних действий: UNIQUE(action_key) + атомарный переход
@@ -324,7 +326,8 @@ CREATE TABLE IF NOT EXISTS yougile_delivery (
     payload_hash TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    sent_at TEXT
+    sent_at TEXT,
+    owner_pid INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_yougile_delivery_cycle ON yougile_delivery (cycle_date, kind, state);
 """
@@ -457,6 +460,9 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("questions", "quote_start", "INTEGER"),
     ("questions", "quote_end", "INTEGER"),
     ("processed_callbacks", "status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("yougile_polls", "comment_focus", "INTEGER"),
+    ("yougile_answers", "source_update_id", "INTEGER"),
+    ("yougile_delivery", "owner_pid", "INTEGER"),
 ]
 
 

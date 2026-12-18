@@ -153,6 +153,10 @@ class SummaryBuilder:
         if stale:
             note = "устаревшая версия плана; ответ не учитывается"
             comment = (comment + " | " if comment else "") + note
+        # NO_RESPONSE допустим только при доказанной доставке; иначе не
+        # выставляем ложный публичный статус «нет ответа»
+        if state is AnswerState.NO_RESPONSE and row.get("delivery") != "delivered":
+            state = None
         for old in superseded:
             row.setdefault("_superseded", []).append(
                 {

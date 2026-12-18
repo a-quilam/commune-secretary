@@ -63,10 +63,13 @@ def main() -> None:
     # read-only проверка шапки: сколько страниц видно источнику
     pages_res = src.list_meeting_pages()
     pages = list(pages_res.items)
-    from datetime import date as _date
+    from commune_secretary.meeting.header import page_date
 
-    pilot_day = _date.fromisoformat(s.yougile_pilot_date).strftime("%d.%m.%Y")
-    date_matches = [p.title for p in pages if p.title and pilot_day in p.title]
+    date_matches = [
+        p.title
+        for p in pages
+        if p.title and page_date(p.title) == s.yougile_pilot_date
+    ]
     diag_codes: dict[str, int] = {}
     for d in payload.get("diagnostics", []):
         code = str(d.get("code") or d.get("merge_code") or "DIAG")

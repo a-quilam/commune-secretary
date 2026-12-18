@@ -446,6 +446,10 @@ class MCPSource(BaseSource):
                 raise SchemaMismatchError(
                     f"{logical}: MCP tool returned non-JSON text instead of result: {_clip(joined)}"
                 ) from None
+            if _sc_has_error(sc):
+                raise SchemaMismatchError(
+                    f"{logical}: error in structuredContent: {sc!r}"[:500]
+                ) from None
             out = dict(sc) if isinstance(sc, dict) else {}
             out["text"] = joined
             out["structuredContent"] = sc
@@ -453,7 +457,29 @@ class MCPSource(BaseSource):
         if isinstance(parsed, dict):
             if _sc_has_error(parsed) or _sc_has_error(sc):
                 raise SchemaMismatchError(f"{logical}: error in tool response: {_clip(joined)}")
-            parsed.setdefault("structuredContent", sc)
+            if isinstance(sc, dict):
+                structural = {
+                    "items",
+                    "pages",
+                    "events",
+                    "availableStickers",
+                    "taskFullInfo",
+                    "page",
+                    "tree",
+                    "nextCursor",
+                    "cursor",
+                    "totalItems",
+                    "total",
+                }
+                for k, v in sc.items():
+                    if k in structural and k in parsed and parsed[k] != v:
+                        raise SchemaMismatchError(
+                            f"{logical}: text and structuredContent disagree on {k!r}"
+                        )
+                    parsed.setdefault(k, v)
+                parsed["structuredContent"] = sc
+            else:
+                parsed.setdefault("structuredContent", sc)
             return parsed
         return {"value": parsed, "structuredContent": sc}
 
@@ -515,10 +541,29 @@ class MCPSource(BaseSource):
                     break
             if page is None:
                 if nxt in ("", None):
+                    if total is not None and total > 0:
+                        # заявлено >0 элементов, но ключа списка нет — не пустой успех
+                        page_errors.append(
+                            PaginationIncompleteError(
+                                f"{logical}: missing list key ({', '.join(list_keys)})"
+                                f" with total={total}",
+                                pages_read=len(raw_pages),
+                                last_cursor=None,
+                            )
+                        )
+                        return Result(
+                            items=items,
+                            complete=False,
+                            errors=page_errors,
+                            raw_pages=raw_pages,
+                            total=total,
+                            pages=len(raw_pages),
+                        )
                     # последняя пустая страница без ключа списка — пустой результат
                     return Result(
                         items=items,
-                        complete=True,
+                        complete=complete,
+                        errors=page_errors,
                         raw_pages=raw_pages,
                         total=total,
                         pages=len(raw_pages),
@@ -533,7 +578,6 @@ class MCPSource(BaseSource):
                     )
                 )
                 return Result(items=items, complete=False, errors=page_errors, raw_pages=raw_pages)
-            conflict_found = False
             for raw in page:
                 if dedupe_key is not None and isinstance(raw, dict):
                     eid = dedupe_key(raw)
@@ -548,7 +592,6 @@ class MCPSource(BaseSource):
                     # не выбираем молча одно из значений — исключаем id и
                     # помечаем результат неполным
                     conflict_ids.add(eid)
-                    conflict_found = True
                     items = [
                         x
                         for x in items
@@ -575,12 +618,11 @@ class MCPSource(BaseSource):
                     seen_ids.add(eid)
                     seen_raw[eid] = raw
                 items.append(raw)
-            if conflict_found:
-                break
             if nxt in ("", None):
                 return Result(
                     items=items,
-                    complete=True,
+                    complete=complete,
+                    errors=page_errors,
                     raw_pages=raw_pages,
                     total=total,
                     pages=len(raw_pages),

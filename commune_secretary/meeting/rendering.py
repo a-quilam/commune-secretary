@@ -53,8 +53,6 @@ MONTHS_RU = [
 ]
 
 
-
-
 def _names_value(names: list[str], field_present: bool) -> str:
     """Пустое поле -> «—» только если поле реально присутствовало в шапке."""
     if names:
@@ -80,6 +78,7 @@ def _header_notes(h) -> list[str]:
     if any("host listed as absent" in c for c in h.conflicts):
         lines.append("Предупреждение: ведущий указан также среди отсутствующих.")
     return lines
+
 
 def _format_date_human(meeting_date: str | None) -> str:
     if not meeting_date:
@@ -283,6 +282,12 @@ def render_strict_text(doc: ProtocolDoc) -> str:
         out.append("")
         out.extend(extra)
 
+    footer = _completeness_footer(m)
+    if footer:
+        if out:
+            out.append("")
+        out.extend(footer.splitlines())
+
     return "\n".join(out).strip() + "\n"
 
 
@@ -411,9 +416,11 @@ def _completeness_footer(m: MeetingModel) -> str:
     человекочитаемую фразу; при неподтверждённой исторической версии шапки
     добавляется краткое предупреждение о черновике.
     """
-    if m.completeness is Completeness.COMPLETE:
+    if m.completeness is Completeness.COMPLETE and m.source_complete is True:
         return ""
     lines = ["> **Ограничения документа:**"]
+    if m.source_complete is not True:
+        lines.append("> - Источник данных неполон: часть сведений недоступна")
     if m.completeness is Completeness.PARTIAL:
         for code in m.ambiguities:
             lines.append(f"> - {_diagnostic_phrase(code)}")
@@ -521,9 +528,7 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
             continue
         main_qs, agenda_qs = _split_agenda(qs)
         for q in main_qs:
-            block(
-                "heading", text=_esc(_card_label(q.card)), size=3
-            )
+            block("heading", text=_esc(_card_label(q.card)), size=3)
             pid = q.card.public_id
             if pid:
                 if q.card.url:

@@ -10,6 +10,7 @@ import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from .clock import SystemClock
 from .config import Settings
@@ -149,14 +150,16 @@ class App:
                 log.exception("восстановление ledger пилота не удалось")
         # незавершённые обновления очереди обрабатываются ДО расписания: иначе
         # ответы, принятые до падения, не войдут в сводку дедлайна
-        try:
-            self._resume_pending_updates()
-        except Exception:
-            log.exception("возобновление очереди updates не удалось")
-        if self.yougile is not None and self._pending:
-            pending = list(self._pending)
-            with contextlib.suppress(Exception):
-                await asyncio.wait(pending, timeout=20)
+        if self.yougile is not None:
+            try:
+                await self._replay_pending_updates_sync()
+            except Exception:
+                log.exception("возобновление очереди updates (pilot) не удалось")
+        else:
+            try:
+                self._resume_pending_updates()
+            except Exception:
+                log.exception("возобновление очереди updates не удалось")
         await self._restore_ui_screens()
         await self.handle_scheduled(self.clock.now())
         log.info("recovery завершён: bot_id=%s", self.bot_id)
@@ -316,8 +319,12 @@ class App:
         row = self.repo.get_update_row(int(update_id))
         if row is not None and row["status"] == "done":
             return  # уже полностью обработано: повторная доставка не меняет состояние
+        event_at = None
+        if row is not None and row.get("received_at"):
+            with contextlib.suppress(ValueError):
+                event_at = datetime.fromisoformat(str(row["received_at"]))
         try:
-            await self._dispatch(update)
+            await self._dispatch(update, event_at=event_at)
         except Exception:
             log.exception("сбой обработки update %s", update_id)
             # эффект не применён: снимаем claim (если ставился) и помечаем попытку
@@ -440,7 +447,6 @@ class App:
         Обновление, чьи эффекты действительно применились, имеет статус
         'done' и повторно не выбирается.
         """
-        rows = self.repo.list_pending_updates()
         n = 0
         after_id: int | None = None
         while True:
@@ -467,6 +473,38 @@ class App:
             self.repo.log("updates_resumed", f"count={n}")
         return n
 
+
+    async def _replay_pending_updates_sync(self) -> int:
+        """Пилотный рестарт: обработать pending updates ДО расписания/сводки."""
+        n = 0
+        after_id: int | None = None
+        while True:
+            rows = self.repo.list_pending_updates(limit=500, after_id=after_id)
+            if not rows:
+                break
+            for row in rows:
+                after_id = int(row["update_id"])
+                try:
+                    update = json.loads(row["payload"])
+                except (TypeError, ValueError):
+                    self.repo.fail_update(
+                        int(row["update_id"]), "некорректный payload", self.MAX_UPDATE_ATTEMPTS
+                    )
+                    continue
+                with contextlib.suppress(Exception):
+                    self.repo.unclaim_update(int(row["update_id"]))
+                for _ in range(self.MAX_UPDATE_ATTEMPTS):
+                    await self.handle_update(update)
+                    rr = self.repo.get_update_row(int(row["update_id"]))
+                    if rr is None or rr["status"] != "pending":
+                        break
+                n += 1
+            if len(rows) < 500:
+                break
+        if n:
+            log.info("пилот: синхронно возобновлено %d updates", n)
+            self.repo.log("updates_resumed", f"count={n} mode=sync")
+        return n
 
     async def drain(self, timeout: float | None = None) -> None:
         """Дождаться завершения задач обработки updates И фоновых анализов.
@@ -518,7 +556,7 @@ class App:
         with contextlib.suppress(Exception):
             self.repo.conn.close()
 
-    async def _dispatch(self, update: dict) -> None:
+    async def _dispatch(self, update: dict, event_at: datetime | None = None) -> None:
         from .tg.normalize import parse_update
 
         update_id = update.get("update_id")
@@ -526,11 +564,22 @@ class App:
             return  # повтор update — идемпотентно пропускаем
         kind, payload = parse_update(update)
         if kind == "message" or kind == "edited_message":
-            await self._handle_message(payload, edited=(kind == "edited_message"), update_id=update_id)
+            await self._handle_message(
+                payload,
+                edited=(kind == "edited_message"),
+                update_id=update_id,
+                event_at=event_at,
+            )
         elif kind == "callback_query":
-            await self._handle_callback_query(payload)
+            await self._handle_callback_query(payload, event_at=event_at, update_id=update_id)
 
-    async def _handle_message(self, msg: dict, edited: bool, update_id: int | None = None) -> None:
+    async def _handle_message(
+        self,
+        msg: dict,
+        edited: bool,
+        update_id: int | None = None,
+        event_at: datetime | None = None,
+    ) -> None:
         from .tg.normalize import message_to_source
 
         chat = msg.get("chat") or {}
@@ -543,7 +592,9 @@ class App:
         if user_id is not None and self.bot_id is not None and user_id == self.bot_id:
             return
         if not user.get("is_bot", False) and chat_type == "private":
-            await self._handle_private(msg, chat_id, user, edited)
+            await self._handle_private(
+                msg, chat_id, user, edited, update_id=update_id, event_at=event_at
+            )
             return
 
         # ==== тестовый режим: отдельный чат/топик, команды инициатора ====
@@ -729,15 +780,25 @@ class App:
         self.repo.upsert_protocol_message(session.id, source, score, self.clock.now())
         self.repo.log("test_protocol_stored", f"session={session.id} score={score:.2f}")
 
-    async def _handle_private(self, msg: dict, chat_id: int, user: dict, edited: bool) -> None:
+    async def _handle_private(
+        self,
+        msg: dict,
+        chat_id: int,
+        user: dict,
+        edited: bool,
+        *,
+        update_id: int | None = None,
+        event_at: datetime | None = None,
+    ) -> None:
         if edited:
             return  # правки в личке не меняют ответы
-        text = msg.get("text") or msg.get("caption") or ""
+        full_text = msg.get("text") or msg.get("caption") or ""
+        text = msg.get("text") or ""
         user_id = user.get("id")
         user_msg_id = msg.get("message_id")
-        if self.yougile is not None and user_id is not None and text.startswith("/"):
+        if self.yougile is not None and user_id is not None and full_text.startswith("/"):
             self.yougile.reset_focus(int(user_id))
-        if text.startswith("/start"):
+        if full_text.startswith("/start"):
             # prev_mid читаем ДО handle_start: тот вызывает set_ui_state(..., None),
             # затирая прежний message_id — после него edit-цель уже потеряна.
             # Цель edit — ТОЛЬКО прежнее UI-сообщение (welcome/меню). Сообщение
@@ -760,13 +821,13 @@ class App:
                     await self.api.delete_message(chat_id, user_msg_id)
             await self._check_membership(user_id)
             return
-        if text.startswith("/test_"):
-            await self._handle_test_command(text, chat_id, user_id)
+        if full_text.startswith("/test_"):
+            await self._handle_test_command(full_text, chat_id, user_id)
             if user_msg_id is not None:
                 with contextlib.suppress(Exception):
                     await self.api.delete_message(chat_id, user_msg_id)
             return
-        if text.startswith("/"):
+        if full_text.startswith("/"):
             await self._send_unknown_command(chat_id, user_id)
             if user_msg_id is not None:
                 with contextlib.suppress(Exception):
@@ -775,18 +836,29 @@ class App:
         if (
             self.yougile is not None
             and text
-            and await self.yougile.handle_text(user_id, chat_id, text, self.clock.now())
+            and await self.yougile.handle_text(
+                user_id,
+                chat_id,
+                text,
+                event_at or self.clock.now(),
+                update_id=update_id,
+            )
         ):
             if user_msg_id is not None:
                 with contextlib.suppress(Exception):
                     await self.api.delete_message(chat_id, user_msg_id)
             return
         result = await self.controller.handle_text(
-            user_id, chat_id, text, message_id=msg.get("message_id")
+            user_id, chat_id, full_text, message_id=msg.get("message_id")
         )
         await self._apply_text_result(user_id, chat_id, result, msg.get("message_id"))
 
-    async def _handle_callback_query(self, cq: dict) -> None:
+    async def _handle_callback_query(
+        self,
+        cq: dict,
+        event_at: datetime | None = None,
+        update_id: int | None = None,
+    ) -> None:
         user_id = (cq.get("from") or {}).get("id")
         msg = cq.get("message") or {}
         chat_id = (msg.get("chat") or {}).get("id")
@@ -814,7 +886,13 @@ class App:
         if self.yougile is not None and self.yougile.is_own_callback(data):
             try:
                 await self.yougile.handle_callback(
-                    cq_id, user_id, chat_id, message_id, data, self.clock.now()
+                    cq_id,
+                    user_id,
+                    chat_id,
+                    message_id,
+                    data,
+                    event_at or self.clock.now(),
+                    update_id=update_id,
                 )
             except Exception:
                 log.exception("сбой callback пилота YouGile")

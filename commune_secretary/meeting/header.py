@@ -165,6 +165,8 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
                 elif name == "start":
                     ok = parse_clock(value) is not None
                     header.start_time = value if ok else None
+                    if value:
+                        header.start_time_raw = value
                     if value and not ok:
                         header.conflicts.append(
                             f"MEETING_HEADER_CONFLICT: unparseable start time {value!r}"
@@ -172,6 +174,8 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
                 elif name == "end":
                     ok = parse_clock(value) is not None
                     header.end_time = value if ok else None
+                    if value:
+                        header.end_time_raw = value
                     if value and not ok:
                         header.conflicts.append(
                             f"MEETING_HEADER_CONFLICT: unparseable end time {value!r}"

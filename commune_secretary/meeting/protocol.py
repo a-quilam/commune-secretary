@@ -68,6 +68,8 @@ class BuildInput:
     source_complete: bool = True  # страницы/истории/метаданные получены
     snapshot_valid: bool = True  # снимок прошёл проверку целостности
     page_updated_at: datetime | None = None  # для historical_version шапки
+    # UUID страниц KB, известных источнику: события этих сущностей — не задачи
+    known_page_uuids: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -79,6 +81,45 @@ class BuildOutput:
     excluded: list[dict] = field(default_factory=list)  # исключённые кандидаты с причинами
     page_candidates: list[MeetingPage] = field(default_factory=list)
     completeness: Completeness = Completeness.FAILED
+
+
+def _non_task_entity_code(ev: BoardEvent, known_pages: set[str]) -> str | None:
+    """Тип сущности события: KB-страница/документ не является задачей.
+
+    Устанавливается по известному UUID страницы или по явному типу
+    сущности в raw_event; отсутствие public_id само по себе не основание.
+    """
+    raw = ev.raw_event if isinstance(ev.raw_event, dict) else {}
+    if ev.task_uuid and ev.task_uuid in known_pages:
+        return "KNOWN_KB_PAGE"
+    page = raw.get("page")
+    if isinstance(page, dict):
+        pid = page.get("id") or page.get("pageId") or page.get("uuid")
+        if isinstance(pid, str) and pid in known_pages:
+            return "KNOWN_KB_PAGE"
+    if raw.get("pageId") in known_pages:
+        return "KNOWN_KB_PAGE"
+    for key in (
+        "changedObjectType",
+        "objectType",
+        "entityType",
+        "object_type",
+        "changed_object_type",
+    ):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip().lower() in {
+            "page",
+            "kb_page",
+            "kb-page",
+            "knowledge_page",
+            "knowledge-page",
+            "document",
+        }:
+            return "SOURCE_ENTITY_PAGE"
+    etype = str(raw.get("type") or raw.get("eventType") or "").strip().lower()
+    if etype.startswith(("page-", "page_", "kb_", "kb-", "knowledge-")):
+        return "SOURCE_ENTITY_PAGE"
+    return None
 
 
 class MeetingBuilder:
@@ -102,6 +143,58 @@ class MeetingBuilder:
             )
             return BuildOutput(None, None, diags, completeness=Completeness.FAILED)
         mdate = _to_date(meeting_date)
+
+        # --- нетасковые сущности (KB-страницы) исключаются до реконструкции ---
+        known_pages = set(inp.known_page_uuids or set())
+        non_task_uuids: set[str] = set()
+        non_task_excluded: list[dict] = []
+        filtered_events: list[BoardEvent] = []
+        for ev in inp.board_events:
+            code = _non_task_entity_code(ev, known_pages)
+            if code is None:
+                filtered_events.append(ev)
+                continue
+            if ev.task_uuid:
+                non_task_uuids.add(ev.task_uuid)
+            nr = ev.raw_event if isinstance(ev.raw_event, dict) else {}
+            pid = nr.get("publicId") or nr.get("title")
+            non_task_excluded.append(
+                {
+                    "task_uuid": ev.task_uuid,
+                    "public_id": pid if isinstance(pid, str) else None,
+                    "title": None,
+                    "exists_in_snapshot": False,
+                    "membership": "diagnostic_only",
+                    "reasons": ["NON_TASK_ENTITY"],
+                    "diagnostics": [code],
+                }
+            )
+            diags.add(
+                "NON_TASK_ENTITY_EXCLUDED",
+                code,
+                entity="event",
+                entity_id=ev.task_uuid or ev.event_id,
+            )
+        if non_task_uuids:
+            filtered_events = [e for e in filtered_events if e.task_uuid not in non_task_uuids]
+        inp = BuildInput(
+            page=inp.page,
+            meeting_date=inp.meeting_date,
+            board_events=filtered_events,
+            tasks={k: v for k, v in inp.tasks.items() if k not in non_task_uuids},
+            task_histories={k: v for k, v in inp.task_histories.items() if k not in non_task_uuids},
+            data_origin=inp.data_origin,
+            agenda_at_start={
+                k: v for k, v in inp.agenda_at_start.items() if k not in non_task_uuids
+            },
+            agenda_at_start_complete=inp.agenda_at_start_complete,
+            captured_at=inp.captured_at,
+            coverage_complete=inp.coverage_complete,
+            source_complete=inp.source_complete,
+            snapshot_valid=inp.snapshot_valid,
+            page_updated_at=inp.page_updated_at,
+            known_page_uuids=inp.known_page_uuids,
+        )
 
         # --- шапка ---
         header, remaining = parse_header(inp.page.content_markdown or "")
@@ -259,7 +352,14 @@ class MeetingBuilder:
             historical_version=hist_version,
         )
         doc = ProtocolDoc(meeting=model, generated_from_version=CORE_ALGORITHM_VERSION)
-        return BuildOutput(model, doc, diags, classified_all, excluded, completeness=completeness)
+        return BuildOutput(
+            model,
+            doc,
+            diags,
+            classified_all,
+            non_task_excluded + excluded,
+            completeness=completeness,
+        )
 
 
 def _date_from_page(page: MeetingPage) -> str | None:

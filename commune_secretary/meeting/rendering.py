@@ -24,6 +24,7 @@ from .models import (
     QuestionOrigin,
     Section,
 )
+from .readable import html_to_readable
 
 SECTION_TITLES = {
     Section.OLD_QUESTIONS: "II. Старые вопросы",
@@ -51,6 +52,34 @@ MONTHS_RU = [
     "декабря",
 ]
 
+
+
+
+def _names_value(names: list[str], field_present: bool) -> str:
+    """Пустое поле -> «—» только если поле реально присутствовало в шапке."""
+    if names:
+        return ", ".join(names)
+    return "—" if field_present else "не записано"
+
+
+def _time_value(value: str | None, raw: str | None) -> str:
+    if value:
+        return value
+    if raw:
+        return f"не распознано: {raw}"
+    return "не записано"
+
+
+def _header_notes(h) -> list[str]:
+    """Нераспознанные блоки шапки дословно + компактное предупреждение."""
+    lines: list[str] = []
+    unknown = [str(b.get("line") or "") for b in h.unknown_blocks if b.get("line")]
+    if unknown:
+        lines.append("Примечания к шапке:")
+        lines.extend(unknown)
+    if any("host listed as absent" in c for c in h.conflicts):
+        lines.append("Предупреждение: ведущий указан также среди отсутствующих.")
+    return lines
 
 def _format_date_human(meeting_date: str | None) -> str:
     if not meeting_date:
@@ -145,12 +174,14 @@ def _decision_lines(q) -> list[str]:
     for d in q.decisions:
         if d.belongs_to == "historical":
             when = f" ({d.recorded_date})" if d.recorded_date else ""
-            lines.append(f"Предыдущая запись{when}: {d.text}")
+            lines.append(f"Предыдущая запись{when}: {html_to_readable(d.text)}")
         elif d.belongs_to == "current" and is_confirmed:
-            lines.append(f"Решение: {d.text}")
+            lines.append(f"Решение: {html_to_readable(d.text)}")
         else:
             # current без подтверждения и unknown: запись есть, датировка не доказана
-            lines.append(f"Запись в карточке (датировка не подтверждена): {d.text}")
+            lines.append(
+                f"Запись в карточке (датировка не подтверждена): {html_to_readable(d.text)}"
+            )
     if not q.decisions or all(d.belongs_to == "historical" for d in q.decisions):
         label = _decision_class_label(q.decision_kind)
         if label:
@@ -198,13 +229,17 @@ def render_strict_text(doc: ProtocolDoc) -> str:
     out.append("СОБРАНИЕ КОММУНЫ")
     out.append(_format_date_human(m.meeting_date))
     out.append("")
-    out.append(f"Ведущий: {h.host or '—'}")
-    out.append(f"Присутствовали: {', '.join(h.present) if h.present else '—'}")
-    out.append(f"Опоздавшие: {', '.join(h.late) if h.late else '—'}")
-    out.append(f"Отсутствовали: {', '.join(h.absent) if h.absent else '—'}")
+    out.append(f"Ведущий: {h.host or 'не записано'}")
+    out.append(f"Присутствовали: {_names_value(h.present, h.present_field_present)}")
+    out.append(f"Опоздавшие: {_names_value(h.late, h.late_field_present)}")
+    out.append(f"Отсутствовали: {_names_value(h.absent, h.absent_field_present)}")
     out.append("")
-    out.append(f"Начало: {h.start_time or 'не записано'}")
-    out.append(f"Конец: {h.end_time or 'не записано'}")
+    out.append(f"Начало: {_time_value(h.start_time, h.start_time_raw)}")
+    out.append(f"Конец: {_time_value(h.end_time, h.end_time_raw)}")
+    notes = _header_notes(h)
+    if notes:
+        out.append("")
+        out.extend(notes)
 
     if m.duties:
         out.append("")
@@ -265,12 +300,16 @@ def render_markdown(doc: ProtocolDoc) -> str:
     out.append("")
     out.append(f"**{_format_date_human(m.meeting_date)}**")
     out.append("")
-    out.append(f"- Ведущий: {h.host or '—'}")
-    out.append(f"- Присутствовали: {', '.join(h.present) if h.present else '—'}")
-    out.append(f"- Опоздавшие: {', '.join(h.late) if h.late else '—'}")
-    out.append(f"- Отсутствовали: {', '.join(h.absent) if h.absent else '—'}")
-    out.append(f"- Начало: {h.start_time or 'не записано'}")
-    out.append(f"- Конец: {h.end_time or 'не записано'}")
+    out.append(f"- Ведущий: {h.host or 'не записано'}")
+    out.append(f"- Присутствовали: {_names_value(h.present, h.present_field_present)}")
+    out.append(f"- Опоздавшие: {_names_value(h.late, h.late_field_present)}")
+    out.append(f"- Отсутствовали: {_names_value(h.absent, h.absent_field_present)}")
+    out.append(f"- Начало: {_time_value(h.start_time, h.start_time_raw)}")
+    out.append(f"- Конец: {_time_value(h.end_time, h.end_time_raw)}")
+    notes = _header_notes(h)
+    if notes:
+        out.append("")
+        out.extend(f"- {line}" for line in notes)
 
     if m.duties:
         out.append("")
@@ -442,12 +481,12 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
     block("paragraph", text=_esc(_format_date_human(m.meeting_date)))
     block("divider")
     header_lines = [
-        f"Ведущий: {h.host or '—'}",
-        f"Присутствовали: {', '.join(h.present) if h.present else '—'}",
-        f"Опоздавшие: {', '.join(h.late) if h.late else '—'}",
-        f"Отсутствовали: {', '.join(h.absent) if h.absent else '—'}",
-        f"Начало: {h.start_time or 'не записано'}",
-        f"Конец: {h.end_time or 'не записано'}",
+        f"Ведущий: {h.host or 'не записано'}",
+        f"Присутствовали: {_names_value(h.present, h.present_field_present)}",
+        f"Опоздавшие: {_names_value(h.late, h.late_field_present)}",
+        f"Отсутствовали: {_names_value(h.absent, h.absent_field_present)}",
+        f"Начало: {_time_value(h.start_time, h.start_time_raw)}",
+        f"Конец: {_time_value(h.end_time, h.end_time_raw)}",
     ]
     for line in header_lines:
         parts = line.split(":", 1)
@@ -456,6 +495,9 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
         if rest:
             text.append(rest)
         block("paragraph", text=text)
+    notes = _header_notes(h)
+    for line in notes:
+        block("paragraph", text=_esc(line))
     block("divider")
 
     if m.duties:

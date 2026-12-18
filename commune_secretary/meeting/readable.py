@@ -1,0 +1,95 @@
+"""Безопасное преобразование HTML-фрагментов описаний в читаемый текст.
+
+Используется только на границе отображения: исходные source_text, модели,
+хэши и evidence не изменяются. Парсер стандартной библиотеки; скрипты и
+стили не исполняются и их содержимое не выводится.
+"""
+
+from __future__ import annotations
+
+from html.parser import HTMLParser
+
+_BLOCK_TAGS = {
+    "p",
+    "div",
+    "section",
+    "article",
+    "br",
+    "li",
+    "tr",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "blockquote",
+    "pre",
+}
+_SKIP_TAGS = {"script", "style"}
+
+
+class _ReadableParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:  # noqa: ANN001
+        t = tag.lower()
+        if t in _SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if t in _BLOCK_TAGS:
+            if self.parts and not self.parts[-1].endswith("\n"):
+                self.parts.append("\n")
+            if t == "li":
+                self.parts.append("- ")
+
+    def handle_startendtag(self, tag: str, attrs) -> None:  # noqa: ANN001
+        if tag.lower() in _BLOCK_TAGS and not self._skip_depth:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _SKIP_TAGS:
+            if self._skip_depth:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth:
+            return
+        if t in _BLOCK_TAGS and self.parts and not self.parts[-1].endswith("\n"):
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_depth:
+            self.parts.append(data)
+
+
+def html_to_readable(text: str | None) -> str:
+    """HTML -> читаемый текст: абзацы/переносы сохраняются, сущности декодируются.
+
+    Обычный текст и Markdown без HTML-тегов возвращаются без смысловых
+    изменений (нормализуются только лишние пустые строки по краям).
+    """
+    if not text:
+        return ""
+    if "<" not in text and "&" not in text:
+        return text
+    p = _ReadableParser()
+    p.feed(text)
+    p.close()
+    raw = "".join(p.parts)
+    lines = [line.rstrip() for line in raw.splitlines()]
+    out: list[str] = []
+    for line in lines:
+        if line.strip() == "":
+            if out and out[-1] != "":
+                out.append("")
+        else:
+            out.append(line)
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out).strip("\n")

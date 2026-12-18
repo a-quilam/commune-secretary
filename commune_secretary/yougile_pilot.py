@@ -1339,6 +1339,11 @@ class YougilePilot:
                 captured_at=None,
                 source_complete=bool(board.complete),
                 page_updated_at=getattr(page, "updated_at", None),
+                known_page_uuids={
+                    str(x.page_uuid)
+                    for x in list(pages_res.items) + list(match.candidates)
+                    if getattr(x, "page_uuid", None)
+                },
             )
         )
         if out.model is None or out.doc is None:

@@ -181,6 +181,8 @@ class MeetingHeader:
     absent: list[str] = field(default_factory=list)
     start_time: str | None = None  # HH:MM как записано
     end_time: str | None = None
+    start_time_raw: str | None = None  # исходное непустое значение (для показа)
+    end_time_raw: str | None = None
     present_field_present: bool = False
     late_field_present: bool = False  # различие: поле отсутствует / пустое
     absent_field_present: bool = False

@@ -430,14 +430,20 @@ def test_decision_line_with_html_tags_equivalent_in_rich():
         )
     )
     assert out.model.questions[0].decision_kind.name == "CANDIDATE_CURRENT"
-    line = "Запись в карточке (датировка не подтверждена): <p>Забанили. Участник В напишет.</p>"
+    # исходное описание неприкосновенно, отображаемый HTML преобразован
+    assert (
+        out.model.questions[0].card.description
+        == "<p>Забанили. Участник В напишет.</p>"
+    )
+    line = "Запись в карточке (датировка не подтверждена): Забанили. Участник В напишет."
     from commune_secretary.experimental.cli import _comparison_report, _flat_rich_text
 
     txt = render_strict_text(out.doc)
     md = render_markdown(out.doc)
     rich_flat = _flat_rich_text(render_rich_json(out.doc))
     for s in (txt, md, rich_flat):
-        assert line in s  # дословно, HTML-теги не искажены и не потеряны
+        assert line in s  # читаемый текст без HTML-тегов, эквивалентно во всех форматах
+        assert "<p>" not in s
     assert "&lt;p&gt;" not in rich_flat
     rep = _comparison_report(out)
     assert rep["identical"] is True, rep["issues"]

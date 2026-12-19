@@ -514,18 +514,28 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # pending-кнопки/тексты из очереди не вооружат комментарий после обновления.
     pcols = _table_columns(conn, "yougile_polls")
     if {"comment_focus", "comment_context_update_id"} <= pcols:
-        conn.execute(
-            "UPDATE yougile_polls SET comment_focus=NULL"
-            " WHERE comment_focus IS NOT NULL AND comment_context_update_id IS NULL"
-        )
         row = conn.execute("SELECT COALESCE(MAX(update_id), 0) AS m FROM update_queue").fetchone()
         epoch = int(row["m"]) if row is not None and row["m"] is not None else 0
         if epoch > 0:
             conn.execute(
-                "UPDATE yougile_polls SET comment_context_update_id=?"
-                " WHERE comment_context_update_id IS NULL",
+                "UPDATE yougile_polls SET comment_focus=NULL"
+                " WHERE comment_focus IS NOT NULL AND"
+                " (comment_context_update_id IS NULL OR comment_context_update_id < ?)",
                 (epoch,),
             )
+            conn.execute(
+                "UPDATE yougile_polls SET comment_context_update_id=?"
+                " WHERE comment_context_update_id IS NULL OR comment_context_update_id < ?",
+                (epoch, epoch),
+            )
+        else:
+            conn.execute(
+                "UPDATE yougile_polls SET comment_focus=NULL"
+                " WHERE comment_focus IS NOT NULL AND comment_context_update_id IS NULL"
+            )
+    # Фиксируем миграцию ДО необязательной нормализации участников: её rollback
+    # не должен возвращать унаследованное опасное состояние.
+    conn.commit()
     # Нормализация уже сохранённых username и дедупликация участников (ТЗ
     # B1/B4/B5) выполняются в ОДНОЙ неявной транзакции соединения: при сбое —
     # откат целиком (иначе БД осталась бы частично нормализованной, а ошибка

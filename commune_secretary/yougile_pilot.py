@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
@@ -76,6 +77,13 @@ def _msk_iso(dt: datetime) -> str:
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _finite_json_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("non-finite JSON number")
+    return result
 
 
 def _strict_dm_ok(value: Any) -> bool:
@@ -476,14 +484,16 @@ class YougilePilot:
         serialized = json.dumps(payload, ensure_ascii=False, indent=1, allow_nan=False)
         _write_private(self._art_dir() / "plan.json", serialized)
         ready = payload["ready_recipients"]
+        plan_ver = int(payload.get("plan_version") or 1)
         with self.repo.tx() as c:
             cur = c.execute(
                 "UPDATE yougile_cycles SET plan_json=?, plan_checksum=?, plan_frozen_at=?,"
-                " plan_version=1, updated_at=? WHERE cycle_date=? AND plan_json IS NULL",
+                " plan_version=?, updated_at=? WHERE cycle_date=? AND plan_json IS NULL",
                 (
                     serialized,
                     payload["checksum"],
                     _py_iso(now),
+                    plan_ver,
                     _py_iso(now),
                     self.cycle_date_str(),
                 ),
@@ -500,7 +510,7 @@ class YougilePilot:
                     (
                         self.cycle_date_str(),
                         tid,
-                        1,
+                        plan_ver,
                         items_json,
                         "prepared",
                         _py_iso(now),
@@ -868,13 +878,26 @@ class YougilePilot:
         Повреждённый/нечитаемый plan_json тоже считается неполным (fail-safe).
         """
         row = self._cycle_row()
-        if row is None or row["plan_json"] is None:
+        if row is None:
             return False
+        if row["plan_json"] is None:
+            if row["plan_frozen_at"] is not None:
+                return True  # заморозка была, но план утрачен
+            return bool(
+                self.repo.conn.execute(
+                    "SELECT 1 FROM yougile_polls WHERE cycle_date=? LIMIT 1",
+                    (self.cycle_date_str(),),
+                ).fetchone()
+            )
         raw = row["plan_json"]
         if not isinstance(raw, str) or not raw.strip():
             return True  # пустой plan_json при наличии плана — повреждён
         try:
-            data = json.loads(raw)
+            data = json.loads(
+                raw,
+                parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)),
+                parse_float=lambda s: _finite_json_float(s),
+            )
         except Exception:  # noqa: BLE001
             return True
         if not isinstance(data, dict):
@@ -1185,8 +1208,8 @@ class YougilePilot:
         outcome = ""
         with self.repo.tx() as c:
             existing = c.execute(
-                "SELECT status, status_update_id, comment_update_id, updated_at,"
-                " answered_at FROM yougile_answers"
+                "SELECT status, status_update_id, comment_update_id, source_update_id,"
+                " updated_at, answered_at FROM yougile_answers"
                 " WHERE cycle_date=? AND plan_version=? AND task_uuid=? AND tg_user_id=?",
                 (self.cycle_date_str(), ver, task_uuid, user_id),
             ).fetchone()
@@ -1204,7 +1227,8 @@ class YougilePilot:
                 if existing is not None and existing["status"] == status:
                     if update_id is not None:
                         c.execute(
-                            "UPDATE yougile_answers SET status_update_id=?, updated_at=?"
+                            "UPDATE yougile_answers SET status_update_id=?, updated_at=?,"
+                            " source_update_id=NULL"
                             " WHERE cycle_date=? AND plan_version=? AND task_uuid=?"
                             " AND tg_user_id=?",
                             (
@@ -1240,7 +1264,8 @@ class YougilePilot:
                         " DO UPDATE SET status=excluded.status,"
                         " updated_at=excluded.updated_at,"
                         " status_update_id=COALESCE(excluded.status_update_id,"
-                        " yougile_answers.status_update_id)",
+                        " yougile_answers.status_update_id),"
+                        " source_update_id=NULL",
                         (
                             self.cycle_date_str(),
                             ver,
@@ -1272,8 +1297,10 @@ class YougilePilot:
             return  # поздний повтор не перетирает более новый ответ
         if outcome in ("same", "same_old_ctx"):
             await self._answer(cq_id, "Уже отмечено")
-            if outcome == "same" and not await self._refresh_poll_screen(
-                int(user_id), ver, idx, now, message_id
+            if (
+                outcome == "same"
+                and not self._ctx_superseded(int(user_id), ver, update_id)
+                and not await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id)
             ):
                 self.reset_focus(int(user_id), ver)
             return
@@ -1282,10 +1309,24 @@ class YougilePilot:
             f"cycle={self.cycle_date_str()} task_index={idx} status={status}",
         )
         await self._answer(cq_id, STATUS_LABELS[status])
-        if outcome == "applied" and not await self._refresh_poll_screen(
-            int(user_id), ver, idx, now, message_id
+        if (
+            outcome == "applied"
+            and not self._ctx_superseded(int(user_id), ver, update_id)
+            and not await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id)
         ):
             self.reset_focus(int(user_id), ver)
+
+    def _ctx_superseded(self, user_id: int, ver: int, update_id: int | None) -> bool:
+        if update_id is None:
+            return False
+        row = self.repo.conn.execute(
+            "SELECT comment_context_update_id FROM yougile_polls"
+            " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+            (self.cycle_date_str(), user_id, ver),
+        ).fetchone()
+        if row is None or row["comment_context_update_id"] is None:
+            return False
+        return int(row["comment_context_update_id"]) > int(update_id)
 
     @staticmethod
     def _ctx_next(current: int | None, update_id: int | None) -> int | None:
@@ -1310,9 +1351,10 @@ class YougilePilot:
         # по времени статуса не отсекаем (его порядок независим)
         if column == "status_update_id":
             src = existing["source_update_id"] if "source_update_id" in keys else None
-            if src is not None:
-                # мигрированная строка: общий старый ID мог быть от комментария;
-                # отсекаем только события раньше самого первого ответа
+            cid = existing["comment_update_id"] if "comment_update_id" in keys else None
+            if src is not None or cid is not None:
+                # общий старый ID мог быть от комментария, а updated_at может
+                # быть временем комментария: ориентируемся на первый ответ
                 ts = existing["answered_at"] if "answered_at" in keys else None
                 if ts:
                     with contextlib.suppress(ValueError):
@@ -1505,6 +1547,25 @@ class YougilePilot:
                 or self._ctx_stale(cur_ctx, update_id)
             ):
                 outcome = "drop"
+                if (
+                    p2 is not None
+                    and update_id is not None
+                    and not self._ctx_stale(cur_ctx, update_id)
+                ):
+                    # гонка: между SELECT и транзакцией открылся новый комментарий;
+                    # этот текст пришёл позже — снимаем ожидание и двигаем контекст
+                    c.execute(
+                        "UPDATE yougile_polls SET comment_focus=NULL,"
+                        " comment_context_update_id=?, updated_at=?"
+                        " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                        (
+                            self._ctx_next(cur_ctx, update_id),
+                            _py_iso(now),
+                            self.cycle_date_str(),
+                            int(user_id),
+                            ver,
+                        ),
+                    )
             elif self._event_stale(update_id, r2, "comment_update_id", now):
                 outcome = "stale"
             else:
@@ -2132,9 +2193,11 @@ class YougilePilot:
 
     async def _run_protocol(self, now: datetime) -> None:
         now = self._fresh_now(now)
+        # синхронизируем состояние цикла из ledger даже после закрытия окна:
+        # иначе поздний тик навсегда оставит protocol_state=ready
+        self._sync_protocol_state_from_ledger(now)
         if now < self.bounds["protocol"] or now > self.bounds["protocol_retry_until"]:
             return
-        self._sync_protocol_state_from_ledger(now)
         row = self._cycle_row()
         if row is None:
             return

@@ -424,6 +424,8 @@ class MCPSource(BaseSource):
             if "rate limit" in low or "too many requests" in low:
                 raise RateLimitedError(_clip(joined))
             raise SourceError(_clip(joined) or f"{logical}: MCP tool reported isError")
+        if sc and _sc_has_error(sc):
+            raise SchemaMismatchError(f"{logical}: error in structuredContent: {sc!r}"[:500])
         if not joined:
             if not sc:
                 raise SchemaMismatchError(
@@ -481,6 +483,11 @@ class MCPSource(BaseSource):
             else:
                 parsed.setdefault("structuredContent", sc)
             return parsed
+        if isinstance(sc, dict):
+            out = dict(sc)
+            out["structuredContent"] = sc
+            out["value"] = parsed
+            return out
         return {"value": parsed, "structuredContent": sc}
 
     # ==== Реализация контракта YouGileSource ====
@@ -560,6 +567,22 @@ class MCPSource(BaseSource):
                             pages=len(raw_pages),
                         )
                     # последняя пустая страница без ключа списка — пустой результат
+                    if total is not None and total != len(items):
+                        page_errors.append(
+                            PaginationIncompleteError(
+                                f"{logical}: declared total={total} but got {len(items)} items",
+                                pages_read=len(raw_pages),
+                                last_cursor=None,
+                            )
+                        )
+                        return Result(
+                            items=items,
+                            complete=False,
+                            errors=page_errors,
+                            raw_pages=raw_pages,
+                            total=total,
+                            pages=len(raw_pages),
+                        )
                     return Result(
                         items=items,
                         complete=complete,
@@ -619,6 +642,15 @@ class MCPSource(BaseSource):
                     seen_raw[eid] = raw
                 items.append(raw)
             if nxt in ("", None):
+                if total is not None and total != len(items):
+                    complete = False
+                    page_errors.append(
+                        PaginationIncompleteError(
+                            f"{logical}: declared total={total} but got {len(items)} items",
+                            pages_read=len(raw_pages),
+                            last_cursor=None,
+                        )
+                    )
                 return Result(
                     items=items,
                     complete=complete,

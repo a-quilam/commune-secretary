@@ -508,6 +508,53 @@ def test_non_json_text_with_structured_error_is_error():
         s.list_open_tasks()
 
 
+def test_json_array_with_structured_items_reads_items():
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "content": [{"type": "text", "text": "[]"}],
+                "structuredContent": {"items": [{"id": "A", "title": "X"}], "totalItems": 1},
+            }
+        }
+    )
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert [x.uuid for x in res.items] == ["A"]
+    assert res.complete is True
+
+
+def test_json_array_with_structured_error_is_error():
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "content": [{"type": "text", "text": "[]"}],
+                "structuredContent": {"success": False, "error": "oops", "items": [{"id": "A"}]},
+            }
+        }
+    )
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SchemaMismatchError):
+        s.list_open_tasks()
+
+
+def test_total_items_mismatch_marks_incomplete():
+    cases = [
+        ({"items": [], "totalItems": 1}, False),
+        ({"items": [{"id": "A", "title": "X"}], "totalItems": 2}, False),
+        ({"items": [], "totalItems": 0}, True),
+    ]
+    for body, expected in cases:
+        t = _SearchTasksTransport({None: {"content": [{"type": "text", "text": json.dumps(body)}]}})
+        s = _src(t)
+        s.initialize()
+        res = s.list_open_tasks()
+        assert res.complete is expected, body
+        if not expected:
+            assert res.errors
+
+
 def test_empty_text_json_with_structured_items_reads_items():
     t = _SearchTasksTransport(
         {

@@ -765,17 +765,318 @@ async def test_g4r2_recover_replays_timely_answer_before_summary(tmp_path):
 async def test_g4r2_summary_waits_for_pending_timely_update(tmp_path):
     p, repo, *_ = make_pilot(tmp_path)
     await p.tick(msk(2026, 12, 22, 12, 0))
-    repo.enqueue_update(601, "{}")
+    pilot_upd = {
+        "update_id": 602,
+        "callback_query": {
+            "id": "pending-pilot",
+            "from": {"id": U1},
+            "data": f"yg:s:{p._cycle_tag()}:0:1:d",
+            "message": {"message_id": 1, "chat": {"id": U1, "type": "private"}},
+        },
+    }
+    repo.enqueue_update(602, json.dumps(pilot_upd, ensure_ascii=False))
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE update_queue SET received_at=? WHERE update_id=602",
+            ("2026-12-22T18:29:59+00:00",),
+        )
+    await p.tick(msk(2026, 12, 22, 21, 30))
+    assert p._cycle_row()["summary_snapshot"] is None
+    repo.finish_update(602)
+    await p.tick(msk(2026, 12, 22, 21, 30))
+    assert p._cycle_row()["summary_snapshot"] is not None
+
+
+@pytest.mark.asyncio
+async def test_g4r3_unrelated_pending_does_not_block_summary(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    repo.enqueue_update(
+        601,
+        json.dumps(
+            {"update_id": 601, "message": {"chat": {"id": -1, "type": "supergroup"}, "text": "x"}}
+        ),
+    )
     with repo.tx() as c:
         c.execute(
             "UPDATE update_queue SET received_at=? WHERE update_id=601",
             ("2026-12-22T18:29:59+00:00",),
         )
     await p.tick(msk(2026, 12, 22, 21, 30))
-    assert p._cycle_row()["summary_snapshot"] is None
-    repo.finish_update(601)
-    await p.tick(msk(2026, 12, 22, 21, 30))
     assert p._cycle_row()["summary_snapshot"] is not None
+
+
+# ---- Третий круг G4 (re-review 999c64b) ----
+@pytest.mark.asyncio
+async def test_g4r3_migrated_null_update_id_does_not_override_newer(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "cq1", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_answers SET status_update_id=NULL, comment_update_id=NULL,"
+            " source_update_id=NULL, updated_at='2026-12-22T11:10:00+00:00'"
+        )
+    await p.handle_callback(
+        "cq-old", U1, U1, mid, f"yg:s:{tag}:0:1:w", msk(2026, 12, 22, 12, 4), update_id=99
+    )
+    row = repo.conn.execute(
+        "SELECT status FROM yougile_answers WHERE tg_user_id=?", (U1,)
+    ).fetchone()
+    assert row["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_g4r3_comment_does_not_block_newer_status(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "cq1", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    await p.handle_callback(
+        "cq-c", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 6), update_id=101
+    )
+    assert (
+        await p.handle_text(U1, U1, "комментарий", msk(2026, 12, 22, 12, 7), update_id=105) is True
+    )
+    await p.handle_callback(
+        "cq2", U1, U1, mid, f"yg:s:{tag}:0:1:w", msk(2026, 12, 22, 12, 8), update_id=102
+    )
+    row = repo.conn.execute(
+        "SELECT status, comment FROM yougile_answers WHERE tg_user_id=?", (U1,)
+    ).fetchone()
+    assert row["status"] == "in_progress"
+    assert row["comment"] == "комментарий"
+
+
+@pytest.mark.asyncio
+async def test_g4r3_old_text_does_not_attach_to_newer_comment_choice(tmp_path):
+    tasks = [task("t1", "T-1", "Аня"), task("t2", "T-2", "Аня")]
+    p, repo, api, *_ = make_pilot(tmp_path, source=FakeSource(tasks=tasks))
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "a0", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    await p.handle_callback(
+        "a1", U1, U1, mid, f"yg:s:{tag}:1:1:d", msk(2026, 12, 22, 12, 6), update_id=101
+    )
+    # выбор комментария к задаче 2 (update 105)
+    await p.handle_callback(
+        "c1", U1, U1, mid, f"yg:c:{tag}:1:1", msk(2026, 12, 22, 12, 7), update_id=105
+    )
+    # восстановленный старый текст update 104 не привязывается
+    assert (
+        await p.handle_text(U1, U1, "старый текст", msk(2026, 12, 22, 12, 7, 30), update_id=104)
+        is False
+    )
+    row = repo.conn.execute(
+        "SELECT comment FROM yougile_answers WHERE task_uuid='t2' AND tg_user_id=?", (U1,)
+    ).fetchone()
+    assert row["comment"] is None
+    # более новый текст сохраняется к выбранной задаче
+    assert (
+        await p.handle_text(U1, U1, "новый текст", msk(2026, 12, 22, 12, 8), update_id=106) is True
+    )
+    row = repo.conn.execute(
+        "SELECT comment FROM yougile_answers WHERE task_uuid='t2' AND tg_user_id=?", (U1,)
+    ).fetchone()
+    assert row["comment"] == "новый текст"
+
+
+@pytest.mark.asyncio
+async def test_g4r3_cancelled_navigation_clears_comment_expectation(tmp_path):
+    import asyncio
+
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "a0", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    await p.handle_callback(
+        "c0", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 6), update_id=101
+    )
+    assert _poll(repo, U1)["comment_focus"] == 0
+
+    async def cancel_refresh(*a, **kw):
+        raise asyncio.CancelledError
+
+    p._refresh_poll_screen = cancel_refresh
+    with pytest.raises(asyncio.CancelledError):
+        await p.handle_callback(
+            "n0", U1, U1, mid, f"yg:n:{tag}:0:1", msk(2026, 12, 22, 12, 7), update_id=102
+        )
+    assert _poll(repo, U1)["comment_focus"] is None
+
+
+@pytest.mark.asyncio
+async def test_g4r3_comment_arm_requires_answer_and_hold_no_delete(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    # до ответа кнопка комментария не вооружает ожидание
+    await p.handle_callback(
+        "c0", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    assert _poll(repo, U1)["comment_focus"] is None
+    await p.handle_callback(
+        "a0", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 6), update_id=101
+    )
+    await p.handle_callback(
+        "c1", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 7), update_id=102
+    )
+    assert _poll(repo, U1)["comment_focus"] == 0
+    p.mode = "delivery_hold"
+    before = len(api.calls)
+    # без ответа (строка удалена) hold не удаляет текст и не шлёт подсказку
+    with repo.tx() as c:
+        c.execute("DELETE FROM yougile_answers")
+    ok = await p.handle_text(U1, U1, "текст в hold", msk(2026, 12, 22, 12, 8), update_id=103)
+    assert ok is False
+    assert len(api.calls) == before
+
+
+@pytest.mark.asyncio
+async def test_g4r3_old_incomplete_plan_blocks_send(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    with repo.tx() as c:
+        c.execute("DELETE FROM yougile_delivery")
+        c.execute("UPDATE yougile_polls SET state='prepared', message_id=NULL")
+        plan = json.loads(
+            repo.conn.execute("SELECT plan_json FROM yougile_cycles").fetchone()["plan_json"]
+        )
+        plan["source_complete"] = False
+        c.execute(
+            "UPDATE yougile_cycles SET plan_json=? WHERE cycle_date=?",
+            (json.dumps(plan), p.cycle_date_str()),
+        )
+    api2 = type(api)()
+    p.api = api2
+    await p.tick(msk(2026, 12, 22, 12, 1))
+    assert api2.messages(U1, "sendMessage") == []
+    assert api2.messages(U2, "sendMessage") == []
+    assert api2.calls == []
+
+
+@pytest.mark.asyncio
+async def test_g4r3_cancelled_send_marks_unknown_not_sending(tmp_path):
+    import asyncio
+
+    p, repo, api, *_ = make_pilot(tmp_path)
+
+    async def cancel_send(*a, **kw):
+        raise asyncio.CancelledError
+
+    api.send_message = cancel_send
+    with pytest.raises(asyncio.CancelledError):
+        await p.tick(msk(2026, 12, 22, 12, 0))
+    row = repo.conn.execute(
+        "SELECT state, owner_pid FROM yougile_delivery WHERE kind='survey' ORDER BY tg_user_id LIMIT 1"
+    ).fetchone()
+    assert row["state"] == "delivery_unknown" and row["owner_pid"] is None
+
+
+@pytest.mark.asyncio
+async def test_g4r3_protocol_ledger_delivered_syncs_cycle_state(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    pakey = action_key("protocol", p.pilot_date, "-100500:77")
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_cycles SET protocol_state='ready', protocol_rich_json='{}'"
+            " WHERE cycle_date=?",
+            (p.cycle_date_str(),),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO yougile_delivery(action_key, cycle_date, kind, state,"
+            " message_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
+            (pakey, p.cycle_date_str(), "protocol", "delivered", 42, "x", "x"),
+        )
+    p.recover(msk(2026, 12, 23, 6, 0))
+    assert p._cycle_row()["protocol_state"] == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_g4r3_long_retry_after_not_clipped(tmp_path):
+    p, repo, _api, clock, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    akey = action_key("survey", p.pilot_date, str(U1))
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_delivery SET state='prepared', attempts=0 WHERE action_key=?",
+            (akey,),
+        )
+        c.execute("UPDATE yougile_polls SET state='prepared' WHERE tg_user_id=?", (U1,))
+    assert p._claim_action(akey, msk(2026, 12, 22, 12, 0)) is True
+    outcome = p._retry_or_fail(
+        akey,
+        msk(2026, 12, 22, 12, 0),
+        TelegramError(429, "retry_after 600"),
+        p.bounds["deadline"],
+    )
+    assert outcome == "retry"
+    row = repo.conn.execute(
+        "SELECT not_before FROM yougile_delivery WHERE action_key=?", (akey,)
+    ).fetchone()
+    nb = row["not_before"]
+    assert nb is not None and "09:10:00" in nb  # 600 секунд (UTC), не обрезано до 300
+
+
+@pytest.mark.asyncio
+async def test_g4r3_mixed_duplicate_allowed_pair_no_false_no_address(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    plan = json.loads(p._cycle_row()["plan_json"])
+    item = plan["items"][0]
+    dup = json.loads(json.dumps(item))
+    dup["assignments"] = [
+        {
+            **item["assignments"][0],
+            "tg_user_id": U2,
+            "delivery_eligible": True,
+            "admitted": True,
+            "excluded_reason": None,
+        }
+    ]
+    plan["items"] = [item, dup]
+    snap = p._build_summary(msk(2026, 12, 22, 21, 30), plan)
+    assert snap["counters"]["tasks_without_address"] == 0
+    assert len([r for r in snap["rows"] if r["task_uuid"] == item["task_uuid"]]) == 1
+    assert snap["rows"][0]["person_key"] == f"tg:{U1}"
+
+
+def test_g4r3_comment_button_encodes_actual_version():
+    from commune_secretary.yougile_pilot import YougilePilot
+
+    p = object.__new__(YougilePilot)
+    p.pilot_date = __import__("datetime").date(2026, 12, 22)
+    text, kb = p._poll_screen(
+        [{"task_uuid": "t1", "title": "T", "public_id": "T-1"}], 0, {}, version=7
+    )
+    datas = [btn["callback_data"] for row in kb["inline_keyboard"] for btn in row]
+    assert any(d.endswith(":7:d") for d in datas)
+    assert any(d.startswith("yg:c:") and d.endswith(":7") for d in datas)
+
+
+def test_g4r3_readable_url_params_not_corrupted():
+    raw = "https://example.test/?a=1&copy=2&amp;b=3"
+    assert html_to_readable(raw) == "https://example.test/?a=1&copy=2&b=3"
 
 
 @pytest.mark.asyncio

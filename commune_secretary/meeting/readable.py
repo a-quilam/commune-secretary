@@ -116,8 +116,15 @@ def html_to_readable(text: str | None) -> str:
     if not text:
         return ""
     if not _HTML_TAG_RE.search(text):
-        # обычный текст: декодируем только HTML-сущности, не трогая угловые скобки
-        return _html.unescape(text) if "&" in text else text
+        # обычный текст: декодируем только явные сущности с ';', не трогая
+        # угловые скобки и параметры URL вида ?a=1&copy=2
+        if "&" not in text:
+            return text
+        return re.sub(
+            r"&(?:#\d+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);",
+            lambda m: _html.unescape(m.group(0)),
+            text,
+        )
     p = _ReadableParser()
     p.feed(text)
     p.close()

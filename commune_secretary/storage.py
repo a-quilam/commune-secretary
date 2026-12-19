@@ -294,6 +294,7 @@ CREATE TABLE IF NOT EXISTS yougile_polls (
     state TEXT NOT NULL DEFAULT 'prepared',
     focus_idx INTEGER NOT NULL DEFAULT 0,
     comment_focus INTEGER,
+    comment_context_update_id INTEGER,
     delivered_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -309,6 +310,8 @@ CREATE TABLE IF NOT EXISTS yougile_answers (
     answered_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     source_update_id INTEGER,
+    status_update_id INTEGER,
+    comment_update_id INTEGER,
     PRIMARY KEY (cycle_date, plan_version, task_uuid, tg_user_id)
 );
 -- Единый журнал внешних действий: UNIQUE(action_key) + атомарный переход
@@ -461,7 +464,10 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("questions", "quote_end", "INTEGER"),
     ("processed_callbacks", "status", "TEXT NOT NULL DEFAULT 'pending'"),
     ("yougile_polls", "comment_focus", "INTEGER"),
+    ("yougile_polls", "comment_context_update_id", "INTEGER"),
     ("yougile_answers", "source_update_id", "INTEGER"),
+    ("yougile_answers", "status_update_id", "INTEGER"),
+    ("yougile_answers", "comment_update_id", "INTEGER"),
     ("yougile_delivery", "owner_pid", "INTEGER"),
 ]
 
@@ -485,6 +491,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 # безопасна (версия вопроса/ID экрана делают повтор no-op),
                 # а риск «молча потерянного действия» исключён.
                 conn.execute("UPDATE processed_callbacks SET status='pending'")
+    # Перенос старого общего source_update_id в раздельные поля статуса/
+    # комментария (после добавления колонок; идемпотентно).
+    acols = _table_columns(conn, "yougile_answers")
+    if {"source_update_id", "status_update_id", "comment_update_id"} <= acols:
+        conn.execute(
+            "UPDATE yougile_answers SET status_update_id="
+            "COALESCE(status_update_id, source_update_id),"
+            " comment_update_id=COALESCE(comment_update_id, source_update_id)"
+            " WHERE source_update_id IS NOT NULL"
+        )
     # Нормализация уже сохранённых username и дедупликация участников (ТЗ
     # B1/B4/B5) выполняются в ОДНОЙ неявной транзакции соединения: при сбое —
     # откат целиком (иначе БД осталась бы частично нормализованной, а ошибка
@@ -622,7 +638,9 @@ def migrate_duplicate_members(conn: sqlite3.Connection) -> int:
             keeper = real[0]
             drop = synth
         elif not real and len(synth) > 1:
-            ordered = sorted(synth, key=lambda m: (str(m["registered_at"] or ""), int(m["tg_user_id"])))
+            ordered = sorted(
+                synth, key=lambda m: (str(m["registered_at"] or ""), int(m["tg_user_id"]))
+            )
             keeper = ordered[0]
             drop = ordered[1:]
         else:
@@ -866,9 +884,7 @@ class Repo:
         ).fetchone()
         return dict(row) if row else None
 
-    def list_pending_updates(
-        self, limit: int = 500, after_id: int | None = None
-    ) -> list[dict]:
+    def list_pending_updates(self, limit: int = 500, after_id: int | None = None) -> list[dict]:
         """Незавершённые обновления в порядке поступления (для догона после рестарта).
 
         ``after_id`` — курсор пагинации: возвращаются строки с update_id > after_id,
@@ -876,8 +892,7 @@ class Repo:
         """
         if after_id is None:
             rows = self.conn.execute(
-                "SELECT * FROM update_queue WHERE status='pending'"
-                " ORDER BY update_id LIMIT ?",
+                "SELECT * FROM update_queue WHERE status='pending' ORDER BY update_id LIMIT ?",
                 (limit,),
             ).fetchall()
         else:
@@ -1104,9 +1119,7 @@ class Repo:
         """Сохранить СЫРОЙ ответ модели ДО валидации (ТЗ A5): при сбое разбора
         ответ доступен для локального повторного разбора без сети."""
         with self.tx() as c:
-            c.execute(
-                "UPDATE analysis_runs SET raw_response=? WHERE id=?", (raw_response, run_id)
-            )
+            c.execute("UPDATE analysis_runs SET raw_response=? WHERE id=?", (raw_response, run_id))
 
     def get_analysis_run(self, run_id: int) -> dict | None:
         row = self.conn.execute("SELECT * FROM analysis_runs WHERE id=?", (run_id,)).fetchone()
@@ -1313,9 +1326,7 @@ class Repo:
         if not norm:
             raise ValueError("пустой username для pending-участника")
         with self.tx() as c:
-            row = c.execute(
-                "SELECT * FROM members WHERE username=?", (norm,)
-            ).fetchone()
+            row = c.execute("SELECT * FROM members WHERE username=?", (norm,)).fetchone()
             if row is not None:
                 existing = self._member_from_row(row)
                 if created_flag is not None:
@@ -2002,7 +2013,9 @@ class Repo:
                 seen[key] = int(r["id"])
                 rng = _range_key(r["source_message_id"], r["quote_start"], r["quote_end"])
                 if rng is not None:
-                    range_sigs.setdefault(rng, set()).add(_item_sig(r["category"], r["assignee_name"]))
+                    range_sigs.setdefault(rng, set()).add(
+                        _item_sig(r["category"], r["assignee_name"])
+                    )
                 max_no = max(max_no, int(r["local_no"]))
             created = 0
             kept = 0
@@ -2049,9 +2062,7 @@ class Repo:
                     inserted_sigs.setdefault(rng, set()).add(sig)
             if session_fields:
                 cols, vals = self._session_columns(session_fields)
-                c.execute(
-                    f"UPDATE sessions SET {', '.join(cols)} WHERE id=?", (*vals, session_id)
-                )
+                c.execute(f"UPDATE sessions SET {', '.join(cols)} WHERE id=?", (*vals, session_id))
         return {
             "created": created,
             "kept": kept,
@@ -2393,7 +2404,9 @@ class Repo:
         return [dict(r) for r in rows]
 
 
-def snapshot_questions(questions: list[Question], session: Session, now: datetime | None = None) -> dict:
+def snapshot_questions(
+    questions: list[Question], session: Session, now: datetime | None = None
+) -> dict:
     """Неизменяемый снимок вопросов сессии для публикации.
 
     now — момент фиксации снимка (инжектируемые часы): попадает в taken_at, по

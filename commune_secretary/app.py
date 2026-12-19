@@ -60,7 +60,6 @@ def parse_manual_command(text: str | None, bot_username: str | None = None):
     return ("analyze" if name in _MANUAL_ANALYZE_NAMES else "protocol", sid)
 
 
-
 def create_llm(settings: Settings):
     """Фабрика LLM. auto: ключ есть -> реальный API, иначе mock (с громким предупреждением)."""
     from .llm.base import LLMError
@@ -128,9 +127,7 @@ class App:
         if getattr(self.settings, "yougile_mode", "legacy") != "legacy":
             from .yougile_pilot import YougilePilot
 
-            self.yougile = YougilePilot(
-                self.repo, self.api, self.settings, self.clock
-            )
+            self.yougile = YougilePilot(self.repo, self.api, self.settings, self.clock)
 
     # ==== жизненный цикл ====
     async def recover(self) -> None:
@@ -270,6 +267,10 @@ class App:
             # Режим пилота/тени/hold: legacy-планировщик этого цикла не
             # формирует и не отправляет дублирующие задания.
             try:
+                await self._retry_pending_updates_once()
+            except Exception:
+                log.exception("повтор pending updates перед тиком пилота не удался")
+            try:
                 await self.yougile.tick(now)
             except Exception:
                 log.exception("сбой пилота YouGile")
@@ -330,7 +331,9 @@ class App:
             # эффект не применён: снимаем claim (если ставился) и помечаем попытку
             with contextlib.suppress(Exception):
                 self.repo.unclaim_update(update_id)
-            status = self.repo.fail_update(update_id, "обработка не удалась", self.MAX_UPDATE_ATTEMPTS)
+            status = self.repo.fail_update(
+                update_id, "обработка не удалась", self.MAX_UPDATE_ATTEMPTS
+            )
             if status == "dead":
                 log.error("update %s помечен dead (исчерпаны попытки)", update_id)
             return
@@ -473,6 +476,36 @@ class App:
             self.repo.log("updates_resumed", f"count={n}")
         return n
 
+    async def _retry_pending_updates_once(self) -> int:
+        """Один проход повтора pending updates (по одному на событие за тик).
+
+        Небольшая пауза между попытками (тик раз в минуту) не даёт временному
+        сбою немедленно исчерпать бюджет попыток; активные claim-строки
+        пропускаются.
+        """
+        n = 0
+        after_id: int | None = None
+        while True:
+            rows = self.repo.list_pending_updates(limit=500, after_id=after_id)
+            if not rows:
+                break
+            for row in rows:
+                uid = int(row["update_id"])
+                after_id = uid
+                if self.repo.conn.execute(
+                    "SELECT 1 FROM processed_updates WHERE update_id=?", (uid,)
+                ).fetchone():
+                    continue  # уже обрабатывается активной задачей
+                try:
+                    update = json.loads(row["payload"])
+                except (TypeError, ValueError):
+                    self.repo.fail_update(uid, "некорректный payload", self.MAX_UPDATE_ATTEMPTS)
+                    continue
+                await self.handle_update(update)
+                n += 1
+            if len(rows) < 500:
+                break
+        return n
 
     async def _replay_pending_updates_sync(self) -> int:
         """Пилотный рестарт: обработать pending updates ДО расписания/сводки."""
@@ -493,11 +526,7 @@ class App:
                     continue
                 with contextlib.suppress(Exception):
                     self.repo.unclaim_update(int(row["update_id"]))
-                for _ in range(self.MAX_UPDATE_ATTEMPTS):
-                    await self.handle_update(update)
-                    rr = self.repo.get_update_row(int(row["update_id"]))
-                    if rr is None or rr["status"] != "pending":
-                        break
+                await self.handle_update(update)
                 n += 1
             if len(rows) < 500:
                 break
@@ -724,9 +753,7 @@ class App:
             f"Требуют проверки: {int(result.get('unverified') or 0)}."
         )
 
-    async def _run_protocol_command(
-        self, chat_id: int, msg: dict, session_id: int | None
-    ) -> None:
+    async def _run_protocol_command(self, chat_id: int, msg: dict, session_id: int | None) -> None:
         """Ручной протокол (ТЗ D): публикация в целевой топик, без LLM."""
         from .scheduler import ANALYSIS_STRUCTURE_ERROR_TEXT, NO_QUESTIONS_TEXT
 
@@ -797,7 +824,7 @@ class App:
         user_id = user.get("id")
         user_msg_id = msg.get("message_id")
         if self.yougile is not None and user_id is not None and full_text.startswith("/"):
-            self.yougile.reset_focus(int(user_id))
+            self.yougile.reset_focus(int(user_id), update_id=update_id)
         if full_text.startswith("/start"):
             # prev_mid читаем ДО handle_start: тот вызывает set_ui_state(..., None),
             # затирая прежний message_id — после него edit-цель уже потеряна.
@@ -922,6 +949,9 @@ class App:
                 self.repo.release_callback(cq_id)
             await self._answer(cq_id, "Ошибка, попробуйте ещё раз")
             return
+        if self.yougile is not None and user_id is not None:
+            # переход в основной интерфейс снимает ожидание комментария опроса
+            self.yougile.reset_focus(int(user_id), update_id=update_id)
         try:
             await self._apply_cb_result(chat_id, message_id, user_id, cq_id, result)
         except Exception:

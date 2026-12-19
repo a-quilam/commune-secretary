@@ -1079,6 +1079,332 @@ def test_g4r3_readable_url_params_not_corrupted():
     assert html_to_readable(raw) == "https://example.test/?a=1&copy=2&b=3"
 
 
+# ---- Четвёртый круг G4 (re-review 86f6481) ----
+@pytest.mark.asyncio
+async def test_g4r4_cancelled_update_releases_claim(tmp_path):
+    from commune_secretary.app import App
+    from commune_secretary.llm.mock import MockLLM
+
+    p, repo, api, clock, src, s = make_pilot(tmp_path)
+    app = App(s, repo, api, clock, MockLLM())
+
+    async def cancel(*a, **kw):
+        raise __import__("asyncio").CancelledError
+
+    app._dispatch = cancel
+    upd = {
+        "update_id": 7001,
+        "message": {
+            "chat": {"id": U1, "type": "private"},
+            "from": {"id": U1},
+            "text": "x",
+            "message_id": 1,
+        },
+    }
+    repo.enqueue_update(7001, json.dumps(upd, ensure_ascii=False))
+    with pytest.raises(__import__("asyncio").CancelledError):
+        await app.handle_update(upd)
+    row = repo.get_update_row(7001)
+    assert row["status"] == "pending" and row["attempts"] == 1
+    assert not repo.conn.execute("SELECT 1 FROM processed_updates WHERE update_id=7001").fetchone()
+
+
+@pytest.mark.asyncio
+async def test_g4r4_barrier_ignores_stranger_private_text(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    upd = {
+        "update_id": 7002,
+        "message": {
+            "chat": {"id": 99999, "type": "private"},
+            "from": {"id": 99999},
+            "text": "чужой",
+            "message_id": 1,
+        },
+    }
+    repo.enqueue_update(7002, json.dumps(upd, ensure_ascii=False))
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE update_queue SET received_at=? WHERE update_id=7002",
+            ("2026-12-22T18:29:59+00:00",),
+        )
+    await p.tick(msk(2026, 12, 22, 21, 30))
+    assert p._cycle_row()["summary_snapshot"] is not None
+
+
+@pytest.mark.asyncio
+async def test_g4r4_retry_skips_active_user_chain(tmp_path):
+    import asyncio
+
+    from commune_secretary.app import App
+    from commune_secretary.llm.mock import MockLLM
+
+    p, repo, api, clock, src, s = make_pilot(tmp_path)
+    app = App(s, repo, api, clock, MockLLM())
+    upd = {
+        "update_id": 7003,
+        "message": {
+            "chat": {"id": U1, "type": "private"},
+            "from": {"id": U1},
+            "text": "x",
+            "message_id": 1,
+        },
+    }
+    repo.enqueue_update(7003, json.dumps(upd, ensure_ascii=False))
+    dummy = asyncio.create_task(asyncio.Event().wait())
+    app._chains[U1] = dummy
+    try:
+        n = await app._retry_pending_updates_once()
+        assert n == 0
+        assert repo.get_update_row(7003)["status"] == "pending"
+    finally:
+        dummy.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await dummy
+
+
+def test_g4r4_migration_from_999c64b_preserves_status_order(tmp_path):
+    import sqlite3
+
+    from commune_secretary.storage import connect
+
+    db = tmp_path / "old2.db"
+    raw = sqlite3.connect(db)
+    raw.executescript(
+        "CREATE TABLE yougile_answers (cycle_date TEXT NOT NULL, plan_version INTEGER NOT NULL,"
+        " task_uuid TEXT NOT NULL, tg_user_id INTEGER NOT NULL, status TEXT NOT NULL,"
+        " comment TEXT, answered_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        " source_update_id INTEGER, PRIMARY KEY(cycle_date,plan_version,task_uuid,tg_user_id));"
+        "CREATE TABLE yougile_polls (cycle_date TEXT NOT NULL, tg_user_id INTEGER NOT NULL,"
+        " version INTEGER NOT NULL DEFAULT 1, items_json TEXT NOT NULL, message_id INTEGER,"
+        " state TEXT NOT NULL DEFAULT 'prepared', focus_idx INTEGER NOT NULL DEFAULT 0,"
+        " comment_focus INTEGER, delivered_at TEXT, created_at TEXT NOT NULL,"
+        " updated_at TEXT NOT NULL, PRIMARY KEY(cycle_date,tg_user_id,version));"
+        "INSERT INTO yougile_answers VALUES('2026-12-22',1,'t1',1,'done',NULL,"
+        "'2026-12-22T09:01:00+00:00','2026-12-22T09:05:00+00:00',4);"
+        "INSERT INTO yougile_polls(cycle_date,tg_user_id,version,items_json,state,comment_focus,"
+        "created_at,updated_at) VALUES('2026-12-22',1,1,'[]','delivered',0,'x','x');"
+    )
+    raw.commit()
+    raw.close()
+    conn = connect(str(db))
+    a = conn.execute("SELECT status_update_id, comment_update_id FROM yougile_answers").fetchone()
+    assert a["status_update_id"] is None and a["comment_update_id"] == 4
+    p = conn.execute(
+        "SELECT comment_focus, comment_context_update_id FROM yougile_polls"
+    ).fetchone()
+    assert p["comment_focus"] is None and p["comment_context_update_id"] is None
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_g4r4_text_without_arm_blocks_late_comment_button(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "a1", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    assert (
+        await p.handle_text(U1, U1, "не комментарий", msk(2026, 12, 22, 12, 6), update_id=103)
+        is False
+    )
+    await p.handle_callback(
+        "c-old", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 5, 30), update_id=102
+    )
+    assert _poll(repo, U1)["comment_focus"] is None
+
+
+@pytest.mark.asyncio
+async def test_g4r4_stale_status_does_not_clear_newer_comment_arm(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "a1", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    await p.handle_callback(
+        "c1", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 6), update_id=103
+    )
+    assert _poll(repo, U1)["comment_focus"] == 0
+    await p.handle_callback(
+        "a-old", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5, 30), update_id=102
+    )
+    assert _poll(repo, U1)["comment_focus"] == 0
+
+
+@pytest.mark.asyncio
+async def test_g4r4_cancelled_main_callback_clears_comment_arm(tmp_path):
+    import asyncio
+
+    from commune_secretary.app import App
+    from commune_secretary.llm.mock import MockLLM
+
+    p, repo, api, clock, src, s = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "a1", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    await p.handle_callback(
+        "c1", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 6), update_id=101
+    )
+    app = App(s, repo, api, clock, MockLLM())
+
+    async def cancel(*a, **kw):
+        raise asyncio.CancelledError
+
+    app.controller.handle_callback = cancel
+    with pytest.raises(asyncio.CancelledError):
+        await app._handle_callback_query(
+            {
+                "id": "legacy-cb",
+                "from": {"id": U1},
+                "data": "q1:1:st:d",
+                "message": {"message_id": 5, "chat": {"id": U1, "type": "private"}},
+            },
+            event_at=msk(2026, 12, 22, 12, 7),
+            update_id=102,
+        )
+    assert _poll(repo, U1)["comment_focus"] is None
+
+
+def test_g4r4_total_pages_conflict_and_bad_type():
+    from tests.yougile.test_mcp_source import _SearchTasksTransport, _src
+
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "items": [{"id": "A", "title": "X"}],
+                                "totalItems": 3,
+                                "nextCursor": "b",
+                            }
+                        ),
+                    }
+                ]
+            },
+            "b": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "items": [{"id": "B", "title": "Y"}],
+                                "totalItems": 2,
+                                "nextCursor": None,
+                            }
+                        ),
+                    }
+                ]
+            },
+        }
+    )
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.complete is False
+    assert any("total" in str(e) for e in res.errors)
+    t2 = _SearchTasksTransport(
+        {
+            None: {
+                "content": [{"type": "text", "text": json.dumps({"items": [], "totalItems": "1"})}]
+            }
+        }
+    )
+    s2 = _src(t2)
+    s2.initialize()
+    res2 = s2.list_open_tasks()
+    assert res2.complete is False and res2.errors
+
+
+@pytest.mark.asyncio
+async def test_g4r4_incomplete_plan_blocks_even_if_diagnostics_fail(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    with repo.tx() as c:
+        c.execute("DELETE FROM yougile_delivery")
+        c.execute("UPDATE yougile_polls SET state='prepared', message_id=NULL")
+        plan = json.loads(
+            repo.conn.execute("SELECT plan_json FROM yougile_cycles").fetchone()["plan_json"]
+        )
+        plan["source_complete"] = False
+        c.execute(
+            "UPDATE yougile_cycles SET plan_json=? WHERE cycle_date=?",
+            (json.dumps(plan), p.cycle_date_str()),
+        )
+
+    def boom(*a, **kw):
+        raise RuntimeError("disk full")
+
+    repo.log = boom
+    api2 = type(api)()
+    p.api = api2
+    await p._send_polls(msk(2026, 12, 22, 12, 1))
+    assert api2.calls == []
+
+
+@pytest.mark.asyncio
+async def test_g4r4_protocol_state_synced_without_recover(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    pakey = action_key("protocol", p.pilot_date, "-100500:77")
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_cycles SET protocol_state='ready', protocol_rich_json='{}' WHERE cycle_date=?",
+            (p.cycle_date_str(),),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO yougile_delivery(action_key, cycle_date, kind, state, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+            (pakey, p.cycle_date_str(), "protocol", "not_delivered", "x", "x"),
+        )
+    await p._run_protocol(msk(2026, 12, 23, 6, 0))
+    assert p._cycle_row()["protocol_state"] == "not_delivered"
+    assert not [c for c in api.calls if c.method == "sendRichMessage"]
+
+
+@pytest.mark.asyncio
+async def test_g4r4_poll_v2_cycle_accepted_and_summarized(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    with repo.tx() as c:
+        c.execute("UPDATE yougile_polls SET version=2 WHERE tg_user_id=?", (U1,))
+        c.execute(
+            "UPDATE yougile_cycles SET plan_version=2 WHERE cycle_date=?", (p.cycle_date_str(),)
+        )
+    await p.handle_callback(
+        "v2", U1, U1, mid, f"yg:s:{tag}:0:2:d", msk(2026, 12, 22, 12, 5), update_id=200
+    )
+    row = repo.conn.execute(
+        "SELECT status FROM yougile_answers WHERE tg_user_id=? AND plan_version=2", (U1,)
+    ).fetchone()
+    assert row is not None and row["status"] == "done"
+    plan = json.loads(p._cycle_row()["plan_json"])
+    plan["plan_version"] = 2
+    snap = p._build_summary(msk(2026, 12, 22, 21, 30), plan)
+    assert any(
+        r["person_key"] == f"tg:{U1}" and r["status_code"] == "answered" for r in snap["rows"]
+    )
+
+
+def test_g4r4_numeric_entities_uppercase_x_and_url():
+    assert html_to_readable("&#x41; &#X41; &#65; &amp;") == "A A A &"
+    assert html_to_readable("?id=123&copy=1&notable=Y") == "?id=123&copy=1&notable=Y"
+
+
 @pytest.mark.asyncio
 async def test_g4r2_old_plan_without_ledger_backfills_and_sends(tmp_path):
     p, repo, api, *_ = make_pilot(tmp_path)

@@ -479,10 +479,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     добавляет недостающие колонки. Резервная копия делается вызывающим кодом
     (main -> backup_db) до открытия базы.
     """
+    added: set[tuple[str, str]] = set()
     for table, column, ddl in _MIGRATIONS:
         cols = _table_columns(conn, table)
         if cols and column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            added.add((table, column))
             if (table, column) == ("processed_callbacks", "status"):
                 # Старые записи прежней схемы означали лишь «нажатие принято»
                 # (дедуп по факту регистрации), НЕ «действие применено»: при
@@ -491,16 +493,25 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 # безопасна (версия вопроса/ID экрана делают повтор no-op),
                 # а риск «молча потерянного действия» исключён.
                 conn.execute("UPDATE processed_callbacks SET status='pending'")
-    # Перенос старого общего source_update_id в раздельные поля статуса/
-    # комментария (после добавления колонок; идемпотентно).
+    # Миграция старого общего source_update_id: он мог относиться к
+    # комментарию, поэтому переносим его только в comment_update_id; статус
+    # при NULL опирается на answered_at (см. _event_stale), не теряя более
+    # новые статусные события.
     acols = _table_columns(conn, "yougile_answers")
-    if {"source_update_id", "status_update_id", "comment_update_id"} <= acols:
+    if {"source_update_id", "comment_update_id"} <= acols:
         conn.execute(
-            "UPDATE yougile_answers SET status_update_id="
-            "COALESCE(status_update_id, source_update_id),"
-            " comment_update_id=COALESCE(comment_update_id, source_update_id)"
+            "UPDATE yougile_answers SET comment_update_id="
+            "COALESCE(comment_update_id, source_update_id)"
             " WHERE source_update_id IS NOT NULL"
         )
+    # Новое поле порядка контекста: старое ожидание комментария без номера
+    # события инвалидируется при обновлении (старый текст не привяжется).
+    if ("yougile_polls", "comment_context_update_id") in added:
+        pcols = _table_columns(conn, "yougile_polls")
+        if "comment_focus" in pcols:
+            conn.execute(
+                "UPDATE yougile_polls SET comment_focus=NULL WHERE comment_focus IS NOT NULL"
+            )
     # Нормализация уже сохранённых username и дедупликация участников (ТЗ
     # B1/B4/B5) выполняются в ОДНОЙ неявной транзакции соединения: при сбое —
     # откат целиком (иначе БД осталась бы частично нормализованной, а ошибка

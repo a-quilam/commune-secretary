@@ -121,7 +121,7 @@ def html_to_readable(text: str | None) -> str:
         if "&" not in text:
             return text
         return re.sub(
-            r"&(?:#\d+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);",
+            r"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);",
             lambda m: _html.unescape(m.group(0)),
             text,
         )

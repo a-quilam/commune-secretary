@@ -536,10 +536,33 @@ class MCPSource(BaseSource):
                 complete = False
                 break
             raw_pages.append(data)
-            for tv in (data.get("totalItems"), data.get("total")):
-                if isinstance(tv, int) and not isinstance(tv, bool):
-                    total = tv
-                    break
+            declared = None
+            if "totalItems" in data and data.get("totalItems") is not None:
+                declared = data.get("totalItems")
+            elif "total" in data and data.get("total") is not None:
+                declared = data.get("total")
+            if declared is not None:
+                if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+                    complete = False
+                    page_errors.append(
+                        PaginationIncompleteError(
+                            f"{logical}: invalid total value {declared!r}"[:200],
+                            pages_read=len(raw_pages),
+                            last_cursor=None,
+                        )
+                    )
+                elif total is not None and total != declared:
+                    complete = False
+                    page_errors.append(
+                        PaginationIncompleteError(
+                            f"{logical}: conflicting totalItems {total} vs {declared}",
+                            pages_read=len(raw_pages),
+                            last_cursor=None,
+                        )
+                    )
+                    total = declared
+                else:
+                    total = declared
             nxt = data.get("nextCursor") or data.get("cursor") or None
             page = None
             for key in list_keys:

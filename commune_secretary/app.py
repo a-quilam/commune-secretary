@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -150,6 +151,7 @@ class App:
         if self.yougile is not None:
             try:
                 await self._replay_pending_updates_sync()
+                self._last_pending_retry = time.monotonic()
             except Exception:
                 log.exception("возобновление очереди updates (pilot) не удалось")
         else:
@@ -326,6 +328,14 @@ class App:
                 event_at = datetime.fromisoformat(str(row["received_at"]))
         try:
             await self._dispatch(update, event_at=event_at)
+        except asyncio.CancelledError:
+            # отмена обработчика не должна оставлять вечный claim: снимаем и
+            # фиксируем попытку, чтобы очередь могла восстановить событие
+            with contextlib.suppress(Exception):
+                self.repo.unclaim_update(update_id)
+            with contextlib.suppress(Exception):
+                self.repo.fail_update(update_id, "обработка отменена", self.MAX_UPDATE_ATTEMPTS)
+            raise
         except Exception:
             log.exception("сбой обработки update %s", update_id)
             # эффект не применён: снимаем claim (если ставился) и помечаем попытку
@@ -476,13 +486,36 @@ class App:
             self.repo.log("updates_resumed", f"count={n}")
         return n
 
-    async def _retry_pending_updates_once(self) -> int:
-        """Один проход повтора pending updates (по одному на событие за тик).
+    @staticmethod
+    def _is_pilot_update(update: dict) -> bool:
+        cq = update.get("callback_query")
+        if isinstance(cq, dict) and str(cq.get("data") or "").startswith("yg:"):
+            return True
+        for mk in ("message", "edited_message"):
+            msg = update.get(mk)
+            if not isinstance(msg, dict):
+                continue
+            chat = msg.get("chat") or {}
+            mtext = str(msg.get("text") or "")
+            if (
+                chat.get("type") == "private"
+                and mtext.strip()
+                and not mtext.lstrip().startswith("/")
+            ):
+                return True
+        return False
 
-        Небольшая пауза между попытками (тик раз в минуту) не даёт временному
-        сбою немедленно исчерпать бюджет попыток; активные claim-строки
-        пропускаются.
+    async def _retry_pending_updates_once(self) -> int:
+        """Один проход повтора pending пилотных updates (не чаще раза в 30 с).
+
+        Посторонние (не пилотные) события не задерживают тик; события
+        пользователя, чья цепочка ещё активна, откладываются до её конца;
+        активные claim-строки пропускаются.
         """
+        now_m = time.monotonic()
+        if now_m - getattr(self, "_last_pending_retry", 0.0) < 30.0:
+            return 0
+        self._last_pending_retry = now_m
         n = 0
         after_id: int | None = None
         while True:
@@ -490,6 +523,8 @@ class App:
             if not rows:
                 break
             for row in rows:
+                if n >= 50:
+                    return n
                 uid = int(row["update_id"])
                 after_id = uid
                 if self.repo.conn.execute(
@@ -501,6 +536,10 @@ class App:
                 except (TypeError, ValueError):
                     self.repo.fail_update(uid, "некорректный payload", self.MAX_UPDATE_ATTEMPTS)
                     continue
+                if not self._is_pilot_update(update):
+                    continue  # не пилотное — не тормозит тик пилота
+                if self._update_user_key(update) in self._chains:
+                    continue  # цепочка пользователя ещё выполняется
                 await self.handle_update(update)
                 n += 1
             if len(rows) < 500:
@@ -937,6 +976,10 @@ class App:
             self.repo.finish_callback(cq_id)
             await self._answer(cq_id, "Неизвестная кнопка")
             return
+        if self.yougile is not None and user_id is not None:
+            # снимаем ожидание комментария ДО переключения основного экрана:
+            # отмена/таймаут контроллера не оставляет старый фокус
+            self.yougile.reset_focus(int(user_id), update_id=update_id)
         try:
             result = await self.controller.handle_callback(
                 user_id, chat_id, message_id, data, cq_id
@@ -949,9 +992,6 @@ class App:
                 self.repo.release_callback(cq_id)
             await self._answer(cq_id, "Ошибка, попробуйте ещё раз")
             return
-        if self.yougile is not None and user_id is not None:
-            # переход в основной интерфейс снимает ожидание комментария опроса
-            self.yougile.reset_focus(int(user_id), update_id=update_id)
         try:
             await self._apply_cb_result(chat_id, message_id, user_id, cq_id, result)
         except Exception:

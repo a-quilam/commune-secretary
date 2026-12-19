@@ -1405,6 +1405,142 @@ def test_g4r4_numeric_entities_uppercase_x_and_url():
     assert html_to_readable("?id=123&copy=1&notable=Y") == "?id=123&copy=1&notable=Y"
 
 
+# ---- Пятый круг G4 (re-review 7ee2dea) ----
+def test_g4r5_migration_clears_86f_status_id_and_legacy_arm(tmp_path):
+    import sqlite3
+
+    from commune_secretary.storage import connect
+
+    db = tmp_path / "old3.db"
+    raw = sqlite3.connect(db)
+    raw.executescript(
+        "CREATE TABLE update_queue (update_id INTEGER PRIMARY KEY, payload TEXT NOT NULL,"
+        " status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,"
+        " last_error TEXT, received_at TEXT NOT NULL, processed_at TEXT);"
+        "CREATE TABLE yougile_answers (cycle_date TEXT NOT NULL, plan_version INTEGER NOT NULL,"
+        " task_uuid TEXT NOT NULL, tg_user_id INTEGER NOT NULL, status TEXT NOT NULL,"
+        " comment TEXT, answered_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        " source_update_id INTEGER, status_update_id INTEGER, comment_update_id INTEGER,"
+        " PRIMARY KEY(cycle_date,plan_version,task_uuid,tg_user_id));"
+        "CREATE TABLE yougile_polls (cycle_date TEXT NOT NULL, tg_user_id INTEGER NOT NULL,"
+        " version INTEGER NOT NULL DEFAULT 1, items_json TEXT NOT NULL, message_id INTEGER,"
+        " state TEXT NOT NULL DEFAULT 'prepared', focus_idx INTEGER NOT NULL DEFAULT 0,"
+        " comment_focus INTEGER, comment_context_update_id INTEGER, delivered_at TEXT,"
+        " created_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        " PRIMARY KEY(cycle_date,tg_user_id,version));"
+        "INSERT INTO update_queue(update_id,payload,status,received_at) VALUES(5,'{}','done','x');"
+        "INSERT INTO yougile_answers VALUES('2026-12-22',1,'t1',1,'done',NULL,"
+        "'2026-12-22T09:01:00+00:00','2026-12-22T09:05:00+00:00',4,4,4);"
+        "INSERT INTO yougile_polls(cycle_date,tg_user_id,version,items_json,state,comment_focus,"
+        "created_at,updated_at) VALUES('2026-12-22',1,1,'[]','delivered',0,'x','x');"
+    )
+    raw.commit()
+    raw.close()
+    conn = connect(str(db))
+    a = conn.execute("SELECT status_update_id, comment_update_id FROM yougile_answers").fetchone()
+    assert a["status_update_id"] is None and a["comment_update_id"] == 4
+    p = conn.execute(
+        "SELECT comment_focus, comment_context_update_id FROM yougile_polls"
+    ).fetchone()
+    assert p["comment_focus"] is None and p["comment_context_update_id"] == 5
+    conn.close()
+
+
+def test_g4r5_migrated_status_fallback_uses_last_update_time():
+    from commune_secretary.yougile_pilot import YougilePilot
+
+    row = {
+        "source_update_id": None,
+        "status_update_id": None,
+        "answered_at": "2026-12-22T09:01:00+00:00",
+        "updated_at": "2026-12-22T09:05:00+00:00",
+    }
+    stale = YougilePilot._event_stale(7, row, "status_update_id", msk(2026, 12, 22, 12, 3))
+    fresh = YougilePilot._event_stale(8, row, "status_update_id", msk(2026, 12, 22, 12, 6))
+    assert stale is True and fresh is False
+
+
+@pytest.mark.asyncio
+async def test_g4r5_stale_context_status_does_not_refresh_screen(tmp_path):
+    tasks = [task("t1", "T-1", "Аня"), task("t2", "T-2", "Аня")]
+    p, repo, api, *_ = make_pilot(tmp_path, source=FakeSource(tasks=tasks))
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "a1", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=100
+    )
+    await p.handle_callback(
+        "a2", U1, U1, mid, f"yg:s:{tag}:1:1:d", msk(2026, 12, 22, 12, 5, 30), update_id=101
+    )
+    await p.handle_callback(
+        "c2", U1, U1, mid, f"yg:c:{tag}:1:1", msk(2026, 12, 22, 12, 6), update_id=103
+    )
+    before_edits = len([c for c in api.calls if c.method == "editMessageText"])
+    # старый статус задачи 0 (update 102) не должен перерисовывать экран с B на A
+    await p.handle_callback(
+        "a-old", U1, U1, mid, f"yg:s:{tag}:0:1:w", msk(2026, 12, 22, 12, 5, 45), update_id=102
+    )
+    after_edits = len([c for c in api.calls if c.method == "editMessageText"])
+    assert after_edits == before_edits
+    assert _poll(repo, U1)["comment_focus"] == 1
+
+
+def test_g4r5_total_single_page_conflict_and_null_contract():
+    from tests.yougile.test_mcp_source import _SearchTasksTransport, _src
+
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "content": [
+                    {"type": "text", "text": json.dumps({"items": [], "totalItems": 0, "total": 7})}
+                ]
+            }
+        }
+    )
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.complete is False and res.errors
+    t2 = _SearchTasksTransport(
+        {
+            None: {
+                "content": [{"type": "text", "text": json.dumps({"items": [], "totalItems": None})}]
+            }
+        }
+    )
+    s2 = _src(t2)
+    s2.initialize()
+    res2 = s2.list_open_tasks()
+    assert res2.complete is True and res2.errors == []
+
+
+@pytest.mark.asyncio
+async def test_g4r5_corrupted_plan_values_block_send(tmp_path):
+    for value in [
+        "",
+        "not-json",
+        "[]",
+        '{"source_complete": 0}',
+        '{"source_complete": "false"}',
+        '{"source_complete": null}',
+    ]:
+        p, repo, api, *_ = make_pilot(tmp_path / f"case{abs(hash(value))}")
+        await p.tick(msk(2026, 12, 22, 12, 0))
+        with repo.tx() as c:
+            c.execute("DELETE FROM yougile_delivery")
+            c.execute("UPDATE yougile_polls SET state='prepared', message_id=NULL")
+            c.execute(
+                "UPDATE yougile_cycles SET plan_json=? WHERE cycle_date=?",
+                (value, p.cycle_date_str()),
+            )
+        api2 = type(api)()
+        p.api = api2
+        await p.tick(msk(2026, 12, 22, 12, 1))
+        assert api2.calls == [], value
+
+
 @pytest.mark.asyncio
 async def test_g4r2_old_plan_without_ledger_backfills_and_sends(tmp_path):
     p, repo, api, *_ = make_pilot(tmp_path)

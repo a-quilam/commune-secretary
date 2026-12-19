@@ -536,17 +536,31 @@ class MCPSource(BaseSource):
                 complete = False
                 break
             raw_pages.append(data)
-            declared = None
-            if "totalItems" in data and data.get("totalItems") is not None:
-                declared = data.get("totalItems")
-            elif "total" in data and data.get("total") is not None:
-                declared = data.get("total")
-            if declared is not None:
-                if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+            decls: list[int] = []
+            invalid_decl = False
+            for key in ("totalItems", "total"):
+                if key not in data or data.get(key) is None:
+                    continue
+                value = data.get(key)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    invalid_decl = True
                     complete = False
                     page_errors.append(
                         PaginationIncompleteError(
-                            f"{logical}: invalid total value {declared!r}"[:200],
+                            f"{logical}: invalid {key} value {value!r}"[:200],
+                            pages_read=len(raw_pages),
+                            last_cursor=None,
+                        )
+                    )
+                else:
+                    decls.append(value)
+            if not invalid_decl and decls:
+                declared = decls[0]
+                if any(d != declared for d in decls[1:]):
+                    complete = False
+                    page_errors.append(
+                        PaginationIncompleteError(
+                            f"{logical}: conflicting total declarations {decls}",
                             pages_read=len(raw_pages),
                             last_cursor=None,
                         )

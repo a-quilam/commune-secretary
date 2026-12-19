@@ -479,12 +479,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     добавляет недостающие колонки. Резервная копия делается вызывающим кодом
     (main -> backup_db) до открытия базы.
     """
-    added: set[tuple[str, str]] = set()
     for table, column, ddl in _MIGRATIONS:
         cols = _table_columns(conn, table)
         if cols and column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
-            added.add((table, column))
             if (table, column) == ("processed_callbacks", "status"):
                 # Старые записи прежней схемы означали лишь «нажатие принято»
                 # (дедуп по факту регистрации), НЕ «действие применено»: при
@@ -499,18 +497,34 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # новые статусные события.
     acols = _table_columns(conn, "yougile_answers")
     if {"source_update_id", "comment_update_id"} <= acols:
+        # ранее (86f6481) общий ID был перенесён и в статус, и в комментарий;
+        # статус при отсутствии отдельного ID снова опирается на время события
+        if "status_update_id" in acols:
+            conn.execute(
+                "UPDATE yougile_answers SET status_update_id=NULL"
+                " WHERE source_update_id IS NOT NULL AND status_update_id IS NOT NULL"
+            )
         conn.execute(
             "UPDATE yougile_answers SET comment_update_id="
             "COALESCE(comment_update_id, source_update_id)"
             " WHERE source_update_id IS NOT NULL"
         )
-    # Новое поле порядка контекста: старое ожидание комментария без номера
-    # события инвалидируется при обновлении (старый текст не привяжется).
-    if ("yougile_polls", "comment_context_update_id") in added:
-        pcols = _table_columns(conn, "yougile_polls")
-        if "comment_focus" in pcols:
+    # Инвалидация унаследованного ожидания комментария без номера события и
+    # «эпоха» контекста по максимальному уже полученному update_id: старые
+    # pending-кнопки/тексты из очереди не вооружат комментарий после обновления.
+    pcols = _table_columns(conn, "yougile_polls")
+    if {"comment_focus", "comment_context_update_id"} <= pcols:
+        conn.execute(
+            "UPDATE yougile_polls SET comment_focus=NULL"
+            " WHERE comment_focus IS NOT NULL AND comment_context_update_id IS NULL"
+        )
+        row = conn.execute("SELECT COALESCE(MAX(update_id), 0) AS m FROM update_queue").fetchone()
+        epoch = int(row["m"]) if row is not None and row["m"] is not None else 0
+        if epoch > 0:
             conn.execute(
-                "UPDATE yougile_polls SET comment_focus=NULL WHERE comment_focus IS NOT NULL"
+                "UPDATE yougile_polls SET comment_context_update_id=?"
+                " WHERE comment_context_update_id IS NULL",
+                (epoch,),
             )
     # Нормализация уже сохранённых username и дедупликация участников (ТЗ
     # B1/B4/B5) выполняются в ОДНОЙ неявной транзакции соединения: при сбое —

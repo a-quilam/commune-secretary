@@ -868,12 +868,20 @@ class YougilePilot:
         Повреждённый/нечитаемый plan_json тоже считается неполным (fail-safe).
         """
         row = self._cycle_row()
-        if row is None or not row["plan_json"]:
+        if row is None or row["plan_json"] is None:
             return False
+        raw = row["plan_json"]
+        if not isinstance(raw, str) or not raw.strip():
+            return True  # пустой plan_json при наличии плана — повреждён
         try:
-            return json.loads(row["plan_json"]).get("source_complete") is False
+            data = json.loads(raw)
         except Exception:  # noqa: BLE001
             return True
+        if not isinstance(data, dict):
+            return True
+        # отсутствие признака (старые планы) или любое значение кроме True
+        # считается неполным: отправка по неизвестной полноте запрещена
+        return data.get("source_complete") is not True
 
     def _log_plan_incomplete_blocked(self) -> None:
         flag = f"yougile_plan_incomplete_blocked:{self.cycle_date_str()}"
@@ -1192,6 +1200,7 @@ class YougilePilot:
                 ).fetchone()
                 cur_ctx = p2["comment_context_update_id"] if p2 else None
                 new_ctx = self._ctx_next(cur_ctx, update_id)
+                ctx_old = self._ctx_stale(cur_ctx, update_id)
                 if existing is not None and existing["status"] == status:
                     if update_id is not None:
                         c.execute(
@@ -1207,7 +1216,7 @@ class YougilePilot:
                                 int(user_id),
                             ),
                         )
-                    if not self._ctx_stale(cur_ctx, update_id):
+                    if not ctx_old:
                         c.execute(
                             "UPDATE yougile_polls SET focus_idx=?, comment_focus=NULL,"
                             " comment_context_update_id=?, updated_at=?"
@@ -1221,7 +1230,7 @@ class YougilePilot:
                                 ver,
                             ),
                         )
-                    outcome = "same"
+                    outcome = "same_old_ctx" if ctx_old else "same"
                 else:
                     c.execute(
                         "INSERT INTO yougile_answers(cycle_date, plan_version, task_uuid,"
@@ -1243,7 +1252,7 @@ class YougilePilot:
                             int(update_id) if update_id is not None else None,
                         ),
                     )
-                    if not self._ctx_stale(cur_ctx, update_id):
+                    if not ctx_old:
                         c.execute(
                             "UPDATE yougile_polls SET focus_idx=?, comment_focus=NULL,"
                             " comment_context_update_id=?, updated_at=?"
@@ -1257,13 +1266,15 @@ class YougilePilot:
                                 ver,
                             ),
                         )
-                    outcome = "applied"
+                    outcome = "applied_old_ctx" if ctx_old else "applied"
         if outcome == "stale":
             await self._answer(cq_id, "Устарело")
             return  # поздний повтор не перетирает более новый ответ
-        if outcome == "same":
+        if outcome in ("same", "same_old_ctx"):
             await self._answer(cq_id, "Уже отмечено")
-            if not await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id):
+            if outcome == "same" and not await self._refresh_poll_screen(
+                int(user_id), ver, idx, now, message_id
+            ):
                 self.reset_focus(int(user_id), ver)
             return
         self.repo.log(
@@ -1271,7 +1282,9 @@ class YougilePilot:
             f"cycle={self.cycle_date_str()} task_index={idx} status={status}",
         )
         await self._answer(cq_id, STATUS_LABELS[status])
-        if not await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id):
+        if outcome == "applied" and not await self._refresh_poll_screen(
+            int(user_id), ver, idx, now, message_id
+        ):
             self.reset_focus(int(user_id), ver)
 
     @staticmethod
@@ -1296,10 +1309,21 @@ class YougilePilot:
         # раньше — равные метки разрешают более новый ID); комментарий без ID
         # по времени статуса не отсекаем (его порядок независим)
         if column == "status_update_id":
-            ts = existing["answered_at"] if "answered_at" in keys else None
+            src = existing["source_update_id"] if "source_update_id" in keys else None
+            if src is not None:
+                # мигрированная строка: общий старый ID мог быть от комментария;
+                # отсекаем только события раньше самого первого ответа
+                ts = existing["answered_at"] if "answered_at" in keys else None
+                if ts:
+                    with contextlib.suppress(ValueError):
+                        return now < datetime.fromisoformat(str(ts))
+                return False
+            ts = existing["updated_at"] if "updated_at" in keys else None
+            if ts is None and "answered_at" in keys:
+                ts = existing["answered_at"]
             if ts:
                 with contextlib.suppress(ValueError):
-                    return now < datetime.fromisoformat(str(ts))
+                    return now <= datetime.fromisoformat(str(ts))
         return False
 
     def _set_focus(
@@ -1419,7 +1443,8 @@ class YougilePilot:
             if update_id is not None:
                 with self.repo.tx() as c:
                     c.execute(
-                        "UPDATE yougile_polls SET comment_context_update_id=?"
+                        "UPDATE yougile_polls SET comment_context_update_id=?,"
+                        " comment_focus=NULL"
                         " WHERE cycle_date=? AND tg_user_id=? AND version=?"
                         " AND (comment_context_update_id IS NULL OR comment_context_update_id < ?)",
                         (

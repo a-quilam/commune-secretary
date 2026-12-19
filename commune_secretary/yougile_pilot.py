@@ -67,6 +67,20 @@ def action_key(kind: str, meeting_date: date, target: str) -> str:
     return f"yougile:{meeting_date.isoformat()}:{kind}:{target}"
 
 
+def _poll_key_target(tid: int, version: int) -> str:
+    """Цель ключа опроса: v1 совместима со старыми ключами, v2+ изолирована."""
+    return str(tid) if version <= 1 else f"{tid}:v{version}"
+
+
+def _poll_version_from_action_key(akey: str) -> int:
+    pos = akey.rfind(":v")
+    if pos != -1:
+        tail = akey[pos + 2 :]
+        if tail.isdigit():
+            return int(tail)
+    return 1
+
+
 def _py_iso(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat()
 
@@ -541,7 +555,7 @@ class YougilePilot:
                 # Ledger действий создаётся и в shadow/hold (durable prepared):
                 # иначе после переключения в pilot отправка не смогла бы atomically
                 # claim-нуть действие; побочных эффектов сами prepared-строки не дают.
-                akey = action_key("survey", self.pilot_date, str(tid))
+                akey = self._poll_action_key("survey", tid, plan_ver)
                 c.execute(
                     "INSERT OR IGNORE INTO yougile_delivery"
                     "(action_key, cycle_date, kind, tg_user_id, state, payload_hash,"
@@ -642,13 +656,30 @@ class YougilePilot:
                         " AND protocol_state IN ('ready','sending')",
                         (now_iso, self.cycle_date_str()),
                     )
-                if r["tg_user_id"] is not None:
+                if r["kind"] == "survey" and r["tg_user_id"] is not None:
                     c.execute(
                         "UPDATE yougile_polls SET state='delivery_unknown', updated_at=?"
-                        " WHERE cycle_date=? AND tg_user_id=?"
+                        " WHERE cycle_date=? AND version=? AND tg_user_id=?"
                         " AND state IN ('prepared','sending')",
-                        (now_iso, self.cycle_date_str(), int(r["tg_user_id"])),
+                        (
+                            now_iso,
+                            self.cycle_date_str(),
+                            _poll_version_from_action_key(r["action_key"]),
+                            int(r["tg_user_id"]),
+                        ),
                     )
+
+    def _poll_action_key(self, kind: str, tid: int, version: int) -> str:
+        return action_key(kind, self.pilot_date, _poll_key_target(int(tid), int(version)))
+
+    def _active_plan_version(self) -> int:
+        row = self.repo.conn.execute(
+            "SELECT plan_version FROM yougile_cycles WHERE cycle_date=?",
+            (self.cycle_date_str(),),
+        ).fetchone()
+        if row is None or row["plan_version"] is None:
+            return 0
+        return int(row["plan_version"])
 
     def _claim_action(self, akey: str, now: datetime) -> bool:
         """Атомарный prepared -> sending. True только у одного владельца."""
@@ -672,8 +703,14 @@ class YougilePilot:
             if row["kind"] == "survey" and row["tg_user_id"] is not None:
                 c.execute(
                     "UPDATE yougile_polls SET state='sending', updated_at=?"
-                    " WHERE cycle_date=? AND tg_user_id=? AND state='prepared'",
-                    (_py_iso(now), self.cycle_date_str(), int(row["tg_user_id"])),
+                    " WHERE cycle_date=? AND version=? AND tg_user_id=?"
+                    " AND state='prepared'",
+                    (
+                        _py_iso(now),
+                        self.cycle_date_str(),
+                        _poll_version_from_action_key(akey),
+                        int(row["tg_user_id"]),
+                    ),
                 )
             return True
 
@@ -737,7 +774,7 @@ class YougilePilot:
                 c.execute(
                     "UPDATE yougile_polls SET state=?, message_id=COALESCE(?, message_id),"
                     " delivered_at=CASE WHEN ?='delivered' THEN ? ELSE delivered_at END,"
-                    " updated_at=? WHERE cycle_date=? AND tg_user_id=?"
+                    " updated_at=? WHERE cycle_date=? AND version=? AND tg_user_id=?"
                     " AND state IN ('prepared','sending')",
                     (
                         state,
@@ -746,6 +783,7 @@ class YougilePilot:
                         _py_iso(now),
                         _py_iso(now),
                         self.cycle_date_str(),
+                        _poll_version_from_action_key(akey),
                         int(tg_user_id),
                     ),
                 )
@@ -940,17 +978,20 @@ class YougilePilot:
         if self._plan_incomplete():
             self._log_plan_incomplete_blocked()
             return []
+        active_version = self._active_plan_version()
+        if active_version <= 0:
+            return []
         rows = self.repo.conn.execute(
-            "SELECT * FROM yougile_polls WHERE cycle_date=? AND state='prepared'"
-            " ORDER BY tg_user_id",
-            (self.cycle_date_str(),),
+            "SELECT * FROM yougile_polls WHERE cycle_date=? AND version=?"
+            " AND state='prepared' ORDER BY tg_user_id",
+            (self.cycle_date_str(), active_version),
         ).fetchall()
         for poll in rows:
             now = self._fresh_now(now)
             if now >= self.bounds["deadline"]:
                 break
             tid = int(poll["tg_user_id"])
-            akey = action_key("survey", self.pilot_date, str(tid))
+            akey = self._poll_action_key("survey", tid, int(poll["version"]))
             # Дозаполнение ledger для планов, замороженных до G4-13 (shadow/hold):
             # только prepared; терминальные состояния не перезаписываются.
             with self.repo.tx() as c:
@@ -1022,10 +1063,13 @@ class YougilePilot:
         if self._plan_incomplete():
             self._log_plan_incomplete_blocked()
             return
+        active_version = self._active_plan_version()
+        if active_version <= 0:
+            return
         rows = self.repo.conn.execute(
-            "SELECT * FROM yougile_polls WHERE cycle_date=? AND state='delivered'"
-            " ORDER BY tg_user_id",
-            (self.cycle_date_str(),),
+            "SELECT * FROM yougile_polls WHERE cycle_date=? AND version=?"
+            " AND state='delivered' ORDER BY tg_user_id",
+            (self.cycle_date_str(), active_version),
         ).fetchall()
         for poll in rows:
             now = self._fresh_now(now)
@@ -1040,7 +1084,7 @@ class YougilePilot:
                 continue  # полностью ответившим не напоминаем
             if not self._may_send(tid):
                 continue  # потерял допуск — новых сообщений не шлём
-            akey = action_key("reminder", self.pilot_date, str(tid))
+            akey = self._poll_action_key("reminder", tid, int(poll["version"]))
             with self.repo.tx() as c:
                 c.execute(
                     "INSERT OR IGNORE INTO yougile_delivery"
@@ -1492,6 +1536,15 @@ class YougilePilot:
                 ),
             )
 
+    def is_poll_participant(self, user_id: int) -> bool:
+        """True, если у пользователя есть доставленный опрос текущего цикла."""
+        row = self.repo.conn.execute(
+            "SELECT 1 FROM yougile_polls WHERE cycle_date=? AND tg_user_id=?"
+            " AND state IN ('delivered','delivery_unknown') LIMIT 1",
+            (self.cycle_date_str(), int(user_id)),
+        ).fetchone()
+        return row is not None
+
     async def handle_text(
         self,
         user_id: int | None,
@@ -1519,6 +1572,16 @@ class YougilePilot:
         ).fetchone()
         if poll is None:
             return False
+        if update_id is not None:
+            # G10: комментарий уже сохранён этой же доставкой (повтор после
+            # отмены send_message) — не отдаём его основному контроллеру.
+            saved = self.repo.conn.execute(
+                "SELECT 1 FROM yougile_answers WHERE cycle_date=? AND plan_version=?"
+                " AND tg_user_id=? AND comment_update_id=? AND comment=? LIMIT 1",
+                (self.cycle_date_str(), ver, int(user_id), int(update_id), text),
+            ).fetchone()
+            if saved is not None:
+                return True
         if poll["comment_focus"] is None:
             # текст без открытого комментария всё равно продвигает порядок
             # контекста: позднее восстановление старой кнопки не вооружит его
@@ -2010,6 +2073,26 @@ class YougilePilot:
             text = text[:4050] + "\n… (сводка сокращена)\n"
         return text
 
+    def _report_corrupt_plan(self, now: datetime, reason: str) -> None:
+        """G09: повреждённый plan_json — безопасный отказ без публикации."""
+        flag = f"yougile_summary_plan_corrupt:{self.cycle_date_str()}"
+        row = self.repo.conn.execute("SELECT value FROM meta WHERE key=?", (flag,)).fetchone()
+        if row is not None and row["value"] == "1":
+            return
+        with self.repo.tx() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES(?, '1')",
+                (flag,),
+            )
+            c.execute(
+                "INSERT INTO event_log(at, kind, detail) VALUES(?,?,?)",
+                (
+                    _py_iso(now),
+                    "yougile_summary_plan_corrupt",
+                    f"cycle={self.cycle_date_str()} reason={reason}",
+                ),
+            )
+
     async def _freeze_summary(self, now: datetime) -> None:
         row = self._cycle_row()
         if row is None or row["summary_snapshot"] or not row["plan_json"]:
@@ -2054,7 +2137,22 @@ class YougilePilot:
                         ).fetchone()
                     ):
                         return
-        plan_payload = json.loads(row["plan_json"])
+        try:
+            plan_payload = json.loads(row["plan_json"])
+        except (TypeError, ValueError):
+            self._report_corrupt_plan(now, "not-json")
+            return
+        items = plan_payload.get("items") if isinstance(plan_payload, dict) else None
+        valid = isinstance(items, list) and all(
+            isinstance(it, dict)
+            and isinstance(it.get("task_uuid"), str)
+            and isinstance(it.get("assignments"), list)
+            and all(isinstance(a, dict) for a in it["assignments"])
+            for it in items
+        )
+        if not valid:
+            self._report_corrupt_plan(now, "bad-shape")
+            return
         snapshot = self._build_summary(now, plan_payload)
         text = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
         _write_private(self._art_dir() / "summary.json", text)
@@ -2344,11 +2442,13 @@ class YougilePilot:
         now = self._fresh_now(now)
         if now > self.bounds["protocol_retry_until"]:
             self._finish_action(akey, now, state="not_delivered", error="protocol_window_closed")
+            self._update_cycle(now, protocol_state="not_delivered")
             return
         rich = json.loads(row["protocol_rich_json"])
         now = self._fresh_now(now)
         if now > self.bounds["protocol_retry_until"]:
             self._finish_action(akey, now, state="not_delivered", error="protocol_window_closed")
+            self._update_cycle(now, protocol_state="not_delivered")
             return
         try:
             msg = await self.api.send_rich_message(int(chat_id), rich, message_thread_id=thread_id)
@@ -2380,6 +2480,12 @@ class YougilePilot:
         if self.mode == "legacy":
             return
         if not self.in_window(now):
+            local = now.astimezone(MSK)
+            if local > self.bounds["protocol_retry_until"]:
+                # G14: закрытое окно протокола всё равно сверяем с ledger
+                # (смена часов после claim или ручной not_delivered в журнале).
+                self._reconcile_unknown(now, stale_seconds=120)
+                self._sync_protocol_state_from_ledger(now)
             return
         # Параллельный/повторный тик не должен обрывать свежую отправку:
         # только строки старше 120 секунд считаются упавшим процессом.

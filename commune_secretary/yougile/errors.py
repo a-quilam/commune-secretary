@@ -64,6 +64,14 @@ class SchemaMismatchError(SourceError):
     diagnostic_code = "SOURCE_SCHEMA_MISMATCH"
 
 
+class TotalDeclarationMismatchError(SchemaMismatchError):
+    """Текст и structuredContent по-разному объявили total/totalItems.
+
+    Для прямого call_tool это ошибка схемы; пагинация превращает её в
+    неполный результат, а не доверяет ни одному из объявлений.
+    """
+
+
 class ItemUnavailableError(SourceError):
     """Отдельный объект (карточка/страница/история) недоступен.
 

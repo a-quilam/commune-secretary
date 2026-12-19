@@ -524,7 +524,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # «эпоха» контекста по максимальному уже полученному update_id: старые
     # pending-кнопки/тексты из очереди не вооружат комментарий после обновления.
     pcols = _table_columns(conn, "yougile_polls")
-    if {"comment_focus", "comment_context_update_id"} <= pcols:
+    marker = conn.execute(
+        "SELECT 1 FROM meta WHERE key='yougile_comment_epoch_migrated'"
+    ).fetchone()
+    if marker is None and {"comment_focus", "comment_context_update_id"} <= pcols:
         row = conn.execute("SELECT COALESCE(MAX(update_id), 0) AS m FROM update_queue").fetchone()
         epoch = int(row["m"]) if row is not None and row["m"] is not None else 0
         if epoch > 0:
@@ -544,6 +547,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 "UPDATE yougile_polls SET comment_focus=NULL"
                 " WHERE comment_focus IS NOT NULL AND comment_context_update_id IS NULL"
             )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('yougile_comment_epoch_migrated','1')"
+        )
     # Фиксируем миграцию ДО необязательной нормализации участников: её rollback
     # не должен возвращать унаследованное опасное состояние.
     conn.commit()

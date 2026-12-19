@@ -1770,9 +1770,7 @@ async def test_g4r6_superseded_screen_restores_newer_context(tmp_path):
     assert poll["comment_focus"] == 1
     last = api.last(U1, "editMessageText")
     assert "T-2" in last.payload["text"]
-    assert (
-        await p.handle_text(U1, U1, "текст к B", msk(2026, 12, 22, 12, 6), update_id=6) is True
-    )
+    assert await p.handle_text(U1, U1, "текст к B", msk(2026, 12, 22, 12, 6), update_id=6) is True
     row = repo.conn.execute(
         "SELECT comment FROM yougile_answers WHERE task_uuid='t2' AND tg_user_id=?",
         (U1,),
@@ -1863,3 +1861,424 @@ async def test_g4r6_app_resets_comment_focus_on_media_and_spaced_command(tmp_pat
     }
     await app._handle_private(cmd_msg, U1, {"id": U1}, edited=False, update_id=13)
     assert _poll(repo, U1)["comment_focus"] is None
+
+
+# --- round 7 (G07-G15) ----------------------------------------------------
+
+
+async def test_g4r7_migration_keeps_comment_focus_and_ctx(tmp_path):
+    from commune_secretary import storage
+    from commune_secretary.app import App
+    from tests.test_s_release import MockLLM
+
+    p, repo, api, clock, _src_, s = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await _answer_cb(p, repo, U1, 0, "d")
+    # Пользователь открыл комментарий к поручению №2 (update_id=2), а текст №3
+    # остался pending.
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_polls SET comment_focus=0, comment_context_update_id=2"
+            " WHERE tg_user_id=?",
+            (U1,),
+        )
+        c.execute(
+            "INSERT INTO update_queue(update_id,payload,status,received_at)"
+            " VALUES(3,?,'pending',?)",
+            (
+                json.dumps(
+                    {
+                        "update_id": 3,
+                        "message": {
+                            "message_id": 3,
+                            "date": int(msk(2026, 12, 22, 12, 5).timestamp()),
+                            "chat": {"id": U1, "type": "private"},
+                            "from": {"id": U1, "is_bot": False, "first_name": "A"},
+                            "text": "текст №3",
+                        },
+                    }
+                ),
+                "2026-12-22T09:05:00+00:00",
+            ),
+        )
+    # Обычный повторный connect на актуальной схеме не должен сбрасывать фокус.
+    storage.connect(s.db_path).close()
+    row = repo.conn.execute(
+        "SELECT comment_focus,comment_context_update_id FROM yougile_polls"
+        " WHERE tg_user_id=? AND version=1",
+        (U1,),
+    ).fetchone()
+    assert row["comment_focus"] == 0
+    assert row["comment_context_update_id"] == 2
+    app = App(s, repo, api, clock, MockLLM())
+    app.yougile = p
+    app._last_pending_retry = 0.0
+    calls = []
+
+    async def controller_text(*a, **kw):
+        calls.append((a, kw))
+
+    app.controller.handle_text = controller_text
+    clock.set(msk(2026, 12, 22, 12, 5))
+    assert await app._retry_pending_updates_once() == 1
+    assert calls == []
+    ans = repo.conn.execute(
+        "SELECT comment FROM yougile_answers WHERE tg_user_id=? AND task_uuid='t1'",
+        (U1,),
+    ).fetchone()
+    assert ans["comment"] == "текст №3"
+    assert (
+        repo.conn.execute("SELECT status FROM update_queue WHERE update_id=3").fetchone()["status"]
+        == "done"
+    )
+
+
+async def test_g4r7_total_bool_zero_is_not_complete(tmp_path):
+    import pytest as _pytest
+
+    from commune_secretary.yougile.errors import SchemaMismatchError
+    from tests.yougile.test_mcp_source import _SearchTasksTransport, _src
+
+    text = json.dumps({"items": [], "totalItems": 0, "total": 0, "nextCursor": None})
+    t = _SearchTasksTransport(
+        {
+            None: {
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": {
+                    "items": [],
+                    "totalItems": 0,
+                    "total": False,
+                    "nextCursor": None,
+                },
+            }
+        }
+    )
+    src = _src(t)
+    src.initialize()
+    with _pytest.raises(SchemaMismatchError):
+        src.call_tool("search_tasks", {"boardId": src.config.tasks_board_uuid})
+    res = src.list_open_tasks()
+    assert res.complete is False
+    assert res.items == []
+
+
+async def test_g4r7_corrupt_plan_tick_does_not_raise(tmp_path):
+    for i, bad in enumerate(("not-json", "", "[]", "{}")):
+        d = tmp_path / str(i)
+        d.mkdir()
+        p, repo, api, clock, _src_, s = make_pilot(d)
+        await p.tick(msk(2026, 12, 22, 12, 0))
+        with repo.tx() as c:
+            c.execute(
+                "UPDATE yougile_cycles SET plan_json=? WHERE cycle_date='2026-12-22'",
+                (bad,),
+            )
+        before = len(api.calls)
+        await p.tick(msk(2026, 12, 22, 21, 30))
+        assert len(api.calls) == before
+        assert (
+            repo.conn.execute(
+                "SELECT summary_snapshot FROM yougile_cycles WHERE cycle_date='2026-12-22'"
+            ).fetchone()["summary_snapshot"]
+            is None
+        )
+
+
+async def test_g4r7_duplicate_saved_comment_not_returned_to_controller(tmp_path):
+    import asyncio
+
+    from commune_secretary.app import App
+    from tests.test_s_release import MockLLM
+
+    p, repo, api, clock, _src_, s = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await _answer_cb(p, repo, U1, 0, "d")
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_polls SET comment_focus=0, comment_context_update_id=40"
+            " WHERE tg_user_id=?",
+            (U1,),
+        )
+    app = App(s, repo, api, clock, MockLLM())
+    app.yougile = p
+    p.mode = "pilot"
+    calls = []
+
+    async def controller_text(user_id, chat_id, text, **kw):
+        calls.append(text)
+
+    app.controller.handle_text = controller_text
+    update = {
+        "update_id": 41,
+        "message": {
+            "message_id": 9,
+            "date": int(msk(2026, 12, 22, 12, 5).timestamp()),
+            "chat": {"id": U1, "type": "private"},
+            "from": {"id": U1, "is_bot": False, "first_name": "A"},
+            "text": "коммент",
+        },
+    }
+    clock.set(msk(2026, 12, 22, 12, 5))
+    app._enqueue(update)
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE update_queue SET received_at='2026-12-22T09:05:00+00:00' WHERE update_id=41"
+        )
+    original_send = api.send_message
+
+    async def cancel_after_commit(*a, **kw):
+        raise asyncio.CancelledError()
+
+    api.send_message = cancel_after_commit
+    try:
+        try:
+            await app.handle_update(update)
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("ожидалась отмена send_message")
+        saved = repo.conn.execute(
+            "SELECT comment FROM yougile_answers WHERE tg_user_id=? AND comment='коммент'",
+            (U1,),
+        ).fetchone()
+        assert saved is not None
+        api.send_message = original_send
+        await app.handle_update(update)
+    finally:
+        api.send_message = original_send
+    assert calls == []
+    n = repo.conn.execute(
+        "SELECT COUNT(*) AS n FROM yougile_answers WHERE tg_user_id=? AND comment='коммент'",
+        (U1,),
+    ).fetchone()["n"]
+    assert n == 1
+    assert (
+        repo.conn.execute("SELECT status FROM update_queue WHERE update_id=41").fetchone()["status"]
+        == "done"
+    )
+
+
+async def test_g4r7_retry_uses_chain_and_blocks_newer_navigation(tmp_path):
+    import asyncio
+
+    from commune_secretary.app import App
+    from tests.test_s_release import MockLLM
+
+    p, repo, api, clock, _src_, s = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    with repo.tx() as c:
+        c.execute(
+            "INSERT INTO update_queue(update_id,payload,status,received_at)"
+            " VALUES(501,?, 'pending',?)",
+            (
+                json.dumps(
+                    {
+                        "message": {
+                            "message_id": 1,
+                            "chat": {"id": U1, "type": "private"},
+                            "from": {"id": U1},
+                            "text": "A",
+                        }
+                    }
+                ),
+                "2026-12-22T09:00:00+00:00",
+            ),
+        )
+    app = App(s, repo, api, clock, MockLLM())
+    app.yougile = p
+    order = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_handle(update):
+        msg = update.get("message") or {}
+        txt = msg.get("text")
+        order.append(("start", txt))
+        if txt == "A":
+            entered.set()
+            await release.wait()
+        order.append(("end", txt))
+
+    app.handle_update = fake_handle
+    app._last_pending_retry = 0.0
+    t = asyncio.create_task(app._retry_pending_updates_once())
+    await asyncio.wait_for(entered.wait(), 2)
+    b_task = app._schedule_update(
+        {
+            "message": {
+                "message_id": 2,
+                "chat": {"id": U1, "type": "private"},
+                "from": {"id": U1},
+                "text": "B",
+            }
+        }
+    )
+    await asyncio.sleep(0)
+    assert order == [("start", "A")]
+    release.set()
+    await asyncio.wait_for(t, 2)
+    await asyncio.wait_for(b_task, 2)
+    assert order == [("start", "A"), ("end", "A"), ("start", "B"), ("end", "B")]
+
+
+async def test_g4r7_stranger_private_text_not_pilot(tmp_path):
+    from commune_secretary.app import App
+    from tests.test_s_release import MockLLM
+
+    p, repo, api, clock, _src_, s = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await p._freeze_summary(msk(2026, 12, 22, 21, 30))
+    assert p._cycle_row()["summary_snapshot"]
+    app = App(s, repo, api, clock, MockLLM())
+    app.yougile = p
+    stranger = {
+        "message": {
+            "chat": {"id": 9999, "type": "private"},
+            "from": {"id": 9999},
+            "text": "привет",
+        }
+    }
+    participant = {
+        "message": {"chat": {"id": U1, "type": "private"}, "from": {"id": U1}, "text": "привет"}
+    }
+    assert app._is_pilot_update(stranger) is False
+    assert app._is_pilot_update(participant) is True
+    payload = json.dumps(
+        {
+            "update_id": 600,
+            "message": {
+                "message_id": 600,
+                "date": int(msk(2026, 12, 22, 23, 59, 59).timestamp()),
+                "chat": {"id": 9999, "type": "private"},
+                "from": {"id": 9999, "is_bot": False, "first_name": "S"},
+                "text": "привет",
+            },
+        }
+    )
+    with repo.tx() as c:
+        c.execute(
+            "INSERT INTO update_queue(update_id,payload,status,received_at)"
+            " VALUES(600,?,'pending',?)",
+            (payload, "2026-12-22T20:59:59+00:00"),
+        )
+    called = []
+
+    async def fake_handle_update(update):
+        called.append(update.get("update_id"))
+
+    app.handle_update = fake_handle_update
+    app._last_pending_retry = 0.0
+    clock.set(msk(2026, 12, 22, 23, 59, 59))
+    await app.handle_scheduled(msk(2026, 12, 22, 23, 59, 59))
+    assert called == []
+    assert (
+        repo.conn.execute("SELECT status FROM update_queue WHERE update_id=600").fetchone()[
+            "status"
+        ]
+        == "pending"
+    )
+    sent = api.messages(s.target_chat_id, "sendMessage")
+    assert sent, "готовая сводка должна быть опубликована в 23:59:59"
+
+
+async def test_g4r7_recover_diag_failure_still_sets_retry_interval(tmp_path):
+    from commune_secretary.app import App
+    from tests.test_s_release import MockLLM
+
+    p, repo, api, clock, _src_, s = make_pilot(tmp_path)
+    app = App(s, repo, api, clock, MockLLM())
+    app.yougile = p
+    app._last_pending_retry = 0.0
+    with repo.tx() as c:
+        c.execute(
+            "INSERT INTO update_queue(update_id,payload,status,attempts,received_at)"
+            " VALUES(700,'{}','pending',3,?)",
+            ("2026-12-22T09:00:00+00:00",),
+        )
+
+    async def failing_handler(update):
+        app.repo.fail_update(700, "сбой обработки", app.MAX_UPDATE_ATTEMPTS)
+
+    app.handle_update = failing_handler
+    original_log = repo.log
+
+    def failing_log(kind, *a, **kw):
+        if kind == "updates_resumed":
+            raise RuntimeError("diagnostic boom")
+        return original_log(kind, *a, **kw)
+
+    repo.log = failing_log
+    try:
+        await app.recover()
+    finally:
+        repo.log = original_log
+    assert app._last_pending_retry > 0
+    row = repo.conn.execute(
+        "SELECT status,attempts FROM update_queue WHERE update_id=700"
+    ).fetchone()
+    assert row["attempts"] == 4
+    assert row["status"] == "pending"
+
+
+async def test_g4r7_closed_window_syncs_protocol_state(tmp_path):
+    p, repo, api, clock, _src_, s = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    chat = getattr(s, "target_chat_id", None)
+    thread = getattr(s, "target_thread_id", None)
+    with repo.tx() as c:
+        c.execute("UPDATE yougile_cycles SET protocol_state='ready' WHERE cycle_date='2026-12-22'")
+        c.execute(
+            "INSERT INTO yougile_delivery(action_key,cycle_date,kind,state,created_at,updated_at)"
+            " VALUES(?, '2026-12-22','protocol','not_delivered',?,?)",
+            (
+                f"yougile:2026-12-22:protocol:{chat}:{thread}",
+                "2026-12-22T09:01:00+00:00",
+                "2026-12-22T09:01:00+00:00",
+            ),
+        )
+    await p.tick(msk(2026, 12, 23, 12, 0, 1))
+    row = repo.conn.execute(
+        "SELECT protocol_state FROM yougile_cycles WHERE cycle_date='2026-12-22'"
+    ).fetchone()
+    assert row["protocol_state"] == "not_delivered"
+
+
+async def test_g4r7_delivery_v1_v2_isolated(tmp_path):
+    p, repo, api, clock, _src_, s = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    with repo.tx() as c:
+        c.execute("UPDATE yougile_cycles SET plan_version=2 WHERE cycle_date='2026-12-22'")
+        c.execute("UPDATE yougile_polls SET state='not_delivered', message_id=NULL WHERE version=1")
+        c.execute(
+            "INSERT INTO yougile_polls(cycle_date,tg_user_id,version,items_json,state,created_at,updated_at)"
+            " SELECT cycle_date,tg_user_id,2,items_json,'prepared',created_at,updated_at"
+            " FROM yougile_polls WHERE version=1"
+        )
+    before = len(api.calls)
+    await p._send_polls(msk(2026, 12, 22, 12, 1))
+    sent = [c for c in api.calls[before:] if c.method == "sendMessage"]
+    assert len(sent) == 2
+    for msg in sent:
+        markup = json.dumps(msg.payload, ensure_ascii=False)
+        assert ":v2" in markup or ":2:" in markup
+    v2 = repo.conn.execute(
+        "SELECT state FROM yougile_polls WHERE tg_user_id=? AND version=2", (U1,)
+    ).fetchone()
+    v1 = repo.conn.execute(
+        "SELECT state,message_id FROM yougile_polls WHERE tg_user_id=? AND version=1", (U1,)
+    ).fetchone()
+    assert v2["state"] == "delivered"
+    assert v1["state"] == "not_delivered" and v1["message_id"] is None
+    with repo.tx() as c:
+        c.execute("UPDATE yougile_polls SET state='delivered' WHERE version=1")
+    before_r = len(api.calls)
+    await p._send_reminders(msk(2026, 12, 22, 18, 0), set())
+    reminders_sent = [c for c in api.calls[before_r:] if c.method == "sendMessage"]
+    assert len(reminders_sent) == 2
+    keys = [
+        r["action_key"]
+        for r in repo.conn.execute(
+            "SELECT action_key FROM yougile_delivery WHERE kind='reminder'"
+        ).fetchall()
+    ]
+    assert keys and all(":v2" in k for k in keys)

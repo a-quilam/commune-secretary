@@ -40,6 +40,7 @@ from .errors import (
     SourceError,
     SourceTimeoutError,
     SourceUnavailableError,
+    TotalDeclarationMismatchError,
 )
 from .links import make_url_builder
 from .models import MeetingPage, StickerDefinition, Task
@@ -68,6 +69,22 @@ EVENT_START_DEFAULT = "2019-01-01T00:00:00+03:00"
 _CLI_DEFAULT_RETRY = RetryPolicy(max_attempts=3, base_delay=0.5, max_delay=8.0)
 
 # HTTP-транспорт (инжектируется; по умолчанию urllib stdlib — без новых зависимостей)
+
+
+def _wire_value_equal(a: Any, b: Any) -> bool:
+    """Строгое равенство значений JSON-ответа: bool/float не равны int.
+
+    Python считает ``False == 0 == 0.0``; для объявлений total это опасно:
+    текстовое ``total=0`` маскировало structuredContent ``total=false`` и
+    план считался полным. Тип должен совпадать.
+    """
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_wire_value_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_wire_value_equal(x, y) for x, y in zip(a, b, strict=True))
+    return bool(a == b)
 
 
 @dataclass
@@ -474,10 +491,13 @@ class MCPSource(BaseSource):
                     "total",
                 }
                 for k, v in sc.items():
-                    if k in structural and k in parsed and parsed[k] != v:
-                        raise SchemaMismatchError(
-                            f"{logical}: text and structuredContent disagree on {k!r}"
+                    if k in structural and k in parsed and not _wire_value_equal(parsed[k], v):
+                        err_cls = (
+                            TotalDeclarationMismatchError
+                            if k in ("totalItems", "total")
+                            else SchemaMismatchError
                         )
+                        raise err_cls(f"{logical}: text and structuredContent disagree on {k!r}")
                     parsed.setdefault(k, v)
                 parsed["structuredContent"] = sc
             else:
@@ -532,6 +552,16 @@ class MCPSource(BaseSource):
                 call_args["cursor"] = cursor
             try:
                 data = self.call_tool(logical, call_args)
+            except TotalDeclarationMismatchError as exc:
+                complete = False
+                page_errors.append(
+                    PaginationIncompleteError(
+                        f"{logical}: inconsistent total declarations: {exc}"[:200],
+                        pages_read=len(raw_pages),
+                        last_cursor=str(cursor) if cursor is not None else None,
+                    )
+                )
+                break
             except PaginationIncompleteError:
                 complete = False
                 break

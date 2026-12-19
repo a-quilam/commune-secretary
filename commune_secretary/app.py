@@ -151,9 +151,12 @@ class App:
         if self.yougile is not None:
             try:
                 await self._replay_pending_updates_sync()
-                self._last_pending_retry = time.monotonic()
             except Exception:
                 log.exception("возобновление очереди updates (pilot) не удалось")
+            finally:
+                # G13: даже сбой диагностики/инициализации не должен обходить
+                # 30-секундный интервал повтора и приводить к attempts=5/dead.
+                self._last_pending_retry = time.monotonic()
         else:
             try:
                 self._resume_pending_updates()
@@ -422,7 +425,7 @@ class App:
             self._schedule_update(update)
         return True
 
-    def _schedule_update(self, update: dict) -> None:
+    def _schedule_update(self, update: dict) -> asyncio.Task:
         """Поставить задачу обработки с сохранением порядка одного пользователя."""
         key = self._update_user_key(update)
         prev = self._chains.get(key)
@@ -448,6 +451,7 @@ class App:
                 del self._chains[key]
 
         task.add_done_callback(_cleanup)
+        return task
 
     def _resume_pending_updates(self) -> int:
         """После рестарта заново обработать незавершённые обновления очереди.
@@ -486,8 +490,12 @@ class App:
             self.repo.log("updates_resumed", f"count={n}")
         return n
 
-    @staticmethod
-    def _is_pilot_update(update: dict) -> bool:
+    def _is_pilot_update(self, update: dict) -> bool:
+        if self.yougile is None:
+            return False
+        uid = self._update_user_key(update)
+        if not self.yougile.is_poll_participant(uid):
+            return False
         cq = update.get("callback_query")
         if isinstance(cq, dict) and str(cq.get("data") or "").startswith("yg:"):
             return True
@@ -540,7 +548,9 @@ class App:
                     continue  # не пилотное — не тормозит тик пилота
                 if self._update_user_key(update) in self._chains:
                     continue  # цепочка пользователя ещё выполняется
-                await self.handle_update(update)
+                # G11: retry идёт через ту же цепочку пользователя, поэтому
+                # новая навигация не обгонит повторяемое событие.
+                await self._schedule_update(update)
                 n += 1
             if len(rows) < 500:
                 break

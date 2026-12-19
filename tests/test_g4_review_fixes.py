@@ -1642,3 +1642,224 @@ async def test_g4r2_freeze_plan_refuses_incomplete_source(tmp_path):
     row = p._cycle_row()
     assert row is not None and not row["plan_json"]
     assert "SOURCE_INCOMPLETE" in (row["protocol_meta"] or "")
+
+
+# --- раунд 6 (Codex, 19.12.2026): G01–G06 ------------------------------------
+
+
+def test_g4r6_migration_keeps_distinct_status_update_id(tmp_path):
+    import sqlite3
+
+    from commune_secretary.storage import connect
+    from commune_secretary.yougile_pilot import YougilePilot
+
+    db = tmp_path / "old6.db"
+    raw = sqlite3.connect(db)
+    raw.executescript(
+        "CREATE TABLE yougile_answers (cycle_date TEXT NOT NULL, plan_version INTEGER NOT NULL,"
+        " task_uuid TEXT NOT NULL, tg_user_id INTEGER NOT NULL, status TEXT NOT NULL,"
+        " comment TEXT, answered_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        " source_update_id INTEGER, status_update_id INTEGER, comment_update_id INTEGER,"
+        " PRIMARY KEY(cycle_date,plan_version,task_uuid,tg_user_id));"
+        "INSERT INTO yougile_answers VALUES('2026-12-22',1,'t1',1,'blocked',NULL,"
+        "'2026-12-22T09:01:00+00:00','2026-12-22T09:05:00+00:00',4,6,4);"
+    )
+    raw.commit()
+    raw.close()
+    conn = connect(str(db))
+    a = dict(conn.execute("SELECT * FROM yougile_answers").fetchone())
+    conn.close()
+    assert a["status_update_id"] == 6
+    assert a["comment_update_id"] == 4
+    assert a["status_updated_at"] == "2026-12-22T09:05:00+00:00"
+    assert YougilePilot._event_stale(5, a, "status_update_id", msk(2026, 12, 22, 12, 3)) is True
+
+
+@pytest.mark.asyncio
+async def test_g4r6_migrated_status_time_survives_later_comment(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    repo.conn.execute(
+        "INSERT OR REPLACE INTO yougile_answers(cycle_date, plan_version, task_uuid,"
+        " tg_user_id, status, comment, answered_at, updated_at, source_update_id,"
+        " status_update_id, comment_update_id, status_updated_at)"
+        " VALUES('2026-12-22',1,'t1',?,'blocked',NULL,"
+        "'2026-12-22T09:01:00+00:00','2026-12-22T09:05:00+00:00',NULL,NULL,NULL,"
+        "'2026-12-22T09:05:00+00:00')",
+        (U1,),
+    )
+    repo.conn.commit()
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    await p.handle_callback(
+        "c1", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 6), update_id=7
+    )
+    assert (
+        await p.handle_text(U1, U1, "поздний комментарий", msk(2026, 12, 22, 12, 7), update_id=8)
+        is True
+    )
+    await p.handle_callback(
+        "a-old", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 3), update_id=3
+    )
+    row = repo.conn.execute(
+        "SELECT status, comment, status_updated_at FROM yougile_answers"
+        " WHERE task_uuid='t1' AND tg_user_id=?",
+        (U1,),
+    ).fetchone()
+    assert row["status"] == "blocked"
+    assert row["comment"] == "поздний комментарий"
+    assert row["status_updated_at"] == "2026-12-22T09:05:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_g4r6_superseded_screen_restores_newer_context(tmp_path):
+    import asyncio
+
+    tasks = [task("t1", "T-1", "Аня"), task("t2", "T-2", "Аня")]
+    p, repo, api, clock, *_ = make_pilot(tmp_path, source=FakeSource(tasks=tasks))
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    for uuid in ("t1", "t2"):
+        repo.conn.execute(
+            "INSERT OR REPLACE INTO yougile_answers(cycle_date, plan_version, task_uuid,"
+            " tg_user_id, status, comment, answered_at, updated_at)"
+            " VALUES('2026-12-22',1,?,?,'new',NULL,"
+            "'2026-12-22T09:00:00+00:00','2026-12-22T09:00:00+00:00')",
+            (uuid, U1),
+        )
+    repo.conn.commit()
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+
+    class PausingApi:
+        def __init__(self, inner):
+            self.inner = inner
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self._paused = False
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        async def edit_message_text(self, *a, **kw):
+            if not self._paused:
+                self._paused = True
+                self.entered.set()
+                await self.release.wait()
+            return await self.inner.edit_message_text(*a, **kw)
+
+    wrapper = PausingApi(api)
+    p.api = wrapper
+    slow = asyncio.create_task(
+        p.handle_callback(
+            "a1", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 5), update_id=3
+        )
+    )
+    await asyncio.wait_for(wrapper.entered.wait(), 2)
+    await p.handle_callback(
+        "n", U1, U1, mid, f"yg:n:{tag}:1:1", msk(2026, 12, 22, 12, 5, 10), update_id=4
+    )
+    await p.handle_callback(
+        "c", U1, U1, mid, f"yg:c:{tag}:1:1", msk(2026, 12, 22, 12, 5, 20), update_id=5
+    )
+    wrapper.release.set()
+    await asyncio.wait_for(slow, 2)
+    poll = _poll(repo, U1)
+    assert poll["focus_idx"] == 1
+    assert poll["comment_focus"] == 1
+    last = api.last(U1, "editMessageText")
+    assert "T-2" in last.payload["text"]
+    assert (
+        await p.handle_text(U1, U1, "текст к B", msk(2026, 12, 22, 12, 6), update_id=6) is True
+    )
+    row = repo.conn.execute(
+        "SELECT comment FROM yougile_answers WHERE task_uuid='t2' AND tg_user_id=?",
+        (U1,),
+    ).fetchone()
+    assert row is not None and row["comment"] == "текст к B"
+
+
+@pytest.mark.asyncio
+async def test_g4r6_corrupted_plan_does_not_refreeze_over_polls(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    before = repo.conn.execute("SELECT COUNT(*) AS n FROM yougile_polls").fetchone()["n"]
+    repo.conn.execute("UPDATE yougile_cycles SET plan_json=NULL")
+    repo.conn.commit()
+    await p.tick(msk(2026, 12, 22, 12, 1))
+    row = p._cycle_row()
+    assert row["plan_json"] is None
+    assert "CORRUPTED_PLAN" in (row["protocol_meta"] or "")
+    n = repo.conn.execute("SELECT COUNT(*) AS n FROM yougile_polls").fetchone()["n"]
+    assert n == before
+    assert before >= 1
+    ev = repo.conn.execute(
+        "SELECT COUNT(*) AS n FROM event_log WHERE kind LIKE '%corrupted%'"
+    ).fetchone()["n"]
+    assert ev >= 1
+
+
+@pytest.mark.asyncio
+async def test_g4r6_duplicate_plan_keys_treated_as_corrupted(tmp_path):
+    p, repo, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    repo.conn.execute(
+        "UPDATE yougile_cycles SET plan_json=?",
+        ('{"source_complete": false, "source_complete": true, "items": []}',),
+    )
+    repo.conn.commit()
+    assert p._plan_incomplete() is True
+    repo.conn.execute("UPDATE yougile_cycles SET plan_json=?", ('{"source_complete": true}',))
+    repo.conn.commit()
+    assert p._plan_incomplete() is False
+
+
+@pytest.mark.asyncio
+async def test_g4r6_app_resets_comment_focus_on_media_and_spaced_command(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    poll = _poll(repo, U1)
+    mid = int(poll["message_id"])
+    tag = p._cycle_tag()
+    app, _, _, _ = make_app(
+        tmp_path, yougile_mode="pilot", yougile_artifacts_dir=str(tmp_path / "art")
+    )
+    assert app.yougile is not None
+    repo.conn.execute(
+        "INSERT OR REPLACE INTO yougile_answers(cycle_date, plan_version, task_uuid,"
+        " tg_user_id, status, comment, answered_at, updated_at)"
+        " VALUES('2026-12-22',1,'t1',?,'new',NULL,"
+        "'2026-12-22T09:00:00+00:00','2026-12-22T09:00:00+00:00')",
+        (U1,),
+    )
+    repo.conn.commit()
+
+    await p.handle_callback(
+        "c-a", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 5), update_id=10
+    )
+    assert _poll(repo, U1)["comment_focus"] == 0
+    media_msg = {
+        "message_id": 701,
+        "date": 0,
+        "photo": [{"file_id": "f1", "width": 1, "height": 1}],
+        "caption": "просто подпись",
+        "from": {"id": U1, "is_bot": False, "first_name": "Аня"},
+        "chat": {"id": U1, "type": "private"},
+    }
+    await app._handle_private(media_msg, U1, {"id": U1}, edited=False, update_id=11)
+    assert _poll(repo, U1)["comment_focus"] is None
+
+    await p.handle_callback(
+        "c-b", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 6), update_id=12
+    )
+    assert _poll(repo, U1)["comment_focus"] == 0
+    cmd_msg = {
+        "message_id": 702,
+        "date": 0,
+        "text": " /help",
+        "from": {"id": U1, "is_bot": False, "first_name": "Аня"},
+        "chat": {"id": U1, "type": "private"},
+    }
+    await app._handle_private(cmd_msg, U1, {"id": U1}, edited=False, update_id=13)
+    assert _poll(repo, U1)["comment_focus"] is None

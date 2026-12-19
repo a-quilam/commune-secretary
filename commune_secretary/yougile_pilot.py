@@ -86,6 +86,15 @@ def _finite_json_float(value: str) -> float:
     return result
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
 def _strict_dm_ok(value: Any) -> bool:
     """Строгий can_dm: только подтверждённое 1/True; 0, строки и иное — нет."""
     if value is True:
@@ -465,6 +474,18 @@ class YougilePilot:
     async def _freeze_plan(self, now: datetime) -> None:
         row = self._cycle_row()
         if row is None or row["plan_json"]:
+            return
+        if row["plan_json"] is None and (
+            row["plan_frozen_at"] is not None
+            or self.repo.conn.execute(
+                "SELECT 1 FROM yougile_polls WHERE cycle_date=? LIMIT 1",
+                (self.cycle_date_str(),),
+            ).fetchone()
+        ):
+            # план был заморожен, но утрачен/повреждён: новую заморозку поверх
+            # старых опросов не делаем (смешивание планов запрещено)
+            self._update_cycle(now, protocol_meta=json.dumps({"plan_error": "CORRUPTED_PLAN"}))
+            self.repo.log("yougile_plan_corrupted", f"cycle={self.cycle_date_str()}")
             return
         try:
             _plan, payload = self._build_plan(now)
@@ -897,6 +918,7 @@ class YougilePilot:
                 raw,
                 parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)),
                 parse_float=lambda s: _finite_json_float(s),
+                object_pairs_hook=_no_duplicate_keys,
             )
         except Exception:  # noqa: BLE001
             return True
@@ -1152,9 +1174,13 @@ class YougilePilot:
             # не оставляют опасный старый фокус
             self.reset_focus(int(user_id), ver, update_id=update_id)
             await self._answer(cq_id, None)
-            ok = await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id)
+            ok = await self._refresh_poll_screen(
+                int(user_id), ver, idx, now, message_id, update_id=update_id
+            )
             if ok:
                 self._set_focus(int(user_id), ver, idx, now, update_id=update_id)
+            elif not self._ctx_superseded(int(user_id), ver, update_id):
+                self.reset_focus(int(user_id), ver)
             return
         if kind == "c":
             if not now < self.bounds["deadline"]:
@@ -1209,7 +1235,7 @@ class YougilePilot:
         with self.repo.tx() as c:
             existing = c.execute(
                 "SELECT status, status_update_id, comment_update_id, source_update_id,"
-                " updated_at, answered_at FROM yougile_answers"
+                " status_updated_at, updated_at, answered_at FROM yougile_answers"
                 " WHERE cycle_date=? AND plan_version=? AND task_uuid=? AND tg_user_id=?",
                 (self.cycle_date_str(), ver, task_uuid, user_id),
             ).fetchone()
@@ -1228,11 +1254,12 @@ class YougilePilot:
                     if update_id is not None:
                         c.execute(
                             "UPDATE yougile_answers SET status_update_id=?, updated_at=?,"
-                            " source_update_id=NULL"
+                            " status_updated_at=?, source_update_id=NULL"
                             " WHERE cycle_date=? AND plan_version=? AND task_uuid=?"
                             " AND tg_user_id=?",
                             (
                                 int(update_id),
+                                _py_iso(now),
                                 _py_iso(now),
                                 self.cycle_date_str(),
                                 ver,
@@ -1258,13 +1285,14 @@ class YougilePilot:
                 else:
                     c.execute(
                         "INSERT INTO yougile_answers(cycle_date, plan_version, task_uuid,"
-                        " tg_user_id, status, answered_at, updated_at, status_update_id)"
-                        " VALUES(?,?,?,?,?,?,?,?)"
+                        " tg_user_id, status, answered_at, updated_at, status_update_id,"
+                        " status_updated_at) VALUES(?,?,?,?,?,?,?,?,?)"
                         " ON CONFLICT(cycle_date, plan_version, task_uuid, tg_user_id)"
                         " DO UPDATE SET status=excluded.status,"
                         " updated_at=excluded.updated_at,"
                         " status_update_id=COALESCE(excluded.status_update_id,"
                         " yougile_answers.status_update_id),"
+                        " status_updated_at=excluded.status_updated_at,"
                         " source_update_id=NULL",
                         (
                             self.cycle_date_str(),
@@ -1275,6 +1303,7 @@ class YougilePilot:
                             _py_iso(now),
                             _py_iso(now),
                             int(update_id) if update_id is not None else None,
+                            _py_iso(now),
                         ),
                     )
                     if not ctx_old:
@@ -1297,24 +1326,24 @@ class YougilePilot:
             return  # поздний повтор не перетирает более новый ответ
         if outcome in ("same", "same_old_ctx"):
             await self._answer(cq_id, "Уже отмечено")
-            if (
-                outcome == "same"
-                and not self._ctx_superseded(int(user_id), ver, update_id)
-                and not await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id)
-            ):
-                self.reset_focus(int(user_id), ver)
+            if outcome == "same" and not self._ctx_superseded(int(user_id), ver, update_id):
+                ok = await self._refresh_poll_screen(
+                    int(user_id), ver, idx, now, message_id, update_id=update_id
+                )
+                if not ok and not self._ctx_superseded(int(user_id), ver, update_id):
+                    self.reset_focus(int(user_id), ver)
             return
         self.repo.log(
             "yougile_answer",
             f"cycle={self.cycle_date_str()} task_index={idx} status={status}",
         )
         await self._answer(cq_id, STATUS_LABELS[status])
-        if (
-            outcome == "applied"
-            and not self._ctx_superseded(int(user_id), ver, update_id)
-            and not await self._refresh_poll_screen(int(user_id), ver, idx, now, message_id)
-        ):
-            self.reset_focus(int(user_id), ver)
+        if outcome == "applied" and not self._ctx_superseded(int(user_id), ver, update_id):
+            ok = await self._refresh_poll_screen(
+                int(user_id), ver, idx, now, message_id, update_id=update_id
+            )
+            if not ok and not self._ctx_superseded(int(user_id), ver, update_id):
+                self.reset_focus(int(user_id), ver)
 
     def _ctx_superseded(self, user_id: int, ver: int, update_id: int | None) -> bool:
         if update_id is None:
@@ -1350,17 +1379,9 @@ class YougilePilot:
         # раньше — равные метки разрешают более новый ID); комментарий без ID
         # по времени статуса не отсекаем (его порядок независим)
         if column == "status_update_id":
-            src = existing["source_update_id"] if "source_update_id" in keys else None
-            cid = existing["comment_update_id"] if "comment_update_id" in keys else None
-            if src is not None or cid is not None:
-                # общий старый ID мог быть от комментария, а updated_at может
-                # быть временем комментария: ориентируемся на первый ответ
-                ts = existing["answered_at"] if "answered_at" in keys else None
-                if ts:
-                    with contextlib.suppress(ValueError):
-                        return now < datetime.fromisoformat(str(ts))
-                return False
-            ts = existing["updated_at"] if "updated_at" in keys else None
+            ts = existing["status_updated_at"] if "status_updated_at" in keys else None
+            if ts is None:
+                ts = existing["updated_at"] if "updated_at" in keys else None
             if ts is None and "answered_at" in keys:
                 ts = existing["answered_at"]
             if ts:
@@ -1391,7 +1412,13 @@ class YougilePilot:
             )
 
     async def _refresh_poll_screen(
-        self, user_id: int, ver: int, idx: int, now: datetime, message_id: int | None
+        self,
+        user_id: int,
+        ver: int,
+        idx: int,
+        now: datetime,
+        message_id: int | None,
+        update_id: int | None = None,
     ) -> bool:
         poll = self.repo.conn.execute(
             "SELECT * FROM yougile_polls WHERE cycle_date=? AND tg_user_id=? AND version=?",
@@ -1406,12 +1433,25 @@ class YougilePilot:
             return False
         try:
             await self.api.edit_message_text(user_id, int(mid), text, reply_markup=kb)
-            return True
         except Exception as exc:  # noqa: BLE001
             # ошибка редактирования не теряет сохранённый ответ
             if "not modified" not in str(exc).lower():
                 log.info("yougile poll edit failed: %s", type(exc).__name__)
             return "not modified" in str(exc).lower()
+        # если во время внешнего edit контекст ушёл вперёд — возвращаем экран
+        # к актуальному выбранному поручению (последний edit не должен быть старым)
+        if update_id is not None and self._ctx_superseded(user_id, ver, update_id):
+            poll2 = self.repo.conn.execute(
+                "SELECT * FROM yougile_polls WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                (self.cycle_date_str(), user_id, ver),
+            ).fetchone()
+            if poll2 is not None and poll2["state"] == "delivered":
+                items2 = json.loads(poll2["items_json"])
+                idx2 = int(poll2["focus_idx"] or 0)
+                text2, kb2 = self._poll_screen(items2, idx2, self._answers_for(user_id, ver), ver)
+                with contextlib.suppress(Exception):
+                    await self.api.edit_message_text(user_id, int(mid), text2, reply_markup=kb2)
+        return True
 
     async def _answer(self, cq_id: str | None, text: str | None) -> None:
         if not cq_id:

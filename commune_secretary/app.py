@@ -862,7 +862,7 @@ class App:
         text = msg.get("text") or ""
         user_id = user.get("id")
         user_msg_id = msg.get("message_id")
-        if self.yougile is not None and user_id is not None and full_text.startswith("/"):
+        if self.yougile is not None and user_id is not None and full_text.lstrip().startswith("/"):
             self.yougile.reset_focus(int(user_id), update_id=update_id)
         if full_text.startswith("/start"):
             # prev_mid читаем ДО handle_start: тот вызывает set_ui_state(..., None),
@@ -914,6 +914,10 @@ class App:
                 with contextlib.suppress(Exception):
                     await self.api.delete_message(chat_id, user_msg_id)
             return
+        if self.yougile is not None and user_id is not None:
+            # переход к основному контроллеру (в т.ч. подпись к медиа,
+            # команды с ведущим пробелом) снимает ожидание комментария
+            self.yougile.reset_focus(int(user_id), update_id=update_id)
         result = await self.controller.handle_text(
             user_id, chat_id, full_text, message_id=msg.get("message_id")
         )

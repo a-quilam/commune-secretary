@@ -312,6 +312,7 @@ CREATE TABLE IF NOT EXISTS yougile_answers (
     source_update_id INTEGER,
     status_update_id INTEGER,
     comment_update_id INTEGER,
+    status_updated_at TEXT,
     PRIMARY KEY (cycle_date, plan_version, task_uuid, tg_user_id)
 );
 -- Единый журнал внешних действий: UNIQUE(action_key) + атомарный переход
@@ -468,6 +469,7 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("yougile_answers", "source_update_id", "INTEGER"),
     ("yougile_answers", "status_update_id", "INTEGER"),
     ("yougile_answers", "comment_update_id", "INTEGER"),
+    ("yougile_answers", "status_updated_at", "TEXT"),
     ("yougile_delivery", "owner_pid", "INTEGER"),
 ]
 
@@ -502,13 +504,22 @@ def _migrate(conn: sqlite3.Connection) -> None:
         if "status_update_id" in acols:
             conn.execute(
                 "UPDATE yougile_answers SET status_update_id=NULL"
-                " WHERE source_update_id IS NOT NULL AND status_update_id IS NOT NULL"
+                " WHERE source_update_id IS NOT NULL AND"
+                " status_update_id = source_update_id"
             )
         conn.execute(
             "UPDATE yougile_answers SET comment_update_id="
             "COALESCE(comment_update_id, source_update_id)"
             " WHERE source_update_id IS NOT NULL"
         )
+        if "status_updated_at" in acols:
+            conn.execute(
+                "UPDATE yougile_answers SET status_updated_at = CASE"
+                " WHEN status_update_id IS NOT NULL THEN updated_at"
+                " WHEN source_update_id IS NOT NULL THEN answered_at"
+                " ELSE updated_at END"
+                " WHERE status_updated_at IS NULL"
+            )
     # Инвалидация унаследованного ожидания комментария без номера события и
     # «эпоха» контекста по максимальному уже полученному update_id: старые
     # pending-кнопки/тексты из очереди не вооружат комментарий после обновления.

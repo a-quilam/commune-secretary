@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS update_queue (
     payload TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',  -- pending | done | dead
     attempts INTEGER NOT NULL DEFAULT 0,
+    ack_pending INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     received_at TEXT NOT NULL,
     processed_at TEXT
@@ -296,6 +297,8 @@ CREATE TABLE IF NOT EXISTS yougile_polls (
     focus_idx INTEGER NOT NULL DEFAULT 0,
     comment_focus INTEGER,
     comment_context_update_id INTEGER,
+    refresh_pending INTEGER NOT NULL DEFAULT 0,
+    send_started_at TEXT,
     delivered_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -475,6 +478,9 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("questions", "quote_start", "INTEGER"),
     ("questions", "quote_end", "INTEGER"),
     ("processed_callbacks", "status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("update_queue", "ack_pending", "INTEGER NOT NULL DEFAULT 0"),
+    ("yougile_polls", "refresh_pending", "INTEGER NOT NULL DEFAULT 0"),
+    ("yougile_polls", "send_started_at", "TEXT"),
     ("yougile_polls", "comment_focus", "INTEGER"),
     ("yougile_polls", "comment_context_update_id", "INTEGER"),
     ("yougile_answers", "source_update_id", "INTEGER"),
@@ -487,6 +493,79 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
 
 
 _ACTION_VERSION_RE = re.compile(r":v\d+$")
+
+
+def _legacy_poll_version(conn: sqlite3.Connection, action: sqlite3.Row) -> int | None:
+    """Ключ v1 штатный. Для более старых БД ищем опрос на момент действия."""
+    polls = conn.execute(
+        "SELECT p.*, c.plan_version FROM yougile_polls p JOIN yougile_cycles c"
+        " ON c.cycle_date=p.cycle_date WHERE p.cycle_date=? AND p.tg_user_id=?"
+        " ORDER BY p.version",
+        (action["cycle_date"], action["tg_user_id"]),
+    ).fetchall()
+    if not polls or polls[0]["version"] == 1:
+        return None
+    try:
+        at = parse_iso(action["sent_at"] or action["updated_at"] or action["created_at"])
+        candidates = [
+            p for p in polls if p["version"] <= p["plan_version"]
+            and parse_iso(p["created_at"]) <= at
+        ]
+    except (TypeError, ValueError):
+        return None
+    if action["kind"] == "survey" and action["message_id"] is not None:
+        for poll in candidates:
+            if poll["message_id"] == action["message_id"]:
+                return poll["version"]
+    return candidates[-1]["version"] if candidates else None
+
+
+def _bridge_legacy_senders(conn: sqlite3.Connection) -> None:
+    """До конца отправки старый процесс должен видеть исходный первичный ключ.
+
+    Он завершает попытку собственным SQL, без знания claimed_key. В той же
+    транзакции переносим результат в версионную строку и опрос, затем удаляем
+    временную копию. Новый владелец и recovery могут завершить сразу по :vN.
+    """
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_yougile_claimed_key ON yougile_delivery(claimed_key)"
+        " WHERE claimed_key IS NOT NULL"
+    )
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS yougile_finish_legacy_send
+        AFTER UPDATE OF state ON yougile_delivery
+        WHEN OLD.state='sending' AND NEW.state<>'sending' AND
+             (OLD.claimed_key IS NOT NULL OR EXISTS (
+                 SELECT 1 FROM yougile_delivery WHERE claimed_key=OLD.action_key
+             ))
+        BEGIN
+            UPDATE yougile_polls SET state=NEW.state, updated_at=NEW.updated_at,
+                message_id=COALESCE(NEW.message_id,message_id),
+                delivered_at=COALESCE(NEW.sent_at,delivered_at)
+            WHERE OLD.kind='survey' AND cycle_date=OLD.cycle_date
+              AND tg_user_id=OLD.tg_user_id AND state IN ('prepared','sending')
+              AND OLD.action_key || ':v' || version IN (
+                  SELECT action_key FROM yougile_delivery WHERE claimed_key=OLD.action_key
+              );
+            UPDATE yougile_delivery SET state=NEW.state, updated_at=NEW.updated_at,
+                message_id=NEW.message_id, sent_at=NEW.sent_at, last_error=NEW.last_error,
+                not_before=CASE WHEN NEW.not_before IS NULL OR
+                    julianday(not_before)>julianday(NEW.not_before)
+                    THEN not_before ELSE NEW.not_before END,
+                owner_pid=NULL, claimed_key=NULL
+            WHERE claimed_key=OLD.action_key AND state='sending';
+            DELETE FROM yougile_delivery
+            WHERE action_key=COALESCE(OLD.claimed_key, OLD.action_key);
+        END
+    """)
+    conn.execute("""
+        INSERT OR IGNORE INTO yougile_delivery
+            (action_key,cycle_date,kind,tg_user_id,state,attempts,not_before,message_id,
+             last_error,payload_hash,created_at,updated_at,sent_at,owner_pid)
+        SELECT claimed_key,cycle_date,kind,tg_user_id,state,attempts,not_before,message_id,
+               last_error,payload_hash,created_at,updated_at,sent_at,owner_pid
+        FROM yougile_delivery WHERE state='sending' AND claimed_key IS NOT NULL
+    """)
 
 
 def _migrate_yougile_legacy_action_keys(conn: sqlite3.Connection) -> None:
@@ -503,7 +582,8 @@ def _migrate_yougile_legacy_action_keys(conn: sqlite3.Connection) -> None:
             "not_delivered": 4, "delivered": 5}
     rows = conn.execute(
         "SELECT * FROM yougile_delivery WHERE kind IN ('survey','reminder')"
-        " AND tg_user_id IS NOT NULL"
+        " AND tg_user_id IS NOT NULL AND action_key NOT IN"
+        " (SELECT claimed_key FROM yougile_delivery WHERE claimed_key IS NOT NULL)"
     ).fetchall()
     for row in rows:
         akey = str(row["action_key"])
@@ -514,20 +594,9 @@ def _migrate_yougile_legacy_action_keys(conn: sqlite3.Connection) -> None:
         suffix = f":{kind}:{tid}"
         if not akey.endswith(suffix):
             continue
-        # Без суффикса хранится и штатный ключ v1. Перенос однозначен
-        # только при наличии опроса активной версии и отсутствии опроса v1.
-        active = conn.execute(
-            "SELECT p.version FROM yougile_polls p JOIN yougile_cycles c"
-            " ON c.cycle_date=p.cycle_date AND c.plan_version=p.version"
-            " WHERE p.cycle_date=? AND p.tg_user_id=? AND p.version>1"
-            " AND NOT EXISTS (SELECT 1 FROM yougile_polls v1"
-            " WHERE v1.cycle_date=p.cycle_date AND v1.tg_user_id=p.tg_user_id"
-            " AND v1.version=1)",
-            (row["cycle_date"], tid),
-        ).fetchone()
-        if active is None:
+        ver = _legacy_poll_version(conn, row)
+        if ver is None:
             continue
-        ver = int(active["version"])
         new_key = akey + f":v{ver}"
         existing = conn.execute(
             "SELECT * FROM yougile_delivery WHERE action_key=?", (new_key,)
@@ -678,6 +747,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "INSERT OR REPLACE INTO meta(key,value) VALUES('yougile_comment_epoch_migrated','1')"
         )
     _migrate_yougile_legacy_action_keys(conn)
+    _bridge_legacy_senders(conn)
     # Фиксируем миграцию ДО необязательной нормализации участников: её rollback
     # не должен возвращать унаследованное опасное состояние.
     conn.commit()
@@ -1025,7 +1095,7 @@ class Repo:
             return cur.rowcount
 
     # ==== надёжная очередь входящих обновлений (at-least-once) ====
-    def enqueue_update(self, update_id: int, payload: str) -> bool:
+    def enqueue_update(self, update_id: int, payload: str, *, received_at: datetime | None = None) -> bool:
         """Сохранить обновление ДО продвижения Telegram offset.
 
         Идемпотентно: повторная доставка того же update_id не создаёт вторую
@@ -1037,7 +1107,7 @@ class Repo:
             cur = c.execute(
                 "INSERT INTO update_queue(update_id, payload, status, received_at) "
                 "VALUES(?,?,'pending',?) ON CONFLICT(update_id) DO NOTHING",
-                (update_id, payload, utcnow_iso()),
+                (update_id, payload, iso(received_at) or utcnow_iso()),
             )
             return cur.rowcount > 0
 
@@ -1087,11 +1157,13 @@ class Repo:
         """Пометить обновление обработанным (эффекты уже идемпотентно применены)."""
         with self.tx() as c:
             c.execute(
-                "UPDATE update_queue SET status='done', processed_at=? WHERE update_id=?",
+                "UPDATE update_queue SET status='done', ack_pending=0, processed_at=? WHERE update_id=?",
                 (utcnow_iso(), update_id),
             )
 
-    def fail_update(self, update_id: int, error: str, max_attempts: int) -> str:
+    def fail_update(
+        self, update_id: int, error: str, max_attempts: int, *, ack_pending: bool = False
+    ) -> str:
         """Зафиксировать неудачу: attempts++, при исчерпании — терминальный 'dead'.
 
         Возвращает итоговый статус ('pending' | 'dead'). Терминальный статус
@@ -1105,13 +1177,14 @@ class Repo:
             attempts = (row["attempts"] if row else 0) + 1
             status = "dead" if attempts >= max_attempts else "pending"
             c.execute(
-                "UPDATE update_queue SET attempts=?, status=?, last_error=?, processed_at=? "
+                "UPDATE update_queue SET attempts=?, status=?, last_error=?, processed_at=?, ack_pending=? "
                 "WHERE update_id=?",
                 (
                     attempts,
                     status,
                     (error or "")[:500],
                     utcnow_iso() if status == "dead" else None,
+                    int(ack_pending),
                     update_id,
                 ),
             )

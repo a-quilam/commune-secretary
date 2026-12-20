@@ -771,7 +771,7 @@ async def test_g4r2_summary_waits_for_pending_timely_update(tmp_path):
             "id": "pending-pilot",
             "from": {"id": U1},
             "data": f"yg:s:{p._cycle_tag()}:0:1:d",
-            "message": {"message_id": 1, "chat": {"id": U1, "type": "private"}},
+            "message": {"message_id": _poll(repo)["message_id"], "chat": {"id": U1, "type": "private"}},
         },
     }
     repo.enqueue_update(602, json.dumps(pilot_upd, ensure_ascii=False))

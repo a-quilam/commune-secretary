@@ -330,27 +330,39 @@ class App:
         if row is not None and row.get("received_at"):
             with contextlib.suppress(ValueError):
                 event_at = datetime.fromisoformat(str(row["received_at"]))
+        dispatched = bool(row and row["ack_pending"])
         try:
-            await self._dispatch(update, event_at=event_at)
-            # Сбой ACK тоже оставляет pending: освободить claim для повтора.
+            if not dispatched:
+                # До ответа sendMessage ещё неизвестен id сообщения опроса.
+                if (event_at and self.yougile is not None
+                        and self.yougile.awaiting_poll_delivery(update, event_at)):
+                    return
+                await self._dispatch(update, event_at=event_at)
+                dispatched = True
             self.repo.finish_update(update_id)
         except asyncio.CancelledError:
             # отмена обработчика не должна оставлять вечный claim: снимаем и
             # фиксируем попытку, чтобы очередь могла восстановить событие
+            if not dispatched:
+                with contextlib.suppress(Exception):
+                    self.repo.unclaim_update(update_id)
             with contextlib.suppress(Exception):
-                self.repo.unclaim_update(update_id)
-            with contextlib.suppress(Exception):
-                self.repo.fail_update(update_id, "обработка отменена", self.MAX_UPDATE_ATTEMPTS)
+                self.repo.fail_update(
+                    update_id, "обработка отменена", self.MAX_UPDATE_ATTEMPTS, ack_pending=dispatched
+                )
             raise
         except Exception:
             log.exception("сбой обработки update %s", update_id)
             # Если ACK уже зафиксирован, не возвращаем done в очередь.
             if row is not None and (self.repo.get_update_row(update_id) or {}).get("status") == "done":
                 return
-            with contextlib.suppress(Exception):
-                self.repo.unclaim_update(update_id)
+            # После успешного dispatch повторяем только ACK, даже после рестарта.
+            # Экран пользователя к тому моменту уже может измениться.
+            if not dispatched:
+                with contextlib.suppress(Exception):
+                    self.repo.unclaim_update(update_id)
             status = self.repo.fail_update(
-                update_id, "обработка не удалась", self.MAX_UPDATE_ATTEMPTS
+                update_id, "обработка не удалась", self.MAX_UPDATE_ATTEMPTS, ack_pending=dispatched
             )
             if status == "dead":
                 log.error("update %s помечен dead (исчерпаны попытки)", update_id)
@@ -407,7 +419,7 @@ class App:
             log.error("update %s отвергнут: превышен предел размера", update_id)
             self.repo.log("update_oversized", f"update_id={update_id}")
             return True, False
-        is_new = self.repo.enqueue_update(int(update_id), payload)
+        is_new = self.repo.enqueue_update(int(update_id), payload, received_at=self.clock.now())
         return True, is_new
 
     async def handle_update_nowait(self, update: dict) -> bool:
@@ -483,8 +495,9 @@ class App:
                         int(row["update_id"]), "некорректный payload", self.MAX_UPDATE_ATTEMPTS
                     )
                     continue
-                with contextlib.suppress(Exception):
-                    self.repo.unclaim_update(int(row["update_id"]))  # устаревший claim -> повтор
+                if not row["ack_pending"]:
+                    with contextlib.suppress(Exception):
+                        self.repo.unclaim_update(int(row["update_id"]))  # устаревший claim -> повтор
                 self._schedule_update(update)
                 n += 1
             if len(rows) < 500:
@@ -523,7 +536,7 @@ class App:
                     return n
                 uid = int(row["update_id"])
                 after_id = uid
-                if self.repo.conn.execute(
+                if not row["ack_pending"] and self.repo.conn.execute(
                     "SELECT 1 FROM processed_updates WHERE update_id=?", (uid,)
                 ).fetchone():
                     continue  # уже обрабатывается активной задачей
@@ -532,7 +545,7 @@ class App:
                 except (TypeError, ValueError):
                     self.repo.fail_update(uid, "некорректный payload", self.MAX_UPDATE_ATTEMPTS)
                     continue
-                if not self._is_pilot_update(update, row["received_at"]):
+                if not row["ack_pending"] and not self._is_pilot_update(update, row["received_at"]):
                     # H04/H10: старые версии/посторонний/после дедлайна pending
                     # не порождают доставку и не блокируют заморозку сводки.
                     continue
@@ -563,8 +576,9 @@ class App:
                         int(row["update_id"]), "некорректный payload", self.MAX_UPDATE_ATTEMPTS
                     )
                     continue
-                with contextlib.suppress(Exception):
-                    self.repo.unclaim_update(int(row["update_id"]))
+                if not row["ack_pending"]:
+                    with contextlib.suppress(Exception):
+                        self.repo.unclaim_update(int(row["update_id"]))
                 await self.handle_update(update)
                 n += 1
             if len(rows) < 500:
@@ -863,7 +877,7 @@ class App:
         user_id = user.get("id")
         user_msg_id = msg.get("message_id")
         if self.yougile is not None and user_id is not None and full_text.lstrip().startswith("/"):
-            self.yougile.reset_focus(int(user_id), update_id=update_id)
+            self.yougile.reset_focus(int(user_id), update_id=update_id, event_at=event_at)
         if full_text.startswith("/start"):
             # prev_mid читаем ДО handle_start: тот вызывает set_ui_state(..., None),
             # затирая прежний message_id — после него edit-цель уже потеряна.
@@ -917,7 +931,7 @@ class App:
         if self.yougile is not None and user_id is not None:
             # переход к основному контроллеру (в т.ч. подпись к медиа,
             # команды с ведущим пробелом) снимает ожидание комментария
-            self.yougile.reset_focus(int(user_id), update_id=update_id)
+            self.yougile.reset_focus(int(user_id), update_id=update_id, event_at=event_at)
         result = await self.controller.handle_text(
             user_id, chat_id, full_text, message_id=msg.get("message_id")
         )
@@ -983,7 +997,7 @@ class App:
         if self.yougile is not None and user_id is not None:
             # снимаем ожидание комментария ДО переключения основного экрана:
             # отмена/таймаут контроллера не оставляет старый фокус
-            self.yougile.reset_focus(int(user_id), update_id=update_id)
+            self.yougile.reset_focus(int(user_id), update_id=update_id, event_at=event_at)
         try:
             result = await self.controller.handle_callback(
                 user_id, chat_id, message_id, data, cq_id

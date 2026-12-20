@@ -126,6 +126,38 @@ def _strict_total_declaration(obj: Any, *, label: str, logical: str) -> int | No
     return vals[0] if vals else None
 
 
+def _decode_tool_text(texts: list[str], joined: str, logical: str, sc_decl: int | None) -> Any:
+    """MCP может разбить один JSON на части или вернуть несколько документов."""
+    try:
+        return json.loads(joined, object_pairs_hook=_no_duplicate_json_keys)
+    except json.JSONDecodeError:
+        if len(texts) < 2:
+            raise
+        # Не теряем JSON среди пояснений при откате к structuredContent.
+        documents = []
+        for text in texts:
+            try:
+                document = json.loads(text, object_pairs_hook=_no_duplicate_json_keys)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(document, dict):
+                documents.append(document)
+        if not documents:
+            raise
+        totals = {
+            _strict_total_declaration(doc, label="text", logical=logical) for doc in documents
+        }
+        totals.add(sc_decl)
+        totals.discard(None)
+        if len(totals) > 1:
+            raise TotalDeclarationMismatchError(
+                f"{logical}: conflicting totals in MCP text blocks"
+            ) from None
+        if any(not _wire_value_equal(documents[0], doc) for doc in documents[1:]):
+            raise SchemaMismatchError(f"{logical}: conflicting MCP text blocks") from None
+        return documents[0]
+
+
 @dataclass
 class MCPSessionState:
     """Состояние MCP-сессии (session id выдаёт сервер в заголовке)."""
@@ -502,7 +534,7 @@ class MCPSource(BaseSource):
                 return out
             return {"_raw": result, "structuredContent": sc}
         try:
-            parsed = json.loads(joined, object_pairs_hook=_no_duplicate_json_keys)
+            parsed = _decode_tool_text(texts, joined, logical, sc_decl)
         except json.JSONDecodeError:
             if not sc:
                 raise SchemaMismatchError(

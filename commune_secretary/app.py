@@ -272,6 +272,7 @@ class App:
             # Режим пилота/тени/hold: legacy-планировщик этого цикла не
             # формирует и не отправляет дублирующие задания.
             try:
+                self.yougile.sync_cycle(now)
                 await self._retry_pending_updates_once()
             except Exception:
                 log.exception("повтор pending updates перед тиком пилота не удался")
@@ -331,6 +332,8 @@ class App:
                 event_at = datetime.fromisoformat(str(row["received_at"]))
         try:
             await self._dispatch(update, event_at=event_at)
+            # Сбой ACK тоже оставляет pending: освободить claim для повтора.
+            self.repo.finish_update(update_id)
         except asyncio.CancelledError:
             # отмена обработчика не должна оставлять вечный claim: снимаем и
             # фиксируем попытку, чтобы очередь могла восстановить событие
@@ -341,7 +344,9 @@ class App:
             raise
         except Exception:
             log.exception("сбой обработки update %s", update_id)
-            # эффект не применён: снимаем claim (если ставился) и помечаем попытку
+            # Если ACK уже зафиксирован, не возвращаем done в очередь.
+            if row is not None and (self.repo.get_update_row(update_id) or {}).get("status") == "done":
+                return
             with contextlib.suppress(Exception):
                 self.repo.unclaim_update(update_id)
             status = self.repo.fail_update(
@@ -350,7 +355,6 @@ class App:
             if status == "dead":
                 log.error("update %s помечен dead (исчерпаны попытки)", update_id)
             return
-        self.repo.finish_update(update_id)
 
     @staticmethod
     def _update_user_key(update: dict) -> int:
@@ -490,28 +494,12 @@ class App:
             self.repo.log("updates_resumed", f"count={n}")
         return n
 
-    def _is_pilot_update(self, update: dict) -> bool:
+    def _is_pilot_update(self, update: dict, received_at: str | None = None) -> bool:
         if self.yougile is None:
             return False
-        uid = self._update_user_key(update)
-        if not self.yougile.is_poll_participant(uid):
-            return False
-        cq = update.get("callback_query")
-        if isinstance(cq, dict) and str(cq.get("data") or "").startswith("yg:"):
-            return True
-        for mk in ("message", "edited_message"):
-            msg = update.get(mk)
-            if not isinstance(msg, dict):
-                continue
-            chat = msg.get("chat") or {}
-            mtext = str(msg.get("text") or "")
-            if (
-                chat.get("type") == "private"
-                and mtext.strip()
-                and not mtext.lstrip().startswith("/")
-            ):
-                return True
-        return False
+        return self.yougile.is_timely_poll_update(
+            update, self.clock.now().isoformat() if received_at is None else received_at
+        )
 
     async def _retry_pending_updates_once(self) -> int:
         """Один проход повтора pending пилотных updates (не чаще раза в 30 с).
@@ -544,9 +532,7 @@ class App:
                 except (TypeError, ValueError):
                     self.repo.fail_update(uid, "некорректный payload", self.MAX_UPDATE_ATTEMPTS)
                     continue
-                if not self._is_pilot_update(update):
-                    continue  # не пилотное — не тормозит тик пилота
-                if not self.yougile.is_timely_poll_update(update, row["received_at"]):
+                if not self._is_pilot_update(update, row["received_at"]):
                     # H04/H10: старые версии/посторонний/после дедлайна pending
                     # не порождают доставку и не блокируют заморозку сводки.
                     continue

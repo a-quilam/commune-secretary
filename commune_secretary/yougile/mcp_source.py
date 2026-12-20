@@ -71,11 +71,15 @@ _CLI_DEFAULT_RETRY = RetryPolicy(max_attempts=3, base_delay=0.5, max_delay=8.0)
 # HTTP-транспорт (инжектируется; по умолчанию urllib stdlib — без новых зависимостей)
 
 
+class _DuplicateJSONKeyError(SchemaMismatchError):
+    """Повтор ключа в исходном JSON делает результат страницы неоднозначным."""
+
+
 def _no_duplicate_json_keys(pairs):
     obj = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError(f"duplicate JSON key: {key}")
+            raise _DuplicateJSONKeyError(f"duplicate JSON key: {key}")
         obj[key] = value
     return obj
 
@@ -111,7 +115,7 @@ def _strict_total_declaration(obj: Any, *, label: str, logical: str) -> int | No
             continue
         value = obj.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise SchemaMismatchError(
+            raise TotalDeclarationMismatchError(
                 f"{logical}: invalid {label}.{key} value {value!r}"[:500]
             )
         vals.append(value)
@@ -163,10 +167,10 @@ def _post_json(
     if "text/event-stream" in ct:
         m = re.search(r"^data:\s*(\{.*\})\s*$", text, re.MULTILINE)
         if m:
-            body = json.loads(m.group(1))
+            body = json.loads(m.group(1), object_pairs_hook=_no_duplicate_json_keys)
     elif text.strip():
         try:
-            body = json.loads(text)
+            body = json.loads(text, object_pairs_hook=_no_duplicate_json_keys)
         except json.JSONDecodeError:
             body = {}
     return status, body, rheaders, text
@@ -604,31 +608,9 @@ class MCPSource(BaseSource):
                 call_args["cursor"] = cursor
             try:
                 data = self.call_tool(logical, call_args)
-            except TotalDeclarationMismatchError as exc:
-                complete = False
-                page_errors.append(
-                    PaginationIncompleteError(
-                        f"{logical}: inconsistent total declarations: {exc}"[:200],
-                        pages_read=len(raw_pages),
-                        last_cursor=str(cursor) if cursor is not None else None,
-                    )
-                )
-                break
-            except SchemaMismatchError as exc:
-                # H07/H12: дубли ключей и конфликт/некорректность объявления
-                # total делают пагинацию неполной с диагностикой. Прочие
-                # искажения формы (ошибка в structuredContent, расхождение
-                # items) остаются ошибкой схемы по прежнему контракту.
-                low = str(exc).lower()
-                total_related = isinstance(exc, TotalDeclarationMismatchError) or (
-                    "duplicate json key" in low
-                    or "invalid text.total" in low
-                    or "invalid text.totalitems" in low
-                    or "invalid structuredcontent.total" in low
-                    or "invalid structuredcontent.totalitems" in low
-                )
-                if not total_related:
-                    raise
+            except (TotalDeclarationMismatchError, _DuplicateJSONKeyError) as exc:
+                # Только распознанные декодером нарушения. Текст сообщения
+                # об ошибке источника не определяет её тип.
                 complete = False
                 page_errors.append(
                     PaginationIncompleteError(

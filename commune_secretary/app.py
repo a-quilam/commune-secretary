@@ -546,6 +546,10 @@ class App:
                     continue
                 if not self._is_pilot_update(update):
                     continue  # не пилотное — не тормозит тик пилота
+                if not self.yougile.is_timely_poll_update(update, row["received_at"]):
+                    # H04/H10: старые версии/посторонний/после дедлайна pending
+                    # не порождают доставку и не блокируют заморозку сводки.
+                    continue
                 if self._update_user_key(update) in self._chains:
                     continue  # цепочка пользователя ещё выполняется
                 # G11: retry идёт через ту же цепочку пользователя, поэтому

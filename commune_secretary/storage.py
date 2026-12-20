@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -334,6 +335,15 @@ CREATE TABLE IF NOT EXISTS yougile_delivery (
     owner_pid INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_yougile_delivery_cycle ON yougile_delivery (cycle_date, kind, state);
+CREATE TABLE IF NOT EXISTS yougile_text_updates (
+    cycle_date TEXT NOT NULL,
+    plan_version INTEGER NOT NULL,
+    tg_user_id INTEGER NOT NULL,
+    update_id INTEGER NOT NULL,
+    task_uuid TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (cycle_date, plan_version, tg_user_id, update_id)
+);
 """
 
 
@@ -474,6 +484,98 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
 ]
 
 
+_ACTION_VERSION_RE = re.compile(r":v\d+$")
+
+
+def _migrate_yougile_legacy_action_keys(conn: sqlite3.Connection) -> None:
+    """Перенести старые неверсионированные ключи survey/reminder в :vN.
+
+    До версионирования ключи опросов и напоминаний всех версий плана
+    совпадали. H11: без конфликта строка переименовывается на месте без
+    потери delivered/delivery_unknown, message_id, not_before, attempts,
+    sending/claim (owner_pid) и связи с версией. При конфликте ключей
+    безопаснее сохранить неопределённость (delivery_unknown), чем создать
+    повод для повторной отправки; delivered остаётся delivered.
+    """
+    rank = {"prepared": 1, "sending": 2, "delivery_unknown": 3,
+            "not_delivered": 4, "delivered": 5}
+    rows = conn.execute(
+        "SELECT * FROM yougile_delivery WHERE kind IN ('survey','reminder')"
+        " AND tg_user_id IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        akey = str(row["action_key"])
+        kind = str(row["kind"])
+        tid = int(row["tg_user_id"])
+        if _ACTION_VERSION_RE.search(akey) is not None:
+            continue  # уже версионированный ключ
+        suffix = f":{kind}:{tid}"
+        if not akey.endswith(suffix):
+            continue
+        max_poll = conn.execute(
+            "SELECT MAX(version) AS v FROM yougile_polls"
+            " WHERE cycle_date=? AND tg_user_id=?",
+            (row["cycle_date"], tid),
+        ).fetchone()
+        cyc = conn.execute(
+            "SELECT plan_version FROM yougile_cycles WHERE cycle_date=?",
+            (row["cycle_date"],),
+        ).fetchone()
+        ver = max(
+            int(max_poll["v"]) if max_poll is not None and max_poll["v"] is not None else 0,
+            int(cyc["plan_version"]) if cyc is not None and cyc["plan_version"] is not None else 0,
+        )
+        if ver <= 1:
+            continue
+        new_key = akey + f":v{ver}"
+        existing = conn.execute(
+            "SELECT * FROM yougile_delivery WHERE action_key=?", (new_key,)
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                "UPDATE yougile_delivery SET action_key=? WHERE action_key=?",
+                (new_key, akey),
+            )
+            continue
+        old_state = str(row["state"])
+        new_state = str(existing["state"])
+        if "delivered" in (old_state, new_state):
+            sources = [r for r, st in ((existing, new_state), (row, old_state))
+                       if st == "delivered"]
+            src = sources[0]
+            state = "delivered"
+            message_id = next((s["message_id"] for s in sources
+                               if s["message_id"] is not None), None)
+            sent_at = next((s["sent_at"] for s in sources if s["sent_at"]), None)
+        elif old_state in ("sending", "delivery_unknown") or new_state in (
+            "sending", "delivery_unknown"
+        ):
+            src = row if rank.get(old_state, 0) > rank.get(new_state, 0) else existing
+            state = "delivery_unknown"
+            message_id = existing["message_id"] if existing["message_id"] is not None else row["message_id"]
+            sent_at = existing["sent_at"] or row["sent_at"]
+        else:
+            advanced = row if rank.get(old_state, 0) > rank.get(new_state, 0) else existing
+            src = advanced
+            state = str(advanced["state"])
+            message_id = advanced["message_id"]
+            sent_at = advanced["sent_at"]
+        attempts = max(int(row["attempts"] or 0), int(existing["attempts"] or 0))
+        not_before = existing["not_before"] or row["not_before"]
+        last_error = existing["last_error"] or row["last_error"]
+        payload_hash = (src["payload_hash"] if src is not None else None) or existing["payload_hash"]
+        updated_at = existing["updated_at"] or row["updated_at"]
+        owner_pid = existing["owner_pid"] if existing["owner_pid"] is not None else row["owner_pid"]
+        conn.execute(
+            "UPDATE yougile_delivery SET state=?, attempts=?, not_before=?,"
+            " message_id=?, last_error=?, payload_hash=?, updated_at=?,"
+            " sent_at=?, owner_pid=?, tg_user_id=? WHERE action_key=?",
+            (state, attempts, not_before, message_id, last_error, payload_hash,
+             updated_at, sent_at, owner_pid, tid, new_key),
+        )
+        conn.execute("DELETE FROM yougile_delivery WHERE action_key=?", (akey,))
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     """Довести старую базу до текущей схемы. Идемпотентно, данные сохраняются.
 
@@ -493,31 +595,53 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 # безопасна (версия вопроса/ID экрана делают повтор no-op),
                 # а риск «молча потерянного действия» исключён.
                 conn.execute("UPDATE processed_callbacks SET status='pending'")
-    # Миграция старого общего source_update_id: он мог относиться к
-    # комментарию, поэтому переносим его только в comment_update_id; статус
-    # при NULL опирается на answered_at (см. _event_stale), не теряя более
-    # новые статусные события.
+    # Миграция старого общего source_update_id. В старых схемах он мог
+    # относиться либо к статусу (комментария нет), либо к комментарию.
+    # H01/H02: без комментария это достоверный статусный ID; с комментарием —
+    # комментарийный. comment_update_id без текста не храним. Время статуса:
+    # updated_at только если последним было статусное событие (или комментария
+    # нет); иначе исторически достоверный fallback answered_at.
     acols = _table_columns(conn, "yougile_answers")
     if {"source_update_id", "comment_update_id"} <= acols:
-        # ранее (86f6481) общий ID был перенесён и в статус, и в комментарий;
-        # статус при отсутствии отдельного ID снова опирается на время события
-        if "status_update_id" in acols:
+        has_status_id = "status_update_id" in acols
+        has_status_at = "status_updated_at" in acols
+        if has_status_id:
+            # старый общий ID без комментария -> отдельный статусный ID
+            conn.execute(
+                "UPDATE yougile_answers SET status_update_id=source_update_id"
+                " WHERE source_update_id IS NOT NULL AND status_update_id IS NULL"
+                " AND (comment IS NULL OR TRIM(comment)='')"
+            )
+            # копия общего ID в статусе при наличии текста комментария — не статус;
+            # без комментария общий ID достоверно статусный (H01)
             conn.execute(
                 "UPDATE yougile_answers SET status_update_id=NULL"
-                " WHERE source_update_id IS NOT NULL AND"
-                " status_update_id = source_update_id"
+                " WHERE source_update_id IS NOT NULL AND status_update_id=source_update_id"
+                " AND comment IS NOT NULL AND TRIM(comment)<>''"
             )
+            conn.execute(
+                "UPDATE yougile_answers SET comment_update_id=COALESCE("
+                "comment_update_id, source_update_id)"
+                " WHERE source_update_id IS NOT NULL"
+                " AND comment IS NOT NULL AND TRIM(comment)<>''"
+            )
+        # H02: comment_update_id без текста комментария не храним вообще:
+        # в схемах 86f общий ID копировался во все колонки, поэтому без
+        # комментария он не комментарный, а достоверный статусный (выше).
         conn.execute(
-            "UPDATE yougile_answers SET comment_update_id="
-            "COALESCE(comment_update_id, source_update_id)"
-            " WHERE source_update_id IS NOT NULL"
+            "UPDATE yougile_answers SET comment_update_id=NULL"
+            " WHERE comment IS NULL OR TRIM(comment)=''"
         )
-        if "status_updated_at" in acols:
+        if has_status_at:
             conn.execute(
                 "UPDATE yougile_answers SET status_updated_at = CASE"
-                " WHEN status_update_id IS NOT NULL THEN updated_at"
-                " WHEN source_update_id IS NOT NULL THEN answered_at"
-                " ELSE updated_at END"
+                " WHEN status_update_id IS NOT NULL AND ("
+                "   comment IS NULL OR TRIM(comment)='' OR ("
+                "     comment_update_id IS NOT NULL"
+                "     AND comment_update_id <= status_update_id"
+                "   )"
+                " ) THEN updated_at"
+                " ELSE answered_at END"
                 " WHERE status_updated_at IS NULL"
             )
     # Инвалидация унаследованного ожидания комментария без номера события и
@@ -550,6 +674,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT OR REPLACE INTO meta(key,value) VALUES('yougile_comment_epoch_migrated','1')"
         )
+    _migrate_yougile_legacy_action_keys(conn)
     # Фиксируем миграцию ДО необязательной нормализации участников: её rollback
     # не должен возвращать унаследованное опасное состояние.
     conn.commit()

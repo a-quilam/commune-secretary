@@ -19,6 +19,7 @@ from commune_secretary.yougile.errors import (
     SourceError,
     SourceTimeoutError,
     SourceUnavailableError,
+    TotalDeclarationMismatchError,
 )
 from commune_secretary.yougile.mcp_source import MCPSource
 from commune_secretary.yougile.source import RetryPolicy
@@ -1369,3 +1370,84 @@ def test_y5fix_collector_does_not_fetch_non_task_entities():
     assert requested == []  # get_task не вызывался
     assert "uuid-USER-1" not in out.tasks
     assert not out.completeness.get("tasks_incomplete")
+
+
+def test_h07_duplicate_total_in_text_rejected_even_if_structured_declares_zero():
+    t = _ToolResultTransport({
+        "content": [{"type": "text", "text": '{"items": [], "total": 1, "total": 0}'}],
+        "structuredContent": {"items": [], "total": 0},
+    })
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SchemaMismatchError):
+        s.call_tool("get_project_tree", {})
+
+
+def test_h07_duplicate_total_in_text_makes_pagination_incomplete():
+    t = _ToolResultTransport({
+        "content": [{"type": "text", "text": '{"items": [], "nextCursor": null, "totalItems": 1, "totalItems": 0}'}],
+        "structuredContent": {"items": [], "nextCursor": None, "totalItems": 0},
+    })
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.complete is False
+    assert res.items == []
+    assert any(isinstance(e, PaginationIncompleteError) for e in res.errors)
+    assert any("schema error" in str(e) for e in res.errors)
+
+
+def test_h07_nested_duplicate_keys_are_schema_error():
+    t = _ToolResultTransport({
+        "content": [{"type": "text", "text": '{"tree": {"id": 1, "id": 2}}'}],
+        "structuredContent": {"tree": {"id": 2}},
+    })
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SchemaMismatchError):
+        s.get_project_structure()
+
+
+@pytest.mark.parametrize("bad", [True, 1.0, "2"])
+def test_h07_bad_total_types_in_text_rejected(bad):
+    raw = '{"items": [], "totalItems": ' + json.dumps(bad) + '}'
+    t = _ToolResultTransport({
+        "content": [{"type": "text", "text": raw}],
+        "structuredContent": {"items": [], "totalItems": 0},
+    })
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(SchemaMismatchError):
+        s.call_tool("get_project_tree", {})
+
+
+def test_h12_total_zero_text_vs_two_structured_rejected_direct():
+    t = _ToolResultTransport({
+        "content": [{"type": "text", "text": '{"items": [], "totalItems": 0, "success": true}'}],
+        "structuredContent": {"items": [], "total": 2, "success": True},
+    })
+    s = _src(t)
+    s.initialize()
+    with pytest.raises(TotalDeclarationMismatchError):
+        s.call_tool("get_project_tree", {})
+
+
+def test_h12_total_zero_text_vs_two_structured_pagination_incomplete():
+    t = _ToolResultTransport({
+        "content": [{"type": "text", "text": '{"items": [], "nextCursor": null, "totalItems": 0, "success": true}'}],
+        "structuredContent": {"items": [], "nextCursor": None, "total": 2, "success": True},
+    })
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.complete is False
+    assert any(isinstance(e, PaginationIncompleteError) for e in res.errors)
+
+
+def test_h12_repeated_cursor_pagination_is_incomplete_not_silent():
+    t = _ToolResultTransport(_body_result({"items": [{"id": "A", "title": "X"}], "nextCursor": "same"}))
+    s = _src(t)
+    s.initialize()
+    res = s.list_open_tasks()
+    assert res.complete is False
+    assert res.errors

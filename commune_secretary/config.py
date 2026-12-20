@@ -93,6 +93,12 @@ class Settings:
     yougile_pilot_date: str = "2026-12-22"
     yougile_artifacts_dir: str = "data/yougile"
     yougile_user_map: str | None = None
+    # Постоянная еженедельная эксплуатация: цикл выбирается по календарю МСК
+    # (вторник текущей недели), а не только по yougile_pilot_date.
+    yougile_recurring: bool = False
+    # Независимые контуры: A — протокол, B — персональные опросы.
+    yougile_a_enabled: bool = True
+    yougile_b_enabled: bool = True
 
     @property
     def test_mode_enabled(self) -> bool:
@@ -161,6 +167,12 @@ class Settings:
             yougile_pilot_date=pilot_date,
             yougile_artifacts_dir=e.get("SECRETARY_YOUGILE_ARTIFACTS_DIR") or "data/yougile",
             yougile_user_map=e.get("SECRETARY_YOUGILE_USER_MAP") or None,
+            yougile_recurring=(e.get("SECRETARY_YOUGILE_RECURRING") or "").strip().lower()
+            == "yes",
+            yougile_a_enabled=(e.get("SECRETARY_YOUGILE_A_ENABLED") or "yes").strip().lower()
+            != "no",
+            yougile_b_enabled=(e.get("SECRETARY_YOUGILE_B_ENABLED") or "yes").strip().lower()
+            != "no",
         )
 
     @property

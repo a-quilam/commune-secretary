@@ -1189,7 +1189,9 @@ def test_g4r4_migration_from_999c64b_preserves_status_order(tmp_path):
     raw.close()
     conn = connect(str(db))
     a = conn.execute("SELECT status_update_id, comment_update_id FROM yougile_answers").fetchone()
-    assert a["status_update_id"] is None and a["comment_update_id"] == 4
+    # H01/H02 (отменяет прежнее прочтение общего ID как комментарного):
+    # без комментария это достоверный статусный ID; comment_update_id не пишем.
+    assert a["status_update_id"] == 4 and a["comment_update_id"] is None
     p = conn.execute(
         "SELECT comment_focus, comment_context_update_id FROM yougile_polls"
     ).fetchone()
@@ -1438,7 +1440,9 @@ def test_g4r5_migration_clears_86f_status_id_and_legacy_arm(tmp_path):
     raw.close()
     conn = connect(str(db))
     a = conn.execute("SELECT status_update_id, comment_update_id FROM yougile_answers").fetchone()
-    assert a["status_update_id"] is None and a["comment_update_id"] == 4
+    # H01/H02: без текста комментария общий ID 86f — статусный;
+    # comment_update_id без комментария не храним.
+    assert a["status_update_id"] == 4 and a["comment_update_id"] is None
     p = conn.execute(
         "SELECT comment_focus, comment_context_update_id FROM yougile_polls"
     ).fetchone()
@@ -1670,7 +1674,7 @@ def test_g4r6_migration_keeps_distinct_status_update_id(tmp_path):
     a = dict(conn.execute("SELECT * FROM yougile_answers").fetchone())
     conn.close()
     assert a["status_update_id"] == 6
-    assert a["comment_update_id"] == 4
+    assert a["comment_update_id"] is None  # H02: без текста комментария не храним
     assert a["status_updated_at"] == "2026-12-22T09:05:00+00:00"
     assert YougilePilot._event_stale(5, a, "status_update_id", msk(2026, 12, 22, 12, 3)) is True
 
@@ -1802,13 +1806,20 @@ async def test_g4r6_corrupted_plan_does_not_refreeze_over_polls(tmp_path):
 async def test_g4r6_duplicate_plan_keys_treated_as_corrupted(tmp_path):
     p, repo, *_ = make_pilot(tmp_path)
     await p.tick(msk(2026, 12, 22, 12, 0))
+    valid_plan = repo.conn.execute(
+        "SELECT plan_json FROM yougile_cycles WHERE cycle_date='2026-12-22'"
+    ).fetchone()["plan_json"]
     repo.conn.execute(
         "UPDATE yougile_cycles SET plan_json=?",
         ('{"source_complete": false, "source_complete": true, "items": []}',),
     )
     repo.conn.commit()
     assert p._plan_incomplete() is True
-    repo.conn.execute("UPDATE yougile_cycles SET plan_json=?", ('{"source_complete": true}',))
+    # после восстановления корректного плана допустима только его сводка (H06)
+    repo.conn.execute(
+        "UPDATE yougile_cycles SET plan_json=? WHERE cycle_date='2026-12-22'",
+        (valid_plan,),
+    )
     repo.conn.commit()
     assert p._plan_incomplete() is False
 
@@ -2248,6 +2259,7 @@ async def test_g4r7_delivery_v1_v2_isolated(tmp_path):
     await p.tick(msk(2026, 12, 22, 12, 0))
     with repo.tx() as c:
         c.execute("UPDATE yougile_cycles SET plan_version=2 WHERE cycle_date='2026-12-22'")
+        c.execute("UPDATE yougile_cycles SET plan_json=json_set(plan_json,'$.plan_version',2) WHERE cycle_date='2026-12-22'")
         c.execute("UPDATE yougile_polls SET state='not_delivered', message_id=NULL WHERE version=1")
         c.execute(
             "INSERT INTO yougile_polls(cycle_date,tg_user_id,version,items_json,state,created_at,updated_at)"

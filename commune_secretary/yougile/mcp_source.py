@@ -71,6 +71,15 @@ _CLI_DEFAULT_RETRY = RetryPolicy(max_attempts=3, base_delay=0.5, max_delay=8.0)
 # HTTP-транспорт (инжектируется; по умолчанию urllib stdlib — без новых зависимостей)
 
 
+def _no_duplicate_json_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
 def _wire_value_equal(a: Any, b: Any) -> bool:
     """Строгое равенство значений JSON-ответа: bool/float не равны int.
 
@@ -85,6 +94,32 @@ def _wire_value_equal(a: Any, b: Any) -> bool:
     if isinstance(a, list):
         return len(a) == len(b) and all(_wire_value_equal(x, y) for x, y in zip(a, b, strict=True))
     return bool(a == b)
+
+
+def _strict_total_declaration(obj: Any, *, label: str, logical: str) -> int | None:
+    """Вернуть согласованное целое объявление total/totalItems или ошибку схемы.
+
+    bool/float/строка и расхождение алиасов внутри одного объекта запрещены:
+    иначе ``{"totalItems":0,"total":2}`` можно было бы принять за пустой
+    полный ответ. None означает отсутствие объявления.
+    """
+    if not isinstance(obj, dict):
+        return None
+    vals: list[int] = []
+    for key in ("totalItems", "total"):
+        if key not in obj or obj.get(key) is None:
+            continue
+        value = obj.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise SchemaMismatchError(
+                f"{logical}: invalid {label}.{key} value {value!r}"[:500]
+            )
+        vals.append(value)
+    if len(set(vals)) > 1:
+        raise TotalDeclarationMismatchError(
+            f"{logical}: {label} declares conflicting total/totalItems {vals}"
+        )
+    return vals[0] if vals else None
 
 
 @dataclass
@@ -443,6 +478,10 @@ class MCPSource(BaseSource):
             raise SourceError(_clip(joined) or f"{logical}: MCP tool reported isError")
         if sc and _sc_has_error(sc):
             raise SchemaMismatchError(f"{logical}: error in structuredContent: {sc!r}"[:500])
+        sc_decl = (
+            _strict_total_declaration(sc, label="structuredContent", logical=logical)
+            if isinstance(sc, dict) else None
+        )
         if not joined:
             if not sc:
                 raise SchemaMismatchError(
@@ -459,7 +498,7 @@ class MCPSource(BaseSource):
                 return out
             return {"_raw": result, "structuredContent": sc}
         try:
-            parsed = json.loads(joined)
+            parsed = json.loads(joined, object_pairs_hook=_no_duplicate_json_keys)
         except json.JSONDecodeError:
             if not sc:
                 raise SchemaMismatchError(
@@ -473,9 +512,22 @@ class MCPSource(BaseSource):
             out["text"] = joined
             out["structuredContent"] = sc
             return out
+        except ValueError as exc:
+            raise SchemaMismatchError(
+                f"{logical}: invalid JSON text ({exc}): {_clip(joined)}"
+            ) from None
         if isinstance(parsed, dict):
             if _sc_has_error(parsed) or _sc_has_error(sc):
                 raise SchemaMismatchError(f"{logical}: error in tool response: {_clip(joined)}")
+            parsed_decl = _strict_total_declaration(
+                parsed, label="text", logical=logical
+            )
+            if (parsed_decl is not None and sc_decl is not None
+                    and parsed_decl != sc_decl):
+                raise TotalDeclarationMismatchError(
+                    f"{logical}: text total={parsed_decl} disagrees with "
+                    f"structuredContent total={sc_decl}"
+                )
             if isinstance(sc, dict):
                 structural = {
                     "items",
@@ -557,6 +609,30 @@ class MCPSource(BaseSource):
                 page_errors.append(
                     PaginationIncompleteError(
                         f"{logical}: inconsistent total declarations: {exc}"[:200],
+                        pages_read=len(raw_pages),
+                        last_cursor=str(cursor) if cursor is not None else None,
+                    )
+                )
+                break
+            except SchemaMismatchError as exc:
+                # H07/H12: дубли ключей и конфликт/некорректность объявления
+                # total делают пагинацию неполной с диагностикой. Прочие
+                # искажения формы (ошибка в structuredContent, расхождение
+                # items) остаются ошибкой схемы по прежнему контракту.
+                low = str(exc).lower()
+                total_related = isinstance(exc, TotalDeclarationMismatchError) or (
+                    "duplicate json key" in low
+                    or "invalid text.total" in low
+                    or "invalid text.totalitems" in low
+                    or "invalid structuredcontent.total" in low
+                    or "invalid structuredcontent.totalitems" in low
+                )
+                if not total_related:
+                    raise
+                complete = False
+                page_errors.append(
+                    PaginationIncompleteError(
+                        f"{logical}: schema error: {exc}"[:200],
                         pages_read=len(raw_pages),
                         last_cursor=str(cursor) if cursor is not None else None,
                     )

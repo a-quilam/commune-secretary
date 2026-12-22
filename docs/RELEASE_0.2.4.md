@@ -1,7 +1,7 @@
 # ГорСек 0.2.4 — два утверждённых формата публикаций
 
 Дата: 22.12.2026. База: 0.2.3 (`4dc4a66`).
-Финальный код выпуска: `2317301` (ветка `feat/yougile-experimental-core`; `master` и `dev/local-baseline` синхронизируются).
+Код выпуска: `e9bb14c` (ветка `feat/yougile-experimental-core`; `master` и `dev/local-baseline` синхронизируются).
 
 ## Что изменено
 

@@ -878,7 +878,7 @@ async def test_g4r3_old_text_does_not_attach_to_newer_comment_choice(tmp_path):
     # восстановленный старый текст update 104 не привязывается
     assert (
         await p.handle_text(U1, U1, "старый текст", msk(2026, 12, 22, 12, 7, 30), update_id=104)
-        is False
+        is True
     )
     row = repo.conn.execute(
         "SELECT comment FROM yougile_answers WHERE task_uuid='t2' AND tg_user_id=?", (U1,)
@@ -914,7 +914,7 @@ async def test_g4r3_cancelled_navigation_clears_comment_expectation(tmp_path):
     async def cancel_refresh(*a, **kw):
         raise asyncio.CancelledError
 
-    p._refresh_poll_screen = cancel_refresh
+    p._ui_refresh_clicked = cancel_refresh
     with pytest.raises(asyncio.CancelledError):
         await p.handle_callback(
             "n0", U1, U1, mid, f"yg:n:{tag}:0:1", msk(2026, 12, 22, 12, 7), update_id=102
@@ -929,26 +929,30 @@ async def test_g4r3_comment_arm_requires_answer_and_hold_no_delete(tmp_path):
     poll = _poll(repo, U1)
     mid = int(poll["message_id"])
     tag = p._cycle_tag()
-    # до ответа кнопка комментария не вооружает ожидание
+    # 0.2.1: комментарий разрешён до выбора статуса (черновик без ответа)
     await p.handle_callback(
         "c0", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 5), update_id=100
     )
-    assert _poll(repo, U1)["comment_focus"] is None
-    await p.handle_callback(
-        "a0", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 6), update_id=101
-    )
-    await p.handle_callback(
-        "c1", U1, U1, mid, f"yg:c:{tag}:0:1", msk(2026, 12, 22, 12, 7), update_id=102
-    )
     assert _poll(repo, U1)["comment_focus"] == 0
     p.mode = "delivery_hold"
-    before = len(api.calls)
-    # без ответа (строка удалена) hold не удаляет текст и не шлёт подсказку
-    with repo.tx() as c:
-        c.execute("DELETE FROM yougile_answers")
+    before = len([c for c in api.calls if c.method in ("sendMessage", "editMessageText")])
     ok = await p.handle_text(U1, U1, "текст в hold", msk(2026, 12, 22, 12, 8), update_id=103)
-    assert ok is False
-    assert len(api.calls) == before
+    assert ok is True
+    assert any(
+        r["comment"] == "текст в hold"
+        for r in repo.conn.execute("SELECT comment FROM yougile_task_comments")
+    )
+    # hold сохраняет комментарий без статуса и не шлёт/не редактирует сообщения
+    assert len([c for c in api.calls if c.method in ("sendMessage", "editMessageText")]) == before
+    # после выбора статуса комментарий переносится в ответ и не теряется
+    p.mode = "pilot"
+    await p.handle_callback(
+        "a0", U1, U1, mid, f"yg:s:{tag}:0:1:d", msk(2026, 12, 22, 12, 9), update_id=104
+    )
+    row = repo.conn.execute(
+        "SELECT status, comment FROM yougile_answers WHERE tg_user_id=?", (U1,)
+    ).fetchone()
+    assert row["status"] == "done" and row["comment"] == "текст в hold"
 
 
 @pytest.mark.asyncio
@@ -2035,12 +2039,12 @@ async def test_g4r7_duplicate_saved_comment_not_returned_to_controller(tmp_path)
         c.execute(
             "UPDATE update_queue SET received_at='2026-12-22T09:05:00+00:00' WHERE update_id=41"
         )
-    original_send = api.send_message
+    original_send = api.edit_message_text
 
     async def cancel_after_commit(*a, **kw):
         raise asyncio.CancelledError()
 
-    api.send_message = cancel_after_commit
+    api.edit_message_text = cancel_after_commit
     try:
         try:
             await app.handle_update(update)
@@ -2053,10 +2057,10 @@ async def test_g4r7_duplicate_saved_comment_not_returned_to_controller(tmp_path)
             (U1,),
         ).fetchone()
         assert saved is not None
-        api.send_message = original_send
+        api.edit_message_text = original_send
         await app.handle_update(update)
     finally:
-        api.send_message = original_send
+        api.edit_message_text = original_send
     assert calls == []
     n = repo.conn.execute(
         "SELECT COUNT(*) AS n FROM yougile_answers WHERE tg_user_id=? AND comment='коммент'",

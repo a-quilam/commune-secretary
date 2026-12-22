@@ -93,6 +93,8 @@ class Settings:
     yougile_pilot_date: str = "2026-12-22"
     yougile_artifacts_dir: str = "data/yougile"
     yougile_user_map: str | None = None
+    # Подтверждённая team base для ссылок на карточки YouGile (без trailing /).
+    yougile_team_base: str | None = None
     # Постоянная еженедельная эксплуатация: цикл выбирается по календарю МСК
     # (вторник текущей недели), а не только по yougile_pilot_date.
     yougile_recurring: bool = False
@@ -167,6 +169,10 @@ class Settings:
             yougile_pilot_date=pilot_date,
             yougile_artifacts_dir=e.get("SECRETARY_YOUGILE_ARTIFACTS_DIR") or "data/yougile",
             yougile_user_map=e.get("SECRETARY_YOUGILE_USER_MAP") or None,
+            yougile_team_base=(
+                e.get("SECRETARY_YOUGILE_TEAM_BASE") or e.get("YOUGILE_TEAM_BASE") or ""
+            ).strip()
+            or None,
             yougile_recurring=(e.get("SECRETARY_YOUGILE_RECURRING") or "").strip().lower()
             == "yes",
             yougile_a_enabled=(e.get("SECRETARY_YOUGILE_A_ENABLED") or "yes").strip().lower()

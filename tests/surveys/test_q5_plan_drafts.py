@@ -110,24 +110,47 @@ def test_assignment_reasons_matrix():
 
 
 def test_conflicting_sources_no_deliverable_addressee():
-    """RNDM-141-подобный случай: оба источника расходятся -> карточка целиком
-    без доставляемого плана, оба множества сохранены (Q5 §D)."""
+    """0.2.1: неизвестный нативный UUID — неполнота, а не конфликт.
+
+    Подтверждённые соисполнители стикера получают назначение независимо;
+    неизвестный UUID остаётся диагностируемой неопределённостью.
+    """
     from commune_secretary.surveys.models import AssigneeSource
 
     plan, _ = _plan([_t("u141", stickers={SA: "Борис + Тимур"}, assignee_user_ids=("yg-x",))])
-    # карта yougile отсутствует: native incomplete -> ASSIGNMENT_SOURCE_INCOMPLETE
     item = plan.items[0]
-    assert not any(a.delivery_eligible for a in item.assignments)
+    assert eligible_ids(plan) == {("u141", 111), ("u141", 222)}
+    assert item.merge_code == "PARTIAL_IDENTITY"
+    assert any(a.tg_user_id == 111 and a.delivery_eligible for a in item.assignments)
+    assert any(a.tg_user_id == 222 and a.delivery_eligible for a in item.assignments)
+    assert all(a.tg_user_id is None for a in item.assignments if a.tg_user_id is None)
     src = item.sources
     assert isinstance(src, AssigneeSource)
     assert src.sticker_names == ["Борис", "Тимур"]  # оба источника сохранены
     assert src.assigned_user_ids == ["yg-x"]
 
 
-def test_merge_code_incomplete_preserved_on_item():
+def test_partial_identity_code_preserved_on_item():
     plan, _ = _plan([_t("u141", stickers={SA: "Борис + Тимур"}, assignee_user_ids=("yg-x",))])
-    assert plan.items[0].merge_code == "ASSIGNMENT_SOURCE_INCOMPLETE"
+    assert plan.items[0].merge_code == "PARTIAL_IDENTITY"
     assert plan.items[0].selection_code == "ACTIVE_COLUMN"  # отбор по колонке не зависим
+
+
+def test_real_native_conflict_still_blocks_only_that_card():
+    """Полностью распознанный стикер + подтверждённый чужой native = конфликт."""
+    from commune_secretary.surveys.identity import IdentityResolver
+
+    planner = SurveyPlanner(
+        resolver=IdentityResolver(ROSTER, yougile_user_map={"yg-kira": 333})
+    )
+    plan, _ = planner.build_plan(
+        [_t("u-conf", stickers={SA: "Борис"}, assignee_user_ids=("yg-kira",))],
+        cycle_id="c1",
+        meeting_date="2026-12-15",
+    )
+    item = plan.items[0]
+    assert item.merge_code == "CONFLICTING_ASSIGNMENT"
+    assert not any(a.delivery_eligible for a in item.assignments)
 
 
 def test_row_key_and_grouping_by_numeric_id():
@@ -276,7 +299,8 @@ def test_actions_only_answerstate_enum():
     assert set(ANSWER_ACTIONS) == {s.value for s in AnswerState}
 
 
-def test_conflicting_assignment_item_has_selection_code():
+def test_partial_native_item_has_selection_code():
     plan, _ = _plan([_t("u141", stickers={SA: "Борис"}, assignee_user_ids=("yg-x",))])
     assert plan.items[0].selection_code == "ACTIVE_COLUMN"
-    assert plan.items[0].merge_code == "ASSIGNMENT_SOURCE_INCOMPLETE"
+    assert plan.items[0].merge_code == "PARTIAL_IDENTITY"
+    assert eligible_ids(plan) == {("u141", 111)}

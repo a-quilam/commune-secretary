@@ -120,11 +120,12 @@ async def test_n03_cancelled_navigation_converges_on_latest_focus(tmp_path, newe
         return await edit(*a, **kw)
 
     p.api.edit_message_text = interrupted
-    nav = _queue(p, _callback(p, action="n", idx=int(not newer)))
+    # 0.2.1: прежняя навигация n удалена; берём открытие карточки o
+    nav = _queue(p, _callback(p, action="o", idx=int(not newer)))
     slow = asyncio.create_task(app.handle_update(nav))
     await started.wait()
     if newer:
-        await app.handle_update(_queue(p, _callback(p, 102, "n", 1)))
+        await app.handle_update(_queue(p, _callback(p, 102, "o", 1)))
     slow.cancel()
     with pytest.raises(asyncio.CancelledError):
         await slow

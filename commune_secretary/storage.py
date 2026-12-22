@@ -348,6 +348,42 @@ CREATE TABLE IF NOT EXISTS yougile_text_updates (
     created_at TEXT NOT NULL,
     PRIMARY KEY (cycle_date, plan_version, tg_user_id, update_id)
 );
+-- Аддитивное хранение комментария до выбора статуса (0.2.1 §4).
+CREATE TABLE IF NOT EXISTS yougile_task_comments (
+    cycle_date TEXT NOT NULL,
+    plan_version INTEGER NOT NULL,
+    task_uuid TEXT NOT NULL,
+    tg_user_id INTEGER NOT NULL,
+    comment TEXT NOT NULL,
+    comment_update_id INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (cycle_date, plan_version, task_uuid, tg_user_id)
+);
+-- История замороженных версий плана: старая версия не перезаписывается.
+CREATE TABLE IF NOT EXISTS yougile_plan_versions (
+    cycle_date TEXT NOT NULL,
+    plan_version INTEGER NOT NULL,
+    plan_json TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    frozen_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (cycle_date, plan_version)
+);
+-- Экран/состояние навигации для допущенных пользователей без доставленного
+-- опроса (неудачная доставка, нулевой список) и для активного экрана-напоминания.
+CREATE TABLE IF NOT EXISTS yougile_ui_screens (
+    cycle_date TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    tg_user_id INTEGER NOT NULL,
+    message_id INTEGER,
+    view_kind TEXT NOT NULL DEFAULT 'menu',
+    view_index INTEGER NOT NULL DEFAULT 0,
+    edit_revision INTEGER NOT NULL DEFAULT 0,
+    comment_focus INTEGER,
+    comment_context_update_id INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (cycle_date, version, tg_user_id)
+);
 """
 
 
@@ -483,6 +519,9 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("yougile_polls", "send_started_at", "TEXT"),
     ("yougile_polls", "comment_focus", "INTEGER"),
     ("yougile_polls", "comment_context_update_id", "INTEGER"),
+    ("yougile_polls", "view_kind", "TEXT NOT NULL DEFAULT 'task'"),
+    ("yougile_polls", "edit_revision", "INTEGER NOT NULL DEFAULT 0"),
+    ("yougile_polls", "active_message_id", "INTEGER"),
     ("yougile_answers", "source_update_id", "INTEGER"),
     ("yougile_answers", "status_update_id", "INTEGER"),
     ("yougile_answers", "comment_update_id", "INTEGER"),

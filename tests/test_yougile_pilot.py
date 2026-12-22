@@ -185,8 +185,11 @@ async def test_t02_one_dm_per_recipient_and_shared_task(tmp_path):
     m1 = api.messages(U1, "sendMessage")
     m2 = api.messages(U2, "sendMessage")
     assert len(m1) == 1 and len(m2) == 1
-    assert "Открытые поручения: 2" in m1[0].payload["text"]
-    assert "Открытые поручения: 1" in m2[0].payload["text"]
+    assert "Поручение 1 из 2" in m1[0].payload["text"]
+    assert "Поручение 1 из 1" in m2[0].payload["text"]
+    assert m1[0].payload["parse_mode"] == "HTML"
+    assert m1[0].payload["disable_web_page_preview"] is True
+    assert "◀" not in str(m1[0].payload["reply_markup"])
     rows = repo.conn.execute("SELECT * FROM yougile_polls").fetchall()
     assert len(rows) == 2
 
@@ -213,13 +216,15 @@ async def test_t03_t04_strict_admission_no_false_targets(tmp_path):
     )
     await p.tick(msk(2026, 12, 22, 12, 0))
     plan = json.loads(p._cycle_row()["plan_json"])
-    assert plan["counters"]["eligible_recipients"] == 1
+    assert plan["counters"]["eligible_recipients"] == 2
     assert len(api.messages(U1)) >= 1
-    assert not api.messages(U2)
+    assert len(api.messages(U2)) >= 1
     assert not api.messages(U3)
     assert plan["counters"]["unrecognized"] >= 1
     assert plan["counters"]["unassigned"] >= 1
-    assert plan["counters"]["conflicts"] >= 1
+    # 0.2.1: неизвестный native UUID не конфликт для подтверждённого «Боря»;
+    # реальный конфликт проверяется отдельным тестом identity.
+    assert plan["counters"]["conflicts"] == 0
 
 
 # T03b: потеря допуска между планированием и фактической отправкой
@@ -596,11 +601,13 @@ async def test_t22_full_replay_with_restarts(tmp_path):
     # рестарт перед 18:00
     p = YougilePilot(repo, api, s, clock, source_factory=lambda: src, config=YouGileConfig())
     await p.tick(msk(2026, 12, 22, 18, 0))
+    # 0.2.1: один экран на опрос; комментарий редактирует карточку без
+    # отдельного подтверждающего сообщения; ответившей Ане напоминание не шлётся.
     polls_u1 = [
-        c for c in api.messages(U1, "sendMessage") if c.payload["text"].startswith("Открытые")
+        c for c in api.messages(U1, "sendMessage") if "Поручение" in c.payload["text"]
     ]
-    assert len(polls_u1) == 1  # Аня ответила на своё единственное
-    assert len(api.messages(U1, "sendMessage")) == 2  # опрос + подтверждение комментария
+    assert len(polls_u1) == 1
+    assert len(api.messages(U1, "sendMessage")) == 1
     assert len(api.messages(U2, "sendMessage")) == 2  # Боря: опрос + напоминание
     # рестарт перед сводкой
     p = YougilePilot(repo, api, s, clock, source_factory=lambda: src, config=YouGileConfig())
@@ -613,9 +620,8 @@ async def test_t22_full_replay_with_restarts(tmp_path):
     await p.tick(msk(2026, 12, 23, 6, 0))
     assert p._cycle_row()["protocol_state"] == "delivered"
     assert len([c for c in api.calls if c.method == "sendRichMessage"]) == 1
-    # итог: 3 внешних действия (2 опроса + 1 напоминание + 1 сводка + 1 протокол)
     sends = [c for c in api.calls if c.method in ("sendMessage", "sendRichMessage")]
-    assert len(sends) == 6  # 2 опроса + 1 напоминание + 1 сводка + 1 протокол + 1 подтверждение
+    assert len(sends) == 5  # 2 опроса + 1 напоминание + 1 сводка + 1 протокол
 
 
 def test_cycle_bounds_and_key_stability():

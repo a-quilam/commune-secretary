@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from commune_secretary.domain import MembershipState
 from commune_secretary.membership import is_admitted
 from commune_secretary.yougile.config import YouGileConfig
 from commune_secretary.yougile.links import NO_LINK_LABEL
@@ -21,7 +22,6 @@ from .identity import (
     MemberView,
     build_name_index,
     membership_state_enum,
-    merge_assignment_sources,
     normalize_name,
     split_assignees,
 )
@@ -221,14 +221,27 @@ class SurveyPlanner:
             per_uid,
         )
 
-    def _assignment_for_id(self, tg_id: int) -> Assignment:
+    def _assignment_for_id(
+        self,
+        tg_id: int,
+        *,
+        source_kind: str = "merged",
+        raw_source: str | None = None,
+        extra_unresolved: tuple[str, ...] = (),
+    ) -> Assignment:
         view = self._member_views.get(tg_id)
         admitted = is_admitted(view.as_admission_member() if view else None, self.admin_id)
         can_dm = view.can_dm if view else None
         a = Assignment(
-            source_kind="merged",
+            raw_source=raw_source,
+            source_kind=source_kind,
             identity_status="resolved",
-            identity=IdentitySet(ids=frozenset({tg_id}), present=True),
+            identity=IdentitySet(
+                ids=frozenset({tg_id}),
+                unresolved=extra_unresolved,
+                present=True,
+                complete=not extra_unresolved,
+            ),
             tg_user_id=tg_id,
             admitted=admitted,
             can_dm=can_dm,
@@ -244,63 +257,122 @@ class SurveyPlanner:
         return a
 
     def _build_assignments(self, t: Task, sources) -> tuple[list[Assignment], str]:
-        """Назначения карточки + код слияния источников (Q5 §D–E)."""
-        st_set, st_rows = self._sticker_identity(t)
-        nt_set, nt_rows = self._native_identity(t)
-        ids, code = merge_assignment_sources(st_set, nt_set)
-        assignments: list[Assignment] = []
+        """Назначения карточки + код слияния источников (0.2.1 §5).
 
-        if code in (
-            "CONFLICTING_ASSIGNMENT",
-            "ASSIGNMENT_SOURCE_INCOMPLETE",
-            "ASSIGNMENT_UNRESOLVED",
-            "UNASSIGNED",
-        ):
-            # конфликт — карточка целиком: ни один возможный адресат не
-            # попадает в доставляемый план; оба множества сохранены в sources
-            reason = "CONFLICTING_ASSIGNMENT" if code == "CONFLICTING_ASSIGNMENT" else None
+        Стикер «Ответственный» — явные соисполнители; нативные назначения
+        дополняют его, но не обязаны совпадать с каждым именем. Каждый
+        подтверждённый человек получает независимое назначение; нераспознанные
+        имена и UUID сохраняются в диагностике и не мешают остальным.
+        """
+        from .assignments import Member, resolve
+
+        members: list[Member] = []
+        for tid, view in self._member_views.items():
+            state = view.membership_state
+            admitted = bool(
+                is_admitted(view.as_admission_member(), self.admin_id)
+                and state is MembershipState.ACTIVE
+            )
+            can_dm = view.can_dm is True
+            aliases = tuple(dict.fromkeys(n for n in (view.names or ()) if n))
+            if view.display_name and view.display_name not in aliases:
+                aliases = (view.display_name, *aliases)
+            members.append(Member(tid, aliases, admitted, can_dm))
+        sticker_raw = t.stickers.get(STICKER_ASSIGNEE)
+        sticker = sticker_raw if sticker_raw and sticker_raw.strip() else None
+        native_ids = tuple(uid for uid in t.assignee_user_ids if uid)
+        user_map = {
+            str(k): int(v)
+            for k, v in self.resolver.yougile_user_map.items()
+            if isinstance(v, int) and not isinstance(v, bool)
+        }
+        res = resolve(sticker, native_ids, members, user_map)
+        code = res.code
+        source_kind = "sticker" if sticker else "native"
+        if code == "CONFLICTING_ASSIGNMENT":
+            unresolved = tuple(
+                sorted(
+                    {
+                        *(f"yougile:{uid}" for uid in res.unmapped_native),
+                        *res.unresolved_names,
+                    }
+                )
+            )
             a = Assignment(
-                raw_source=t.stickers.get(STICKER_ASSIGNEE),
+                raw_source=sticker_raw,
                 source_kind="merged",
-                identity_status=("conflict" if code == "CONFLICTING_ASSIGNMENT" else "unresolved"),
+                identity_status="conflict",
                 identity=IdentitySet(
                     ids=frozenset(),
-                    unresolved=tuple(sorted(set(st_set.unresolved) | set(nt_set.unresolved))),
-                    present=st_set.present or nt_set.present,
-                    complete=st_set.complete and nt_set.complete,
+                    unresolved=unresolved,
+                    present=True,
+                    complete=False,
                 ),
                 admitted=None,
                 can_dm=None,
-                excluded_reason=reason,
+                excluded_reason="CONFLICTING_ASSIGNMENT",
             )
-            assignments.append(a)
-            return assignments, code
+            return [a], code
 
-        # доказанные id + несопоставленные имена (PARTIAL_IDENTITY и т.п.)
-        for tg_id in sorted(ids):
-            assignments.append(self._assignment_for_id(tg_id))
-        for name, status in st_rows:
-            if status in ("unresolved", "ambiguous"):
-                assignments.append(
-                    Assignment(
-                        raw_source=name,
-                        source_kind="sticker",
-                        identity_status=status,
-                        identity=IdentitySet(unresolved=(name,), present=True),
-                        excluded_reason=("AMBIGUOUS" if status == "ambiguous" else "UNRESOLVED"),
-                    )
+        assignments: list[Assignment] = []
+        extra = tuple(res.unresolved_names) + tuple(
+            f"yougile:{uid}" for uid in res.unmapped_native
+        )
+        for tg_id in res.confirmed:
+            assignments.append(
+                self._assignment_for_id(
+                    tg_id,
+                    source_kind=source_kind,
+                    raw_source=sticker_raw if sticker else None,
+                    extra_unresolved=extra,
                 )
-        for uid, status in nt_rows:
-            if status == "unmapped":
+            )
+        for name in res.unresolved_names:
+            assignments.append(
+                Assignment(
+                    raw_source=name,
+                    source_kind="sticker",
+                    identity_status="unresolved",
+                    identity=IdentitySet(unresolved=(name,), present=True, complete=False),
+                    excluded_reason="UNRESOLVED",
+                )
+            )
+        # Нативные UUID вне подтверждённого множества стикера не получают
+        # поручение (могут соответствовать нераспознанному имени), но остаются
+        # диагностируемой неполнотой, а не конфликтом.
+        if not sticker:
+            for uid in res.unmapped_native:
                 assignments.append(
                     Assignment(
                         raw_source=f"yougile:{uid}",
                         source_kind="native",
                         identity_status="unresolved",
-                        identity=IdentitySet(unresolved=(f"yougile:{uid}",), present=True),
+                        identity=IdentitySet(
+                            unresolved=(f"yougile:{uid}",), present=True, complete=False
+                        ),
                         excluded_reason="UNRESOLVED",
                     )
                 )
+        elif res.unmapped_native and res.confirmed:
+            # уже учтены в extra_unresolved у подтверждённых назначений;
+            # отдельного назначения-получателя нет
+            pass
+        if not assignments and code in ("UNRESOLVED", "UNASSIGNED"):
+            assignments.append(
+                Assignment(
+                    raw_source=sticker_raw,
+                    source_kind="merged",
+                    identity_status="unresolved",
+                    identity=IdentitySet(
+                        unresolved=tuple(sorted({*res.unresolved_names, *res.unmapped_native})),
+                        present=bool(sticker or native_ids or t.raw is not None),
+                        complete=code == "UNASSIGNED",
+                    ),
+                    admitted=None,
+                    can_dm=None,
+                    excluded_reason=None if code == "UNASSIGNED" else "UNRESOLVED",
+                )
+            )
         return assignments, code
 
     # ==== План (Q5 §E) ====

@@ -890,10 +890,25 @@ class App:
             # состояние контроллер уже записал сам (set_ui_state); повторно
             # не перетираем: передаём фактическое состояние для фиксации ID
             state = self.repo.get_ui_state(user_id).get("screen") if user_id else None
-            # активные вопросы: показываем опрос; предпочтительно edit
-            # прежнего UI-сообщения, при невозможности — новое сообщение,
-            # и новый ID сохраняется (state уже записан контроллером)
-            await self._send_screen(chat_id, screen, user_id, state=state, edit_message_id=prev_mid)
+            now_msk = event_at or self.clock.now()
+            pilot_start = bool(
+                self.yougile is not None
+                and user_id is not None
+                and self.yougile.start_screen_enabled(int(user_id), now=now_msk)
+            )
+            if pilot_start:
+                # Контур B — единственный источник истины меню для допущенного
+                # участника; legacy-экран «Твоих вопросов нет» не показываем.
+                await self.yougile.show_start(
+                    int(user_id),
+                    now_msk,
+                    update_id=update_id,
+                )
+            else:
+                # активные вопросы: показываем опрос; предпочтительно edit
+                # прежнего UI-сообщения, при невозможности — новое сообщение,
+                # и новый ID сохраняется (state уже записан контроллером)
+                await self._send_screen(chat_id, screen, user_id, state=state, edit_message_id=prev_mid)
             # служебное сообщение пользователя (/start) удалено ПОСЛЕ успешной
             # обработки (private only, «единственное сообщение в личке»)
             if user_msg_id is not None:
@@ -984,6 +999,35 @@ class App:
                     self.repo.release_callback(cq_id)
                 await self._answer(cq_id, "Ошибка, попробуйте ещё раз")
                 # update не должен стать done: очередь повторит его после рестарта
+                raise
+            self.repo.finish_callback(cq_id)
+            return
+        if (
+            self.yougile is not None
+            and user_id is not None
+            and (
+                data == "hp"
+                or data == "mn"
+                or (data.startswith("qs") and (len(data) == 2 or data[2:].isdigit()))
+            )
+            and self.yougile.start_screen_enabled(
+                int(user_id), now=event_at or self.clock.now()
+            )
+        ):
+            # прежние кнопки «Мои вопросы»/«Главное»/«Как это работает» ведут
+            # в новый единый список активного плана, а не в legacy-модель
+            try:
+                await self._answer(cq_id, None)
+                await self.yougile.show_start(
+                    int(user_id),
+                    event_at or self.clock.now(),
+                    update_id=update_id,
+                    view_kind="help" if data == "hp" else "list" if data.startswith("qs") else "menu",
+                )
+            except Exception:
+                log.exception("сбой перехода legacy-кнопки в UI пилота")
+                with contextlib.suppress(Exception):
+                    self.repo.release_callback(cq_id)
                 raise
             self.repo.finish_callback(cq_id)
             return

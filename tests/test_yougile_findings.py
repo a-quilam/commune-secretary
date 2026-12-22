@@ -312,7 +312,8 @@ async def test_r09_missing_public_id_allows_both_polls_and_summary(tmp_path):
     p, *_ = make_pilot(tmp_path, source=src)
     await p.tick(NOON)
     assert p._delivery_states() == {U1: "delivered", U2: "delivered"}
-    assert "YouGile: t1" in p.api.last(U1, "sendMessage").payload["text"]
+    assert "Задача t1" in p.api.last(U1, "sendMessage").payload["text"]
+    assert "YouGile:" not in p.api.last(U1, "sendMessage").payload["text"]
     await p.tick(DEADLINE)
     assert {r["task_uuid"] for r in json.loads(p._cycle_row()["summary_snapshot"])["rows"]} == {
         "t1",
@@ -370,11 +371,12 @@ async def _comment_update(tmp_path):
 async def test_r12_replay_owns_committed_comment_after_cancel_version_change_and_restart(tmp_path):
     app, update = await _comment_update(tmp_path)
     p = app.yougile
-    send = p.api.send_message
-    p.api.send_message = AsyncMock(side_effect=asyncio.CancelledError)
+    # 0.2.1: подтверждение — edit той же карточки, а не новое сообщение
+    send = p.api.edit_message_text
+    p.api.edit_message_text = AsyncMock(side_effect=asyncio.CancelledError)
     with pytest.raises(asyncio.CancelledError):
         await app.handle_update(update)
-    p.api.send_message = send
+    p.api.edit_message_text = send
     assert _answer(p)["comment_update_id"] == 12
     _prepare_v2(p)
     p.clock.set(msk(2026, 12, 22, 13, 0))
@@ -406,7 +408,7 @@ async def test_r13_failed_queue_ack_can_retry_without_restart_or_duplicate_effec
     assert await app._retry_pending_updates_once() == 1
     assert repo.get_update_row(12)["status"] == "done"
     app.controller.handle_text.assert_not_awaited()
-    assert len(p.api.messages(U1, "sendMessage")) == 2  # опрос и одно подтверждение
+    assert len(p.api.messages(U1, "sendMessage")) == 1  # один экран опроса, без лишних сообщений
     await p._freeze_summary(DEADLINE)
     assert "комментарий" in p._cycle_row()["summary_snapshot"]
 

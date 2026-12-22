@@ -213,16 +213,18 @@ def _protocol_data(doc, team_base=None):
         # Only the approved team base + public ID produces a clickable URL.
         return title_link(r._card_label(q.card), task_url(team_base, pid), pid)
 
-    def question_blocks(q):
-        q_blocks: list[dict] = [para(linked(q))]
+    def question_units(q):
+        title_block = para(linked(q))
+        qualifiers: list[dict] = []
         if q.membership is Membership.AGENDA_ONLY:
-            q_blocks.append(para(r.AGENDA_SUBSECTION_TITLE))
+            qualifiers.append(para(r.AGENDA_SUBSECTION_TITLE))
         if q.origin is QuestionOrigin.UNKNOWN:
-            q_blocks.append(para("Категория вопроса не подтверждена."))
+            qualifiers.append(para("Категория вопроса не подтверждена."))
         if q.membership is Membership.UNCERTAIN:
-            q_blocks.append(para("Принадлежность вопроса не подтверждена."))
-        historical = []
-        visible = []
+            qualifiers.append(para("Принадлежность вопроса не подтверждена."))
+        base_ctx = [title_block, *qualifiers]
+        out: list[dict] = [{"blocks": base_ctx}]
+        outcome_unit = None
         decision_lines = list(r._decision_lines(q))
         outcome_idx = next(
             (i for i, line in enumerate(decision_lines) if line.startswith("Итог в YouGile: ")),
@@ -235,19 +237,34 @@ def _protocol_data(doc, team_base=None):
                 ("Решение не зафиксировано", "Не удалось установить запись решения")
             ):
                 outcome += " · " + decision_lines.pop()
-            visible.append(para(outcome))
+            outcome_unit = {"blocks": [para(outcome)], "repeat": base_ctx}
         for line in decision_lines:
             if line.startswith("Предыдущая запись") and ": " in line:
                 label, txt = line.split(": ", 1)
-                historical.append(details(label, [quote(txt)]))
+                out.append(
+                    {
+                        "blocks": [details(label, [quote(txt)])],
+                        "repeat": base_ctx,
+                        "continue_repeat": base_ctx,
+                    }
+                )
             elif line.startswith(("Решение: ", "Запись в карточке (датировка не подтверждена): ")):
                 label, txt = line.split(": ", 1)
-                visible += [para(label + ":"), quote(txt)]
+                label_para = para(label + ":")
+                out.append(
+                    {
+                        "blocks": [label_para, quote(txt)],
+                        "repeat": base_ctx,
+                        "continue_repeat": [*base_ctx, label_para],
+                    }
+                )
             else:
-                visible.append(para(line.removeprefix("Итог в YouGile: ")))
-        q_blocks.extend(visible)
-        q_blocks.extend(historical)
-        return q_blocks
+                out.append(
+                    {"blocks": [para(line.removeprefix("Итог в YouGile: "))], "repeat": base_ctx}
+                )
+        if outcome_unit is not None:
+            out.insert(1, outcome_unit)
+        return out
 
     sections = r.questions_by_section(m)
     rendered_ids: set[int] = set()
@@ -285,20 +302,9 @@ def _protocol_data(doc, team_base=None):
                         "section": sec_title,
                     }
                 )
-            q_blocks = question_blocks(q)
-            continuation = [
-                b
-                for b in q_blocks
-                if isinstance(b, dict) and b.get("type") not in ("blockquote", "details")
-            ]
-            units.append(
-                {
-                    "blocks": q_blocks,
-                    "section": sec_title,
-                    "repeat": q_blocks[0],
-                    "continue_repeat": continuation,
-                }
-            )
+            for qu in question_units(q):
+                qu["section"] = sec_title
+                units.append(qu)
             rendered_ids.add(id(q))
             prev_kind = kind
 
@@ -310,20 +316,9 @@ def _protocol_data(doc, team_base=None):
             {"blocks": [para(bold("Вопросы вне подтверждённых разделов"))], "section": None}
         )
         for q in remaining:
-            q_blocks = question_blocks(q)
-            continuation = [
-                b
-                for b in q_blocks
-                if isinstance(b, dict) and b.get("type") not in ("blockquote", "details")
-            ]
-            units.append(
-                {
-                    "blocks": q_blocks,
-                    "section": None,
-                    "repeat": q_blocks[0],
-                    "continue_repeat": continuation,
-                }
-            )
+            for qu in question_units(q):
+                qu["section"] = None
+                units.append(qu)
 
     footer: list[dict] = []
     raw_footer = r._completeness_footer(m)

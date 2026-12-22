@@ -20,6 +20,18 @@ ALLOWED_YOUGILE_HOSTS = frozenset({"yougile.com", "ru.yougile.com", "rf.yougile.
 TEAM_PATH_RE = re.compile(r"/team/[A-Za-z0-9_-]+/?")
 # публичный ID карточки, например RNDM-123 (fullmatch)
 PUBLIC_ID_RE = re.compile(r"(?=.*[A-Z])[A-Z0-9][A-Z0-9_-]*-[0-9]+")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_TECH_PID_RE = re.compile(r"^(?:tg|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
+
+
+def valid_public_id(value: str | None) -> bool:
+    s = str(value or "").strip()
+    return bool(
+        PUBLIC_ID_RE.fullmatch(s) and not _UUID_RE.fullmatch(s) and not _TECH_PID_RE.fullmatch(s)
+    )
+
 
 # происхождение team base (ТЗ §A): подтверждённая ссылка владельца /
 # подтверждение через UI / непроверенное значение по умолчанию
@@ -59,7 +71,7 @@ def verified_team_base(example_url: str | None, expected_id: str | None) -> str 
     if not example_url or not expected_id:
         return None
     expected_id = str(expected_id)
-    if not PUBLIC_ID_RE.fullmatch(expected_id):
+    if not valid_public_id(expected_id):
         return None
     try:
         parts = urlsplit(example_url)
@@ -84,7 +96,7 @@ def task_url(team_base: str | None, public_id: str | None) -> str | None:
     if not team_base or not public_id:
         return None
     public_id = str(public_id)
-    if not PUBLIC_ID_RE.fullmatch(public_id):
+    if not valid_public_id(public_id):
         return None
     try:
         parts = urlsplit(team_base)

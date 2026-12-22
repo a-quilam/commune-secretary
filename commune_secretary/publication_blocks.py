@@ -33,9 +33,25 @@ def title_link(title, url, public_id=None, *, strong=True):
     """Only a validated YouGile card URL; never display raw technical IDs."""
     import re
 
-    raw_pid = str(public_id) if public_id is not None else ""
+    uuid_re = re.compile(
+        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+    tech_re = re.compile(r"^(?:tg|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
+
+    def clean(value):
+        s = str(value or "").strip()
+        if (
+            uuid_re.fullmatch(s)
+            or tech_re.fullmatch(s)
+            or re.fullmatch(r"\d{5,}", s)
+            or s.startswith(("yougile:", "yougile_user:"))
+        ):
+            return ""
+        return s
+
+    raw_pid = clean(public_id)
     valid_pid = raw_pid if re.fullmatch(r"(?=.*[A-Z])[A-Z0-9][A-Z0-9_-]*-[0-9]+", raw_pid) else None
-    title = str(title or valid_pid or "Карточка недоступна")
+    title = clean(title) or valid_pid or "Карточка недоступна"
     ok = False
     try:
         u = urlsplit(url or "")
@@ -48,7 +64,8 @@ def title_link(title, url, public_id=None, *, strong=True):
             and not u.query
             and re.fullmatch(r"/team/[A-Za-z0-9_-]+/?", u.path)
             and re.fullmatch(r"(?=.*[A-Z])[A-Z0-9][A-Z0-9_-]*-[0-9]+", u.fragment)
-            and (not valid_pid or u.fragment == valid_pid)
+            and valid_pid is not None
+            and u.fragment == valid_pid
         )
     except (ValueError, TypeError):
         pass

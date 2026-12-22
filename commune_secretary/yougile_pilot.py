@@ -4217,6 +4217,14 @@ class YougilePilot:
             survey_states[
                 (int(r["tg_user_id"]), _poll_version_from_action_key(str(r["action_key"])))
             ] = str(r["state"])
+        answered_pairs: set[tuple[int, str]] = set()
+        for r in self.repo.conn.execute(
+            "SELECT tg_user_id, task_uuid, status, comment FROM yougile_answers"
+            " WHERE cycle_date=? AND plan_version=?",
+            (self.cycle_date_str(), ver),
+        ).fetchall():
+            if str(r["status"] or "").strip() or str(r["comment"] or "").strip():
+                answered_pairs.add((int(r["tg_user_id"]), str(r["task_uuid"])))
         delivered_pairs: set[tuple[int, str]] = set()
         active_poll: dict[int, str] = {}
         for r in polls:
@@ -4251,6 +4259,12 @@ class YougilePilot:
             for item in rec.get("items") or []:
                 uuid = str(item.get("task_uuid"))
                 if (tid, uuid) in delivered_pairs:
+                    out[(tid, uuid)] = "delivered"
+                    continue
+                # The updated screen may have been delivered later through
+                # the UI even after survey_update failed; a recorded answer
+                # for this pair on a delivered poll surface is that proof.
+                if (tid, uuid) in answered_pairs and active_poll.get(tid) == "delivered":
                     out[(tid, uuid)] = "delivered"
                     continue
                 upd = update_states.get((tid, ver))

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html as html_mod
 import json
+import re
 from dataclasses import dataclass
 
 from ..yougile.links import NO_LINK_LABEL
@@ -90,27 +91,62 @@ def _format_date_human(meeting_date: str | None) -> str:
 UNAVAILABLE_CARD_LABEL = "Карточка недоступна (идентификатор источника скрыт)"
 
 
-def _card_label(card) -> str:
-    """Человекочитаемая метка карточки: название → публичный ID → пометка.
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_TECH_LABEL_RE = re.compile(r"^(?:tg|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
 
-    ТЗ §7.1: UUID не выводится в пользовательском тексте. Если у карточки нет
-    ни названия, ни публичного ID (тело карточки недоступно источником), вместо
-    UUID — явная пометка; сам UUID остаётся в модели и диагностике.
-    """
-    return card.title or card.public_id or UNAVAILABLE_CARD_LABEL
+
+def _public_label(value) -> str:
+    """Drop UUIDs/technical IDs/raw numeric identifiers from public labels."""
+    s = str(value or "").strip()
+    if (
+        _UUID_RE.fullmatch(s)
+        or _TECH_LABEL_RE.fullmatch(s)
+        or re.fullmatch(r"\d{5,}", s)
+        or s.startswith(("yougile:", "yougile_user:"))
+    ):
+        return ""
+    return s
+
+
+def _card_label(card) -> str:
+    """Человекочитаемая метка карточки: название → публичный ID → пометка."""
+    return _public_label(card.title) or _public_label(card.public_id) or UNAVAILABLE_CARD_LABEL
+
+
+def _safe_card_url(card, pid: str) -> str | None:
+    if not pid or not card.url:
+        return None
+    from urllib.parse import urlsplit
+
+    try:
+        u = urlsplit(str(card.url))
+    except (TypeError, ValueError):
+        return None
+    if (
+        u.scheme == "https"
+        and u.hostname in {"yougile.com", "ru.yougile.com", "rf.yougile.com"}
+        and not u.username
+        and not u.password
+        and u.port is None
+        and not u.query
+        and re.fullmatch(r"/team/[A-Za-z0-9_-]+/?", u.path)
+        and u.fragment == pid
+    ):
+        return str(card.url)
+    return None
 
 
 def _link_or_id(card) -> str:
-    """Ссылка на карточку либо идентификатор с нейтральной подписью (ТЗ §21.3, Q3 §A).
-
-    Фиктивные ссылки не генерируются: без подтверждённой team base — публичный
-    ID и «Ссылка не подтверждена» (ТЗ Q3 §A).
-    """
-    if card.url:
-        return card.url
-    if not card.public_id:
+    """Ссылка на карточку либо идентификатор с нейтральной подписью."""
+    pid = _public_label(card.public_id)
+    url = _safe_card_url(card, pid)
+    if url:
+        return url
+    if not pid:
         return UNAVAILABLE_CARD_LABEL
-    return f"{card.public_id} — {NO_LINK_LABEL}"
+    return f"{pid} — {NO_LINK_LABEL}"
 
 
 def questions_by_section(model: MeetingModel) -> dict[Section, list]:
@@ -270,7 +306,7 @@ def render_strict_text(doc: ProtocolDoc) -> str:
         for q in main_qs:
             out.append("")
             out.append(_card_label(q.card))
-            pid = q.card.public_id
+            pid = _public_label(q.card.public_id)
             if pid:
                 out.append(f"[{pid}] {_link_or_id(q.card)}")
             for line in _decision_lines(q):
@@ -346,10 +382,11 @@ def render_markdown(doc: ProtocolDoc) -> str:
         main_qs, agenda_qs = _split_agenda(qs)
         for q in main_qs:
             out.append(f"### {_card_label(q.card)}")
-            pid = q.card.public_id
+            pid = _public_label(q.card.public_id)
             if pid:
-                if q.card.url:
-                    out.append(f"[{pid}]({q.card.url})")
+                url = _safe_card_url(q.card, pid)
+                if url:
+                    out.append(f"[{pid}]({url})")
                 else:
                     out.append(f"`{pid}` — {NO_LINK_LABEL}")
             for line in _decision_lines(q):
@@ -526,13 +563,18 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
             continue
         main_qs, agenda_qs = _split_agenda(qs)
         for q in main_qs:
+            if q.origin is QuestionOrigin.UNKNOWN:
+                block("paragraph", text="Категория не подтверждена:")
+            if q.membership is Membership.UNCERTAIN:
+                block("paragraph", text="Не удалось подтвердить принадлежность:")
             block("heading", text=_card_label(q.card), size=3)
-            pid = q.card.public_id
+            pid = _public_label(q.card.public_id)
             if pid:
-                if q.card.url:
+                url = _safe_card_url(q.card, pid)
+                if url:
                     block(
                         "paragraph",
-                        text=[{"type": "url", "text": pid, "url": q.card.url}],
+                        text=[{"type": "url", "text": pid, "url": url}],
                     )
                 else:
                     block("paragraph", text=f"{pid} — {NO_LINK_LABEL}")
@@ -542,6 +584,10 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
         if agenda_qs:
             block("paragraph", text=[{"type": "bold", "text": AGENDA_SUBSECTION_TITLE}])
             for q in agenda_qs:
+                if q.origin is QuestionOrigin.UNKNOWN:
+                    block("paragraph", text="Категория не подтверждена:")
+                if q.membership is Membership.UNCERTAIN:
+                    block("paragraph", text="Не удалось подтвердить принадлежность:")
                 block("paragraph", text=_compact_line(q))
                 for line in _decision_lines(q):
                     block("paragraph", text=line)

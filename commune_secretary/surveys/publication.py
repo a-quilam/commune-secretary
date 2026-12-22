@@ -175,7 +175,11 @@ def build_snapshot(
         # out of the public message.
         raw_pid = item.get("public_id")
         public_id = (
-            str(raw_pid) if raw_pid is not None and PUBLIC_ID_RE.fullmatch(str(raw_pid)) else None
+            str(raw_pid)
+            if raw_pid is not None
+            and PUBLIC_ID_RE.fullmatch(str(raw_pid))
+            and not _is_technical(raw_pid)
+            else None
         )
         url = task_url(team_base, public_id) if links_verified and public_id else None
         raw_title = str(item.get("title") or "")

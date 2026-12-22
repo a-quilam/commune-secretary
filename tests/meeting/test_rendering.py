@@ -41,7 +41,7 @@ def _build(tasks_extra=None, events_extra=None, page=PAGE):
             description="15.12 Решение текущего собрания",
             column_id=COL_NEW_QUESTIONS,
             created_at=ts("2026-12-16T00:21:00+03:00"),
-            url="https://yougile.com/RNDM-100",
+            url="https://yougile.com/team/example-team/#RNDM-100",
         ),
     }
     events = [
@@ -92,7 +92,7 @@ def test_solution_next_to_question_no_invented():
     text = render_strict_text(out.doc)
     assert "Новый вопрос" in text
     assert "Решение текущего собрания" in text
-    assert "https://yougile.com/RNDM-100" in text
+    assert "https://yougile.com/team/example-team/#RNDM-100" in text
 
 
 def test_no_link_no_invented_url():

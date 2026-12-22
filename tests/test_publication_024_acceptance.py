@@ -1187,8 +1187,244 @@ def test_024_review3_fallback_literal_and_no_uncertain_duplicates():
     assert text.count("A & B") == 1
     assert "&amp;" not in text
     assert text.count("Запись & решение") == 1
-    assert (
-        text.count("Категория не подтверждена")
-        + text.count("Не удалось подтвердить принадлежность")
-        <= 1
+    assert "Категория не подтверждена" in text
+    assert "Не удалось подтвердить принадлежность" in text
+
+
+def test_024_review4_candidate_continuation_not_labeled_confirmed():
+    from commune_secretary.meeting.compact_publication import build_compact_rich_parts
+    from commune_secretary.meeting.models import (
+        Decision,
+        DecisionKind,
+        Disposition,
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
     )
+
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-15",
+        header=MeetingHeader(meeting_date="2026-12-15"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(task_uuid="a", public_id="DEMO-1", title="Карточка"),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.NEW,
+                membership=Membership.CONFIRMED,
+                disposition=Disposition.IN_PROGRESS,
+                decision_kind=DecisionKind.CONFIRMED_CURRENT,
+                decisions=[
+                    Decision(
+                        text="Принято",
+                        source_type="description",
+                        belongs_to="current",
+                        recorded_date="15.12",
+                        kind=DecisionKind.CONFIRMED_CURRENT,
+                    ),
+                    Decision(
+                        text="А" * 39000 + "\nНеутверждено",
+                        source_type="description",
+                        belongs_to="current",
+                        kind=DecisionKind.CANDIDATE_CURRENT,
+                    ),
+                ],
+            )
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-15"),
+    )
+    parts = build_compact_rich_parts(ProtocolDoc(meeting=m, generated_from_version="test"))
+    assert len(parts) >= 2 and all(valid_message(p) for p in parts)
+    with_candidate = [visible_text(p) for p in parts if "Неутверждено" in visible_text(p)]
+    assert with_candidate
+    # Continuation carrying the candidate quote must identify it as candidate
+    # and must not repeat the unrelated confirmed label.
+    last = with_candidate[-1]
+    assert "Запись в карточке (датировка не подтверждена)" in last
+    assert "Решение:" not in last
+
+
+def test_024_review4_table_header_with_paragraph_under_last_item():
+    from types import SimpleNamespace
+
+    from commune_secretary.meeting.compact_publication import _duty_blocks
+    from commune_secretary.publication_blocks import visible_text
+    from commune_secretary.publication_delivery import pack_units, valid_message
+
+    lines = [f"- [ ] Пункт {i}" for i in range(242)]
+    lines.append("- [ ] Пункт 242")
+    blocks = [SimpleNamespace(kind="checklist", text=t) for t in lines]
+    # Associated paragraph under the last checklist item.
+    blocks.append(SimpleNamespace(kind="paragraph", text="Связанный абзац"))
+    blocks.append(SimpleNamespace(kind="paragraph", text="**Теремок:**"))
+    blocks.append(
+        SimpleNamespace(
+            kind="table",
+            text="| ROOM | NAME |\n| --- | --- |\n| A | B |\n| C | D |",
+        )
+    )
+    duties = _duty_blocks(blocks)
+    units = [{"blocks": [d], "section": None} for d in duties]
+    msgs = pack_units(
+        [{"type": "heading", "text": "Собрание", "size": 1}],
+        units,
+        None,
+        continuation_factory=lambda tag: [{"type": "heading", "text": "Прод " + tag, "size": 1}],
+    )
+    assert all(valid_message(m) for m in msgs)
+    text = "\n".join(visible_text(m) for m in msgs)
+    assert "ROOM" in text and "NAME" in text
+    assert "A | B" in text and "C | D" in text
+
+
+@pytest.mark.asyncio
+async def test_024_review4_answer_after_failed_update_proves_pair_delivery(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    u = 5103
+    item1 = {"task_uuid": "t1", "public_id": "T-1", "title": "T1"}
+    item2 = {"task_uuid": "t2", "public_id": "T-2", "title": "T2"}
+    with repo.tx() as c:
+        c.execute(
+            "INSERT INTO yougile_polls(cycle_date,tg_user_id,version,items_json,state,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (p.cycle_date_str(), u, 1, json.dumps([item1]), "delivered", "x", "x"),
+        )
+        c.execute(
+            "INSERT INTO yougile_polls(cycle_date,tg_user_id,version,items_json,state,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (p.cycle_date_str(), u, 2, json.dumps([item1, item2]), "delivered", "x", "x"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO yougile_answers(cycle_date,plan_version,tg_user_id,task_uuid,status,"
+            "comment,answered_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (p.cycle_date_str(), 2, u, "t1", "done", None, "x", "x"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO yougile_answers(cycle_date,plan_version,tg_user_id,task_uuid,status,"
+            "comment,answered_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (p.cycle_date_str(), 2, u, "t2", "done", None, "x", "x"),
+        )
+        c.execute(
+            "INSERT INTO yougile_delivery(action_key,cycle_date,kind,tg_user_id,state,created_at,updated_at)"
+            " VALUES(?,?, 'survey_update',?,'not_delivered','x','x')",
+            (f"yougile:{p.cycle_date_str()}:survey_update:{u}:v2", p.cycle_date_str(), u),
+        )
+        c.execute(
+            "INSERT INTO yougile_delivery(action_key,cycle_date,kind,tg_user_id,state,created_at,updated_at)"
+            " VALUES(?,?, 'survey',?,'delivered','x','x')",
+            (f"yougile:{p.cycle_date_str()}:survey:{u}", p.cycle_date_str(), u),
+        )
+    plan = {
+        "plan_version": 2,
+        "ready_recipients": [
+            {"tg_user_id": u, "items": [{"task_uuid": "t1"}, {"task_uuid": "t2"}]}
+        ],
+    }
+    states = p._pair_delivery_states(2, plan)
+    assert states[(u, "t1")] == "delivered"
+    assert states[(u, "t2")] == "delivered"
+
+
+def test_024_review4_technical_ids_in_protocol_outputs():
+    from commune_secretary.meeting.models import (
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+    from commune_secretary.meeting.rendering import (
+        _card_label,
+        _link_or_id,
+        build_rich_message,
+        render_strict_text,
+    )
+    from commune_secretary.yougile.links import task_url
+
+    uuid_pid = "ABCD1234-1234-4234-8234-123456789012"
+    assert task_url("https://ru.yougile.com/team/demo/", uuid_pid) is None
+    assert task_url("https://ru.yougile.com/team/demo/", "tg:123456789") is None
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-22",
+        header=MeetingHeader(meeting_date="2026-12-22"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(task_uuid="a", public_id=uuid_pid, title=""),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.NEW,
+                membership=Membership.CONFIRMED,
+            )
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-22"),
+    )
+    assert _card_label(m.questions[0].card) == "Карточка недоступна (идентификатор источника скрыт)"
+    assert uuid_pid not in _link_or_id(m.questions[0].card)
+    doc = ProtocolDoc(meeting=m, generated_from_version="test")
+    blob = json.dumps(
+        build_rich_message(doc).rich_message, ensure_ascii=False
+    ) + render_strict_text(doc)
+    assert uuid_pid not in blob
+    assert "Карточка недоступна" in blob
+
+
+def test_024_review4_fallback_sectioned_uncertain_warns_once():
+    from commune_secretary.meeting.models import (
+        Decision,
+        DecisionKind,
+        Disposition,
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+    from commune_secretary.meeting.rendering import build_rich_message
+
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-22",
+        header=MeetingHeader(meeting_date="2026-12-22"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(task_uuid="a", public_id="DEMO-1", title="Спорная"),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.NEW,
+                membership=Membership.UNCERTAIN,
+                decision_kind=DecisionKind.CANDIDATE_CURRENT,
+                disposition=Disposition.IN_PROGRESS,
+                decisions=[
+                    Decision(
+                        text="Запись",
+                        source_type="description",
+                        belongs_to="current",
+                        kind=DecisionKind.CANDIDATE_CURRENT,
+                    )
+                ],
+            )
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-22"),
+    )
+    text = visible_text(
+        build_rich_message(ProtocolDoc(meeting=m, generated_from_version="t")).rich_message
+    )
+    assert text.count("Спорная") == 1
+    assert text.count("Запись в карточке (датировка не подтверждена)") == 1
+    assert "Не удалось подтвердить принадлежность" in text

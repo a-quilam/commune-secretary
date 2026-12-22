@@ -573,6 +573,10 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("yougile_answers", "status_updated_at", "TEXT"),
     ("yougile_delivery", "owner_pid", "INTEGER"),
     ("yougile_delivery", "claimed_key", "TEXT"),
+    ("yougile_whois_requests", "reopen_round", "INTEGER NOT NULL DEFAULT 0"),
+    ("yougile_whois_requests", "resolution_added_alias", "TEXT"),
+    ("yougile_whois_requests", "revoked_norm", "TEXT NOT NULL DEFAULT ''"),
+    ("yougile_whois_requests", "revoked_uid", "INTEGER"),
 ]
 
 

@@ -180,7 +180,9 @@ def _plan_counters(items: list, selection: list, excluded: list, recipients: int
 
 
 def _validate_frozen_plan(
-    data: Any, expected_date: str | None = None, expected_version: int | None = None,
+    data: Any,
+    expected_date: str | None = None,
+    expected_version: int | None = None,
     expected_checksum: str | None = None,
 ) -> str | None:
     """Frozen-plan structural validation (H08). Returns reason code or None."""
@@ -201,8 +203,10 @@ def _validate_frozen_plan(
     if expected_date is not None and mdate != expected_date:
         return "date-mismatch"
     checksum = data.get("checksum")
-    if not isinstance(checksum, str) or len(checksum) != 64 or any(
-        c not in "0123456789abcdef" for c in checksum
+    if (
+        not isinstance(checksum, str)
+        or len(checksum) != 64
+        or any(c not in "0123456789abcdef" for c in checksum)
     ):
         return "bad-checksum"
     items = data.get("items")
@@ -220,7 +224,9 @@ def _validate_frozen_plan(
         # измениться отдельно. Требуем обе сохранённые суммы и полное
         # совпадение исходного содержимого, кроме проверенной версии.
         if checksum != _plan_checksum(data) and not (
-            ver > 1 and ver == expected_version and checksum == expected_checksum
+            ver > 1
+            and ver == expected_version
+            and checksum == expected_checksum
             and checksum == _plan_checksum({**data, "plan_version": 1})
         ):
             return "bad-checksum"
@@ -703,7 +709,8 @@ class YougilePilot:
             or self.repo.conn.execute(
                 "SELECT 1 FROM yougile_polls WHERE cycle_date=? LIMIT 1",
                 (self.cycle_date_str(),),
-            ).fetchone() is not None
+            ).fetchone()
+            is not None
         )
 
     async def _freeze_plan(self, now: datetime) -> None:
@@ -815,9 +822,11 @@ class YougilePilot:
         *,
         live_tasks: dict[str, Any],
         reason: str = "0.2.1-assignment-fix",
+        revoked_norm: str = "",
+        revoked_uid: int | None = None,
     ) -> dict:
         """Собрать v+1 из активного плана без новых карточек и без потери ответов."""
-        from .surveys.identity import IdentityResolver
+        from .surveys.identity import IdentityResolver, normalize_name
         from .surveys.plan_reconcile import reconcile as reconcile_answers
         from .surveys.planning import SurveyPlanner, collect_assignees_compat
 
@@ -840,6 +849,40 @@ class YougilePilot:
         changed: list[str] = []
         refreshed: list[str] = []
         items: list[dict] = []
+        revoke_norm = str(revoked_norm or "").strip()
+        revoke_filter = bool(revoke_norm)
+
+        def _drop_revoked(row_in: dict) -> tuple[dict, bool]:
+            if not revoke_filter:
+                return row_in, False
+            refs_in = list(row_in.get("assignees") or [])
+            kept_refs = []
+            removed_here = False
+            for p in refs_in:
+                same_name = normalize_name(str(p.get("raw_name") or "")) == revoke_norm
+                same_member = revoked_uid is None or p.get("member_tg_id") in (
+                    None,
+                    int(revoked_uid),
+                )
+                if same_name and same_member:
+                    removed_here = True
+                else:
+                    kept_refs.append(p)
+            if not removed_here:
+                return row_in, False
+            out = dict(row_in)
+            out["assignees"] = kept_refs
+            still = bool(revoked_uid) and any(
+                p.get("member_tg_id") == int(revoked_uid) for p in kept_refs
+            )
+            if not still:
+                out["assignments"] = [
+                    a
+                    for a in (row_in.get("assignments") or [])
+                    if a.get("tg_user_id") != int(revoked_uid or 0)
+                ]
+            return out, True
+
         for item in old["items"]:
             row = dict(item)
             uuid = str(item["task_uuid"])
@@ -854,11 +897,18 @@ class YougilePilot:
                         "message": f"{pid}: карточка недоступна в read-only источнике; назначения сохранены из v{old_version}",
                     }
                 )
+                row, dropped = _drop_revoked(row)
+                if dropped:
+                    diagnostics.append(
+                        {
+                            "code": "RECONCILE_REVOKED_ASSIGNMENT",
+                            "message": f"{pid}: назначение отозванного имени исключено из сохранённой строки",
+                        }
+                    )
+                    refreshed.append(str(pid or uuid))
                 items.append(row)
                 continue
-            live_col = (
-                self.config.column_title(task.column_id or "") if task.column_id else None
-            )
+            live_col = self.config.column_title(task.column_id or "") if task.column_id else None
             if (
                 str(task.public_id or "") != str(pid or "")
                 or str(task.title or "") != str(item.get("title") or "")
@@ -871,6 +921,15 @@ class YougilePilot:
                         "message": f"{pid}: карточка изменилась после заморозки; назначения сохранены из v{old_version}",
                     }
                 )
+                row, dropped = _drop_revoked(row)
+                if dropped:
+                    diagnostics.append(
+                        {
+                            "code": "RECONCILE_REVOKED_ASSIGNMENT",
+                            "message": f"{pid}: назначение отозванного имени исключено из сохранённой строки",
+                        }
+                    )
+                    refreshed.append(str(pid or uuid))
                 items.append(row)
                 continue
             refs, sources = collect_assignees_compat(task, resolver)
@@ -904,6 +963,14 @@ class YougilePilot:
                 for a in assignments
             ]
             row["merge_code"] = code
+            row, dropped = _drop_revoked(row)
+            if dropped:
+                diagnostics.append(
+                    {
+                        "code": "RECONCILE_REVOKED_ASSIGNMENT",
+                        "message": f"{pid}: назначение отозванного имени исключено после пересборки",
+                    }
+                )
             refreshed.append(str(pid or uuid))
             items.append(row)
         # готовые получатели — только по подтверждённым и допущенным
@@ -926,7 +993,10 @@ class YougilePilot:
         payload.pop("checksum", None)
         payload["plan_version"] = new_version
         payload["counters"] = _plan_counters(
-            items, list(old.get("selection_rows") or []), list(old.get("excluded") or []), len(ready)
+            items,
+            list(old.get("selection_rows") or []),
+            list(old.get("excluded") or []),
+            len(ready),
         )
         payload["items"] = items
         payload["ready_recipients"] = [
@@ -1004,9 +1074,7 @@ class YougilePilot:
             "refreshed_cards": refreshed,
         }
 
-    def activate_reconciled_plan(
-        self, prepared: dict, now: datetime
-    ) -> dict:
+    def activate_reconciled_plan(self, prepared: dict, now: datetime) -> dict:
         """Транзакционно активировать v+1; повтор идемпотентен."""
         payload = prepared["payload"]
         old = prepared["old"]
@@ -1038,9 +1106,12 @@ class YougilePilot:
                 "(cycle_date, plan_version, plan_json, checksum, frozen_at, created_at)"
                 " VALUES(?,?,?,?,?,?)",
                 (
-                    self.cycle_date_str(), old_version, str(cur["plan_json"]),
+                    self.cycle_date_str(),
+                    old_version,
+                    str(cur["plan_json"]),
                     str(cur["plan_checksum"]),
-                    str(cur["plan_frozen_at"] or _py_iso(now)), _py_iso(now),
+                    str(cur["plan_frozen_at"] or _py_iso(now)),
+                    _py_iso(now),
                 ),
             )
             c.execute(
@@ -1048,16 +1119,25 @@ class YougilePilot:
                 "(cycle_date, plan_version, plan_json, checksum, frozen_at, created_at)"
                 " VALUES(?,?,?,?,?,?)",
                 (
-                    self.cycle_date_str(), new_version, serialized,
-                    payload["checksum"], _py_iso(now), _py_iso(now),
+                    self.cycle_date_str(),
+                    new_version,
+                    serialized,
+                    payload["checksum"],
+                    _py_iso(now),
+                    _py_iso(now),
                 ),
             )
             c.execute(
                 "UPDATE yougile_cycles SET plan_json=?, plan_checksum=?, plan_version=?,"
                 " updated_at=? WHERE cycle_date=? AND plan_version=? AND plan_checksum=?",
                 (
-                    serialized, payload["checksum"], new_version, _py_iso(now),
-                    self.cycle_date_str(), old_version, prepared["old_checksum"],
+                    serialized,
+                    payload["checksum"],
+                    new_version,
+                    _py_iso(now),
+                    self.cycle_date_str(),
+                    old_version,
+                    prepared["old_checksum"],
                 ),
             )
             if c.execute("SELECT changes()").fetchone()[0] != 1:
@@ -1070,11 +1150,18 @@ class YougilePilot:
                     " comment_update_id, status_updated_at)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
-                        self.cycle_date_str(), new_version, row["task_uuid"],
-                        int(row["tg_user_id"]), row["status"], row.get("comment"),
-                        row["answered_at"], row["updated_at"],
-                        row.get("source_update_id"), row.get("status_update_id"),
-                        row.get("comment_update_id"), row.get("status_updated_at"),
+                        self.cycle_date_str(),
+                        new_version,
+                        row["task_uuid"],
+                        int(row["tg_user_id"]),
+                        row["status"],
+                        row.get("comment"),
+                        row["answered_at"],
+                        row["updated_at"],
+                        row.get("source_update_id"),
+                        row.get("status_update_id"),
+                        row.get("comment_update_id"),
+                        row.get("status_updated_at"),
                     ),
                 )
             for row in prepared["comments_to_copy"]:
@@ -1083,9 +1170,13 @@ class YougilePilot:
                     "(cycle_date, plan_version, task_uuid, tg_user_id, comment,"
                     " comment_update_id, updated_at) VALUES(?,?,?,?,?,?,?)",
                     (
-                        self.cycle_date_str(), new_version, row["task_uuid"],
-                        int(row["tg_user_id"]), row["comment"],
-                        row.get("comment_update_id"), row["updated_at"],
+                        self.cycle_date_str(),
+                        new_version,
+                        row["task_uuid"],
+                        int(row["tg_user_id"]),
+                        row["comment"],
+                        row.get("comment_update_id"),
+                        row["updated_at"],
                     ),
                 )
             ui = self._ui()
@@ -1097,8 +1188,10 @@ class YougilePilot:
                 view = ui.initial_view(tasks, answers)
                 if tid in old_ready and old_poll is not None and old_poll.get("message_id"):
                     # экран уже существует: не отправляем новый опрос, только edit
-                    state = "delivered" if old_poll.get("state") == "delivered" else str(
-                        old_poll.get("state") or "delivered"
+                    state = (
+                        "delivered"
+                        if old_poll.get("state") == "delivered"
+                        else str(old_poll.get("state") or "delivered")
                     )
                     c.execute(
                         "INSERT OR IGNORE INTO yougile_polls"
@@ -1108,11 +1201,22 @@ class YougilePilot:
                         " updated_at, view_kind, edit_revision, active_message_id)"
                         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
-                            self.cycle_date_str(), tid, new_version, items_json,
-                            old_poll.get("message_id"), state, int(view.index or 0), None,
-                            old_poll.get("comment_context_update_id"), 0,
-                            old_poll.get("send_started_at"), old_poll.get("delivered_at"),
-                            _py_iso(now), _py_iso(now), view.kind, 0,
+                            self.cycle_date_str(),
+                            tid,
+                            new_version,
+                            items_json,
+                            old_poll.get("message_id"),
+                            state,
+                            int(view.index or 0),
+                            None,
+                            old_poll.get("comment_context_update_id"),
+                            0,
+                            old_poll.get("send_started_at"),
+                            old_poll.get("delivered_at"),
+                            _py_iso(now),
+                            _py_iso(now),
+                            view.kind,
+                            0,
                             old_poll.get("active_message_id") or old_poll.get("message_id"),
                         ),
                     )
@@ -1123,8 +1227,14 @@ class YougilePilot:
                         "(action_key, cycle_date, kind, tg_user_id, state, payload_hash,"
                         " created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
                         (
-                            akey, self.cycle_date_str(), "survey_update", tid,
-                            "prepared", _sha256_text(items_json), _py_iso(now), _py_iso(now),
+                            akey,
+                            self.cycle_date_str(),
+                            "survey_update",
+                            tid,
+                            "prepared",
+                            _sha256_text(items_json),
+                            _py_iso(now),
+                            _py_iso(now),
                         ),
                     )
                 else:
@@ -1135,9 +1245,16 @@ class YougilePilot:
                         " updated_at, view_kind, focus_idx, edit_revision)"
                         " VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (
-                            self.cycle_date_str(), tid, new_version, items_json,
-                            "prepared", _py_iso(now), _py_iso(now),
-                            view.kind, int(view.index or 0), 0,
+                            self.cycle_date_str(),
+                            tid,
+                            new_version,
+                            items_json,
+                            "prepared",
+                            _py_iso(now),
+                            _py_iso(now),
+                            view.kind,
+                            int(view.index or 0),
+                            0,
                         ),
                     )
                     akey = self._poll_action_key("survey", tid, new_version)
@@ -1146,14 +1263,42 @@ class YougilePilot:
                         "(action_key, cycle_date, kind, tg_user_id, state, payload_hash,"
                         " created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
                         (
-                            akey, self.cycle_date_str(), "survey", tid,
-                            "prepared", _sha256_text(items_json), _py_iso(now), _py_iso(now),
+                            akey,
+                            self.cycle_date_str(),
+                            "survey",
+                            tid,
+                            "prepared",
+                            _sha256_text(items_json),
+                            _py_iso(now),
+                            _py_iso(now),
                         ),
                     )
+            for tid in sorted(set(old_ready) - set(new_ready)):
+                # получатель полностью выпал из плана (например, после отзыва
+                # ошибочного WhoIs): отдельное действие retirement обновит
+                # только его текущий экран; строка yougile_polls не создаётся,
+                # чтобы не нарушать проверку соответствия опросов плану.
+                akey = self._poll_action_key("survey_retire", tid, new_version)
+                c.execute(
+                    "INSERT OR IGNORE INTO yougile_delivery"
+                    "(action_key, cycle_date, kind, tg_user_id, state, payload_hash,"
+                    " created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        akey,
+                        self.cycle_date_str(),
+                        "survey_retire",
+                        tid,
+                        "prepared",
+                        _sha256_text("retire"),
+                        _py_iso(now),
+                        _py_iso(now),
+                    ),
+                )
             c.execute(
                 "INSERT INTO event_log(at, kind, detail) VALUES(?,?,?)",
                 (
-                    _py_iso(now), "yougile_plan_reconciled",
+                    _py_iso(now),
+                    "yougile_plan_reconciled",
                     f"cycle={self.cycle_date_str()} from=v{old_version} to=v{new_version}"
                     f" kept={len(prepared['kept'])} added={len(prepared['added'])}"
                     f" removed={len(prepared['removed'])} reason={prepared['reason']}",
@@ -1200,18 +1345,65 @@ class YougilePilot:
                 "UPDATE yougile_cycles SET plan_json=?, plan_checksum=?, plan_version=?,"
                 " updated_at=? WHERE cycle_date=?",
                 (
-                    row["plan_json"], row["checksum"], int(target_version),
-                    _py_iso(now), self.cycle_date_str(),
+                    row["plan_json"],
+                    row["checksum"],
+                    int(target_version),
+                    _py_iso(now),
+                    self.cycle_date_str(),
                 ),
             )
             c.execute(
                 "INSERT INTO event_log(at, kind, detail) VALUES(?,?,?)",
                 (
-                    _py_iso(now), "yougile_plan_rollback",
+                    _py_iso(now),
+                    "yougile_plan_rollback",
                     f"cycle={self.cycle_date_str()} to=v{target_version}",
                 ),
             )
         return {"status": "rolled_back", "version": int(target_version)}
+
+    async def _send_plan_retires(self, now: datetime) -> list[int]:
+        """Погасить экраны получателей, полностью выпавших из новой версии плана."""
+        ui = self._ui()
+        rows = self.repo.conn.execute(
+            "SELECT action_key, tg_user_id FROM yougile_delivery"
+            " WHERE cycle_date=? AND kind='survey_retire'"
+            " AND state IN ('prepared','sending') ORDER BY tg_user_id",
+            (self.cycle_date_str(),),
+        ).fetchall()
+        done: list[int] = []
+        for act in rows:
+            tid = int(act["tg_user_id"])
+            akey = str(act["action_key"])
+            ver = _poll_version_from_action_key(akey)
+            if ver is None or ver != int(self._cycle_row()["plan_version"] or 0):
+                continue
+            if now >= self.bounds["deadline"] or not self._may_send(tid):
+                continue
+            if not self._claim_action(akey, now):
+                continue
+            own = self.repo.get_ui_owner(tid)
+            mid = int(own["message_id"]) if own is not None else None
+            if not mid:
+                self._finish_action(akey, now, state="not_delivered")
+                continue
+            screen = ui.render_menu(
+                [],
+                {},
+                tag=self._ui_tag(),
+                version=ver,
+                editable=self._ui_editable(now),
+            )
+            sent = await self._ui_deliver(
+                tid, ver, screen, allow_send=False, message_id=mid, now=now
+            )
+            if sent is None:
+                self._finish_action(akey, now, state="failed", error="retire_edit_failed")
+                continue
+            self._ui_set_state(tid, ver, kind="menu", message_id=int(sent), now=now)
+            self._finish_action(akey, now, state="delivered")
+            done.append(tid)
+        return done
 
     async def _send_plan_updates(self, now: datetime) -> list[int]:
         """Идемпотентно обновить существующие экраны после активации v+1."""
@@ -1237,7 +1429,10 @@ class YougilePilot:
             akey = act["action_key"]
             if not self._may_send(tid):
                 self._finish_action(
-                    akey, now, state="not_delivered", error="not_admitted",
+                    akey,
+                    now,
+                    state="not_delivered",
+                    error="not_admitted",
                     from_states=("prepared", "sending"),
                 )
                 continue
@@ -1253,17 +1448,29 @@ class YougilePilot:
             items = json.loads(poll["items_json"])
             state = self._ui_state(tid, ver)
             screen = self._ui_screen_for_state(
-                tid, ver, state, self._ui_tasks(items), self._ui_answers(tid, ver),
-                now=now, plan_present=True, delivery_state="delivered",
+                tid,
+                ver,
+                state,
+                self._ui_tasks(items),
+                self._ui_answers(tid, ver),
+                now=now,
+                plan_present=True,
+                delivery_state="delivered",
             )
             try:
                 await self.api.edit_message_text(
-                    tid, mid, screen.text, screen.reply_markup,
-                    parse_mode=screen.parse_mode, disable_web_page_preview=True,
+                    tid,
+                    mid,
+                    screen.text,
+                    screen.reply_markup,
+                    parse_mode=screen.parse_mode,
+                    disable_web_page_preview=True,
                 )
             except asyncio.CancelledError:
                 self._finish_action(
-                    akey, self._fresh_now(now), state="delivery_unknown",
+                    akey,
+                    self._fresh_now(now),
+                    state="delivery_unknown",
                     error="cancelled_in_edit",
                 )
                 raise
@@ -1271,8 +1478,12 @@ class YougilePilot:
                 desc = str(getattr(exc, "description", "") or exc).lower()
                 if "not modified" in desc:
                     self._finish_action(
-                        akey, now, state="delivered", message_id=mid,
-                        kind="survey_update", tg_user_id=tid,
+                        akey,
+                        now,
+                        state="delivered",
+                        message_id=mid,
+                        kind="survey_update",
+                        tg_user_id=tid,
                     )
                     updated.append(tid)
                     continue
@@ -1281,19 +1492,30 @@ class YougilePilot:
                     # окончательно недоступный старый экран: один заменяющий
                     try:
                         msg = await self.api.send_message(
-                            tid, screen.text, screen.reply_markup,
-                            parse_mode=screen.parse_mode, disable_web_page_preview=True,
+                            tid,
+                            screen.text,
+                            screen.reply_markup,
+                            parse_mode=screen.parse_mode,
+                            disable_web_page_preview=True,
                         )
                         new_mid = int(msg["message_id"])
                         self._finish_action(
-                            akey, now, state="delivered", message_id=new_mid,
-                            kind="survey_update", tg_user_id=tid,
+                            akey,
+                            now,
+                            state="delivered",
+                            message_id=new_mid,
+                            kind="survey_update",
+                            tg_user_id=tid,
                         )
                         self._ui_set_state(
-                            tid, ver, kind=state.get("kind") or "menu",
+                            tid,
+                            ver,
+                            kind=state.get("kind") or "menu",
                             index=int(state.get("index") or 0),
-                            revision=bool(state.get("revision")), comment_focus=None,
-                            message_id=new_mid, now=now,
+                            revision=bool(state.get("revision")),
+                            comment_focus=None,
+                            message_id=new_mid,
+                            now=now,
                         )
                         updated.append(tid)
                     except Exception as exc2:  # noqa: BLE001
@@ -1302,8 +1524,12 @@ class YougilePilot:
                 self._retry_or_fail(akey, now, exc, self.bounds["deadline"])
                 continue
             self._finish_action(
-                akey, now, state="delivered", message_id=mid,
-                kind="survey_update", tg_user_id=tid,
+                akey,
+                now,
+                state="delivered",
+                message_id=mid,
+                kind="survey_update",
+                tg_user_id=tid,
             )
             updated.append(tid)
         return updated
@@ -1693,6 +1919,7 @@ class YougilePilot:
         cf = row["comment_focus"]
         if cf is not None:
             kind, idx = "comment", int(cf)
+        mid = row["message_id"]
         own = self.repo.get_ui_owner(tg_id)
         if own and str(own.get("kind") or "").startswith("yougile:") and own.get("message_id"):
             mid = int(own["message_id"])
@@ -1768,11 +1995,7 @@ class YougilePilot:
                 self.repo.conn.commit()
             return
         row = self._ui_screen_row(tg_id, version)
-        eff_ctx = (
-            (None if row is None else row["comment_context_update_id"])
-            if ctx is ...
-            else ctx
-        )
+        eff_ctx = (None if row is None else row["comment_context_update_id"]) if ctx is ... else ctx
         self.repo.conn.execute(
             "INSERT INTO yougile_ui_screens(cycle_date, version, tg_user_id, message_id,"
             " view_kind, view_index, edit_revision, comment_focus,"
@@ -1831,45 +2054,50 @@ class YougilePilot:
             note = "Опрос ещё не доставлен. Доступные поручения — в разделе «Мои поручения»."
         elif plan_present and delivery_state == "delivery_unknown":
             note = "Доставка опроса не подтверждена. Проверь раздел «Мои поручения»."
-        if not plan_present:
+        if not plan_present and kind != "help":
             screen = ui.render_menu(
-                [], {},
+                [],
+                {},
                 tag=tag,
                 version=version,
                 editable=editable,
                 progress_text="План опроса ещё не сформирован.",
             )
+        elif kind == "help":
+            screen = ui.render_help(
+                tag=tag,
+                version=version,
+                is_admin=int(tg_id) == int(getattr(self.settings, "admin_user_id", 0) or 0),
+            )
         elif kind == "task" or kind == "comment":
             if not tasks:
-                screen = ui.render_menu(tasks, answers, tag=tag, version=version, editable=editable, note=note)
+                screen = ui.render_menu(
+                    tasks, answers, tag=tag, version=version, editable=editable, note=note
+                )
             else:
                 idx = int(index or 0)
                 if not 0 <= idx < len(tasks):
                     idx = 0
                 view = ui.View(kind, idx, bool(state.get("revision")))
                 screen = ui.render_task(
-                    tasks, answers, view,
+                    tasks,
+                    answers,
+                    view,
                     tag=tag,
                     version=version,
-                    team_base=(getattr(self.config, "team_base", None) if getattr(self, "config", None) is not None else None),
+                    team_base=(
+                        getattr(self.config, "team_base", None)
+                        if getattr(self, "config", None) is not None
+                        else None
+                    ),
                     editable=editable,
                 )
         elif kind == "list":
             screen = ui.render_list(tasks, answers, tag=tag, version=version)
-        elif kind == "help":
-            screen = ui.render_help(tag=tag, version=version)
         else:
-            screen = ui.render_menu(tasks, answers, tag=tag, version=version, editable=editable, note=note)
-        # Администратор сохраняет вход в штатное администрирование (действующая
-        # авторизация legacy-контроллера), при этом меню поручений остаётся
-        # единственным источником истины для опросов.
-        if int(tg_id) == int(getattr(self.settings, "admin_user_id", 0) or 0):
-            rows = screen.reply_markup.get("inline_keyboard")
-            if isinstance(rows, list) and not any(
-                isinstance(btn, dict) and btn.get("callback_data") == "am"
-                for row in rows if isinstance(row, list) for btn in row
-            ):
-                rows.append([{"text": "⚙ Администрирование", "callback_data": "am"}])
+            screen = ui.render_menu(
+                tasks, answers, tag=tag, version=version, editable=editable, note=note
+            )
         # 0.2.2: при наличии ожидающих запросов распознавания — вход из меню.
         if kind == "menu":
             from . import yougile_whois
@@ -1986,9 +2214,7 @@ class YougilePilot:
         if not allow_send:
             return None
         try:
-            msg = await self.api.send_message(
-                tg_id, screen.text, screen.reply_markup, **kwargs
-            )
+            msg = await self.api.send_message(tg_id, screen.text, screen.reply_markup, **kwargs)
             new_id = int(msg["message_id"])
             old_ids: list[int] = []
             own_before = self.repo.get_ui_owner(tg_id)
@@ -2071,14 +2297,28 @@ class YougilePilot:
     ) -> bool:
         """Главный экран/список/помощь для допущенного участника пилота."""
         if not self.start_screen_enabled(tg_id):
-            return False
+            # Справка (и вход в админку с неё) не должна пропадать между
+            # циклами: вне окна допускаем только её, без доступа к опросу.
+            help_allowed = (
+                view_kind == "help"
+                and self.mode == "pilot"
+                and self.b_enabled
+                and self._ui_is_admitted(tg_id)
+                and self._ui_is_dm_ok(tg_id)
+            )
+            if not help_allowed:
+                return False
         self._ensure_cycle(now)
         plan, ver, items, delivery, err = self._ui_plan_for(tg_id)
         version = ver or int((self._cycle_row() or {})["plan_version"] or 1) or 1
         tasks = self._ui_tasks(items)
         answers = self._ui_answers(tg_id, version)
         state = self._ui_state(tg_id, version)
-        ctx = self._ctx_next(state.get("ctx"), update_id) if update_id is not None else state.get("ctx")
+        ctx = (
+            self._ctx_next(state.get("ctx"), update_id)
+            if update_id is not None
+            else state.get("ctx")
+        )
         if preserve_state:
             effective_kind = str(state.get("kind") or view_kind)
             effective_index = int(state.get("index") or 0)
@@ -2123,9 +2363,15 @@ class YougilePilot:
         )
         if sent is not None and (active is None or poll is None):
             self._ui_set_state(
-                tg_id, version, kind=effective_kind, index=effective_index,
-                revision=effective_revision, comment_focus=effective_focus,
-                ctx=ctx, message_id=sent, now=now,
+                tg_id,
+                version,
+                kind=effective_kind,
+                index=effective_index,
+                revision=effective_revision,
+                comment_focus=effective_focus,
+                ctx=ctx,
+                message_id=sent,
+                now=now,
             )
         return sent is not None
 
@@ -2133,9 +2379,7 @@ class YougilePilot:
         self, tg_id: int, now: datetime, *, message_id: int | None = None
     ) -> bool:
         """Перерисовать текущий контекст (menu/task/help/admin/whois) без сброса."""
-        return await self.show_start(
-            tg_id, now, message_id=message_id, preserve_state=True
-        )
+        return await self.show_start(tg_id, now, message_id=message_id, preserve_state=True)
 
     def _poll_screen(
         self, items: list[dict], idx: int, answers: dict[str, dict], version: int = 1
@@ -2152,9 +2396,16 @@ class YougilePilot:
             return screen.text, screen.reply_markup
         idx = max(0, min(int(idx), len(tasks) - 1))
         screen = ui.render_task(
-            tasks, ans, ui.View("task", idx),
-            tag=self._ui_tag(), version=version,
-            team_base=(getattr(self.config, "team_base", None) if getattr(self, "config", None) is not None else None),
+            tasks,
+            ans,
+            ui.View("task", idx),
+            tag=self._ui_tag(),
+            version=version,
+            team_base=(
+                getattr(self.config, "team_base", None)
+                if getattr(self, "config", None) is not None
+                else None
+            ),
             editable=True,
         )
         return screen.text, screen.reply_markup
@@ -2185,20 +2436,30 @@ class YougilePilot:
             if version > 1 and data.get("plan_version") == 1:
                 version = 1
         err = _validate_frozen_plan(
-            data, expected_date=self.cycle_date_str(), expected_version=version,
+            data,
+            expected_date=self.cycle_date_str(),
+            expected_version=version,
             expected_checksum=row["plan_checksum"],
         )
         if err:
             return None, err
         expected = {r["tg_user_id"]: r["items"] for r in data["ready_recipients"]}
-        rows = [poll] if poll is not None else self.repo.conn.execute(
-            "SELECT tg_user_id, items_json FROM yougile_polls WHERE cycle_date=? AND version=?",
-            (row["cycle_date"], version),
+        rows = (
+            [poll]
+            if poll is not None
+            else self.repo.conn.execute(
+                "SELECT tg_user_id, items_json FROM yougile_polls WHERE cycle_date=? AND version=?",
+                (row["cycle_date"], version),
+            )
         )
         for stored in rows:
             items = expected.pop(stored["tg_user_id"], None)
             try:
-                if not items or json.loads(stored["items_json"], object_pairs_hook=_no_duplicate_keys) != items:
+                if (
+                    not items
+                    or json.loads(stored["items_json"], object_pairs_hook=_no_duplicate_keys)
+                    != items
+                ):
                     return None, "poll-mismatch"
             except (TypeError, ValueError, RecursionError):
                 return None, "bad-poll"
@@ -2208,14 +2469,24 @@ class YougilePilot:
 
     def _poll_is_current(self, poll: Any, cycle: Any) -> bool:
         """После сетевого await старая выборка уже не даёт права на отправку."""
-        return poll["cycle_date"] == self.cycle_date_str() and self.repo.conn.execute(
-            "SELECT 1 FROM yougile_polls p JOIN yougile_cycles c"
-            " ON c.cycle_date=p.cycle_date AND c.plan_version=p.version"
-            " WHERE p.cycle_date=? AND p.version=? AND p.tg_user_id=? AND p.items_json=?"
-            " AND c.plan_checksum IS ? AND c.plan_json=?",
-            (poll["cycle_date"], poll["version"], poll["tg_user_id"], poll["items_json"],
-             cycle["plan_checksum"], cycle["plan_json"]),
-        ).fetchone() is not None
+        return (
+            poll["cycle_date"] == self.cycle_date_str()
+            and self.repo.conn.execute(
+                "SELECT 1 FROM yougile_polls p JOIN yougile_cycles c"
+                " ON c.cycle_date=p.cycle_date AND c.plan_version=p.version"
+                " WHERE p.cycle_date=? AND p.version=? AND p.tg_user_id=? AND p.items_json=?"
+                " AND c.plan_checksum IS ? AND c.plan_json=?",
+                (
+                    poll["cycle_date"],
+                    poll["version"],
+                    poll["tg_user_id"],
+                    poll["items_json"],
+                    cycle["plan_checksum"],
+                    cycle["plan_json"],
+                ),
+            ).fetchone()
+            is not None
+        )
 
     def _plan_incomplete(self) -> bool:
         row = self._cycle_row()
@@ -2421,9 +2692,7 @@ class YougilePilot:
             if now >= self.bounds["deadline"]:
                 self._finish_action(akey, now, state="not_delivered", error="deadline_after_claim")
                 continue
-            pending = len(
-                [t for t in tasks if not answers_ui.get(t.uuid, ui.Answer()).answered]
-            )
+            pending = len([t for t in tasks if not answers_ui.get(t.uuid, ui.Answer()).answered])
             tag = self._ui_tag()
             ver = int(poll["version"])
             kb = {
@@ -2563,14 +2832,22 @@ class YougilePilot:
                     int(message_id),
                 )
                 screen = self._ui_screen_for_state(
-                    user_id, ver, state, tasks, answers,
-                    now=now, plan_present=plan is not None,
+                    user_id,
+                    ver,
+                    state,
+                    tasks,
+                    answers,
+                    now=now,
+                    plan_present=plan is not None,
                     delivery_state=delivery,
                 )
                 failed = False
                 try:
                     await self.api.edit_message_text(
-                        user_id, int(message_id), screen.text, screen.reply_markup,
+                        user_id,
+                        int(message_id),
+                        screen.text,
+                        screen.reply_markup,
                         parse_mode=screen.parse_mode,
                         disable_web_page_preview=True,
                     )
@@ -2593,23 +2870,32 @@ class YougilePilot:
                         # перед отменой рисуем последнее состояние.
                         try:
                             latest = self._ui_screen_for_state(
-                                user_id, ver, post, self._ui_tasks(items),
-                                self._ui_answers(user_id, ver), now=now,
+                                user_id,
+                                ver,
+                                post,
+                                self._ui_tasks(items),
+                                self._ui_answers(user_id, ver),
+                                now=now,
                                 plan_present=plan is not None,
                                 delivery_state=delivery,
                             )
                             await self.api.edit_message_text(
-                                user_id, int(message_id), latest.text,
+                                user_id,
+                                int(message_id),
+                                latest.text,
                                 latest.reply_markup,
                                 parse_mode=latest.parse_mode,
                                 disable_web_page_preview=True,
                             )
                             self._ui_set_state(
-                                user_id, ver, kind=post.get("kind") or "menu",
+                                user_id,
+                                ver,
+                                kind=post.get("kind") or "menu",
                                 index=int(post.get("index") or 0),
                                 revision=bool(post.get("revision")),
                                 comment_focus=post.get("comment_focus"),
-                                message_id=int(message_id), now=now,
+                                message_id=int(message_id),
+                                now=now,
                             )
                             self.repo.conn.execute(
                                 "UPDATE yougile_polls SET refresh_pending=0"
@@ -2645,11 +2931,14 @@ class YougilePilot:
                     continue  # экран ушёл вперёд — рисуем актуальное состояние
                 if not failed:
                     self._ui_set_state(
-                        user_id, ver, kind=post.get("kind") or "menu",
+                        user_id,
+                        ver,
+                        kind=post.get("kind") or "menu",
                         index=int(post.get("index") or 0),
                         revision=bool(post.get("revision")),
                         comment_focus=post.get("comment_focus"),
-                        message_id=int(message_id), now=now,
+                        message_id=int(message_id),
+                        now=now,
                     )
                     self.repo.conn.execute(
                         "UPDATE yougile_polls SET refresh_pending=0"
@@ -2668,8 +2957,7 @@ class YougilePilot:
             # доказанно окончательного 400. При неоднозначном таймауте/5xx/429
             # оставляем старый экран и помечаем refresh_pending для повтора.
             if not (
-                last_status == 400
-                and ("not found" in last_desc or "message to edit" in last_desc)
+                last_status == 400 and ("not found" in last_desc or "message to edit" in last_desc)
             ):
                 self.repo.conn.execute(
                     "UPDATE yougile_polls SET refresh_pending=1"
@@ -2685,13 +2973,19 @@ class YougilePilot:
                 return False
             try:
                 screen = self._ui_screen_for_state(
-                    user_id, ver, self._ui_state(user_id, ver),
-                    self._ui_tasks(items), self._ui_answers(user_id, ver),
-                    now=now, plan_present=plan is not None,
+                    user_id,
+                    ver,
+                    self._ui_state(user_id, ver),
+                    self._ui_tasks(items),
+                    self._ui_answers(user_id, ver),
+                    now=now,
+                    plan_present=plan is not None,
                     delivery_state=delivery,
                 )
                 msg = await self.api.send_message(
-                    user_id, screen.text, screen.reply_markup,
+                    user_id,
+                    screen.text,
+                    screen.reply_markup,
                     parse_mode=screen.parse_mode,
                     disable_web_page_preview=True,
                 )
@@ -2703,11 +2997,14 @@ class YougilePilot:
             new_mid = int(msg["message_id"])
             cur = self._ui_state(user_id, ver)
             self._ui_set_state(
-                user_id, ver, kind=cur.get("kind") or "menu",
+                user_id,
+                ver,
+                kind=cur.get("kind") or "menu",
                 index=int(cur.get("index") or 0),
                 revision=bool(cur.get("revision")),
                 comment_focus=cur.get("comment_focus"),
-                message_id=new_mid, now=now,
+                message_id=new_mid,
+                now=now,
             )
             self.repo.conn.execute(
                 "UPDATE yougile_polls SET refresh_pending=0"
@@ -2740,7 +3037,11 @@ class YougilePilot:
             if active is not None and int(message_id) == int(active):
                 return True
         row = self._ui_screen_row(user_id, ver)
-        if row is not None and row["message_id"] is not None and int(message_id) == int(row["message_id"]):
+        if (
+            row is not None
+            and row["message_id"] is not None
+            and int(message_id) == int(row["message_id"])
+        ):
             return True
         # Напоминание — отдельный экран с теми же действиями; его кнопки
         # принимаются, пока действие живо в ledger текущей версии.
@@ -2807,12 +3108,28 @@ class YougilePilot:
             await self._answer(cq_id, "Нет доступа")
             return
         kind, idx, ver, code = parsed
+        if not self._may_send(int(user_id)):
+            await self._answer(cq_id, "Нет доступа")
+            return
+        # Справка не зависит от плана/версии цикла: отдельная кнопка должна
+        # работать без замороженного плана, а старая help-кнопка — вести в
+        # актуальную справку (включая вход в админку), не воскрешая опрос.
+        if kind == "h":
+            if not self._ui_owns_message(int(user_id), ver, message_id):
+                await self._answer(cq_id, "Сообщение устарело. Открой /start.")
+                return
+            ok = await self.show_start(
+                int(user_id),
+                now,
+                update_id=update_id,
+                view_kind="help",
+                message_id=int(message_id) if message_id is not None else None,
+            )
+            await self._answer(cq_id, None if ok else "Не удалось открыть справку")
+            return
         cycle_row = self._cycle_row()
         if cycle_row is None or int(cycle_row["plan_version"] or 0) != int(ver):
             await self._answer(cq_id, "Опрос устарел. Открой /start.")
-            return
-        if not self._may_send(int(user_id)):
-            await self._answer(cq_id, "Нет доступа")
             return
         plan, _pver, plan_items, _delivery, _err = self._ui_plan_for(int(user_id))
         poll = self._ui_poll_row(int(user_id), ver)
@@ -2821,11 +3138,7 @@ class YougilePilot:
             await self._answer(cq_id, "План опроса ещё не сформирован")
             return
         items = plan_items
-        if (
-            poll is None
-            and not plan_items
-            and kind not in {"m", "l", "h", "r", "n"}
-        ):
+        if poll is None and not plan_items and kind not in {"m", "l", "h", "r", "n"}:
             # пользователь без назначений: допустимы только меню/список/помощь
             await self._answer(cq_id, "Поручение не найдено")
             return
@@ -2844,9 +3157,7 @@ class YougilePilot:
         # проверяется отдельно по собственному status_update_id (старый
         # статус не должен блокироваться более новым комментарием).
         stale_order = (
-            update_id is not None
-            and cur_ctx is not None
-            and int(update_id) < int(cur_ctx)
+            update_id is not None and cur_ctx is not None and int(update_id) < int(cur_ctx)
         )
         if stale_order and (kind == "s" and state.get("comment_focus") is None) is False:
             await self._answer(cq_id, "Устарело")
@@ -2860,10 +3171,15 @@ class YougilePilot:
             # актуальный экран без изменения ответа/комментария. После
             # дедлайна экран не редактируем — только безопасный ответ.
             self._ui_set_state(
-                int(user_id), ver, kind=state.get("kind") or "menu",
+                int(user_id),
+                ver,
+                kind=state.get("kind") or "menu",
                 index=int(state.get("index") or 0),
-                revision=bool(state.get("revision")), comment_focus=None,
-                ctx=new_ctx, message_id=int(message_id), now=now,
+                revision=bool(state.get("revision")),
+                comment_focus=None,
+                ctx=new_ctx,
+                message_id=int(message_id),
+                now=now,
             )
             await self._answer(cq_id, "Кнопка устарела. Открой /start.")
             if now < self.bounds["deadline"]:
@@ -2881,19 +3197,35 @@ class YougilePilot:
                     nkind, nidx, nrev = "menu", 0, False
                 else:
                     ui = self._ui()
-                    view = ui.initial_view(self._ui_tasks(items), self._ui_answers(int(user_id), ver))
+                    view = ui.initial_view(
+                        self._ui_tasks(items), self._ui_answers(int(user_id), ver)
+                    )
                     nkind, nidx, nrev = view.kind, int(view.index or 0), view.revision
             self._ui_set_state(
-                int(user_id), ver, kind=nkind, index=nidx, revision=nrev,
-                comment_focus=None, ctx=new_ctx, message_id=int(message_id), now=now,
+                int(user_id),
+                ver,
+                kind=nkind,
+                index=nidx,
+                revision=nrev,
+                comment_focus=None,
+                ctx=new_ctx,
+                message_id=int(message_id),
+                now=now,
             )
             await self._answer(cq_id, None)
             await self._ui_refresh_clicked(int(user_id), ver, now, int(message_id))
             return
         if kind == "o":
             self._ui_set_state(
-                int(user_id), ver, kind="task", index=idx, revision=True,
-                comment_focus=None, ctx=new_ctx, message_id=int(message_id), now=now,
+                int(user_id),
+                ver,
+                kind="task",
+                index=idx,
+                revision=True,
+                comment_focus=None,
+                ctx=new_ctx,
+                message_id=int(message_id),
+                now=now,
             )
             await self._answer(cq_id, None)
             await self._ui_refresh_clicked(int(user_id), ver, now, int(message_id))
@@ -2903,9 +3235,15 @@ class YougilePilot:
             if back_idx is None:
                 back_idx = state.get("index") if state.get("kind") == "task" else 0
             self._ui_set_state(
-                int(user_id), ver, kind="task", index=int(back_idx or 0),
-                revision=bool(state.get("revision")), comment_focus=None,
-                ctx=new_ctx, message_id=int(message_id), now=now,
+                int(user_id),
+                ver,
+                kind="task",
+                index=int(back_idx or 0),
+                revision=bool(state.get("revision")),
+                comment_focus=None,
+                ctx=new_ctx,
+                message_id=int(message_id),
+                now=now,
             )
             await self._answer(cq_id, None)
             await self._ui_refresh_clicked(int(user_id), ver, now, int(message_id))
@@ -2915,9 +3253,15 @@ class YougilePilot:
                 await self._answer(cq_id, "Срок ответа истёк")
                 return
             self._ui_set_state(
-                int(user_id), ver, kind="comment", index=idx,
-                revision=bool(state.get("revision")), comment_focus=idx,
-                ctx=new_ctx, message_id=int(message_id), now=now,
+                int(user_id),
+                ver,
+                kind="comment",
+                index=idx,
+                revision=bool(state.get("revision")),
+                comment_focus=idx,
+                ctx=new_ctx,
+                message_id=int(message_id),
+                now=now,
             )
             await self._answer(cq_id, "Пришли комментарий одним сообщением.")
             await self._ui_refresh_clicked(int(user_id), ver, now, int(message_id))
@@ -2952,8 +3296,13 @@ class YougilePilot:
                             " WHERE cycle_date=? AND plan_version=? AND task_uuid=?"
                             " AND tg_user_id=?",
                             (
-                                int(update_id), _py_iso(now), _py_iso(now),
-                                self.cycle_date_str(), ver, task_uuid, int(user_id),
+                                int(update_id),
+                                _py_iso(now),
+                                _py_iso(now),
+                                self.cycle_date_str(),
+                                ver,
+                                task_uuid,
+                                int(user_id),
                             ),
                         )
                     outcome = "same"
@@ -2979,8 +3328,15 @@ class YougilePilot:
                         " excluded.comment_update_id),"
                         " source_update_id=NULL",
                         (
-                            self.cycle_date_str(), ver, task_uuid, int(user_id), status,
-                            comment, comment_uid, _py_iso(now), _py_iso(now),
+                            self.cycle_date_str(),
+                            ver,
+                            task_uuid,
+                            int(user_id),
+                            status,
+                            comment,
+                            comment_uid,
+                            _py_iso(now),
+                            _py_iso(now),
                             int(update_id) if update_id is not None else None,
                             _py_iso(now),
                         ),
@@ -3000,9 +3356,15 @@ class YougilePilot:
         current = ui.View("task", idx, bool(state.get("revision")))
         nview = ui.after_status_saved(tasks, answers, current)
         self._ui_set_state(
-            int(user_id), ver, kind=nview.kind, index=int(nview.index or 0),
-            revision=nview.revision, comment_focus=None, ctx=new_ctx,
-            message_id=int(message_id), now=now,
+            int(user_id),
+            ver,
+            kind=nview.kind,
+            index=int(nview.index or 0),
+            revision=nview.revision,
+            comment_focus=None,
+            ctx=new_ctx,
+            message_id=int(message_id),
+            now=now,
         )
         if outcome == "same":
             await self._answer(cq_id, "Уже отмечено")
@@ -3067,8 +3429,13 @@ class YougilePilot:
         return lock
 
     def _force_clear_comment_focus(
-        self, user_id: int, ver: int, now: datetime,
-        expected_context: int | None = None, *, exact: bool = False,
+        self,
+        user_id: int,
+        ver: int,
+        now: datetime,
+        expected_context: int | None = None,
+        *,
+        exact: bool = False,
     ) -> None:
         """H03: снять контекст комментария, только если он не ушёл вперёд."""
         sql = (
@@ -3083,15 +3450,19 @@ class YougilePilot:
         with self.repo.tx() as c:
             c.execute(sql, args)
 
-    def _clear_if_context_unchanged(
-        self, user_id: int, ver: int, now: datetime, ctx: Any
-    ) -> None:
+    def _clear_if_context_unchanged(self, user_id: int, ver: int, now: datetime, ctx: Any) -> None:
         """Снять фокус только если более новый контекст не появился во время await."""
         self._force_clear_comment_focus(user_id, ver, now, ctx, exact=True)
 
     async def _ui_abort(
-        self, user_id: int, ver: int, idx: int, now: datetime,
-        message_id: int | None, update_id: int | None, reason: str,
+        self,
+        user_id: int,
+        ver: int,
+        idx: int,
+        now: datetime,
+        message_id: int | None,
+        update_id: int | None,
+        reason: str,
         expected_context: int | None = None,
     ) -> bool:
         """Снять скрытый контекст (если он всё ещё тот же), сохранив введённый
@@ -3139,14 +3510,19 @@ class YougilePilot:
             raise
 
     async def _edit_poll_screen(
-        self, lock: asyncio.Lock, user_id: int, ver: int, idx: int, now: datetime,
-        message_id: int | None, update_id: int | None,
+        self,
+        lock: asyncio.Lock,
+        user_id: int,
+        ver: int,
+        idx: int,
+        now: datetime,
+        message_id: int | None,
+        update_id: int | None,
     ) -> bool:
         async with lock:
             for _attempt in range(4):
                 poll = self.repo.conn.execute(
-                    "SELECT * FROM yougile_polls WHERE cycle_date=? AND tg_user_id=?"
-                    " AND version=?",
+                    "SELECT * FROM yougile_polls WHERE cycle_date=? AND tg_user_id=? AND version=?",
                     (self.cycle_date_str(), user_id, ver),
                 ).fetchone()
                 if poll is None or poll["state"] not in ("delivered", "delivery_unknown"):
@@ -3159,8 +3535,10 @@ class YougilePilot:
                 ctx = poll["comment_context_update_id"]
                 generation = (poll["focus_idx"], poll["comment_focus"], ctx)
                 text, kb = self._poll_screen(
-                    json.loads(poll["items_json"]), int(poll["focus_idx"]),
-                    self._answers_for(user_id, ver), ver,
+                    json.loads(poll["items_json"]),
+                    int(poll["focus_idx"]),
+                    self._answers_for(user_id, ver),
+                    ver,
                 )
                 failed = False
                 try:
@@ -3199,8 +3577,14 @@ class YougilePilot:
                 reason = "ui-not-converged"
         # Во время отправки уведомления об ошибке возможен новый refresh.
         return await self._ui_abort(
-            user_id, ver, idx, now, message_id, update_id,
-            reason, current["comment_context_update_id"],
+            user_id,
+            ver,
+            idx,
+            now,
+            message_id,
+            update_id,
+            reason,
+            current["comment_context_update_id"],
         )
 
     async def _answer(self, cq_id: str | None, text: str | None) -> None:
@@ -3212,8 +3596,13 @@ class YougilePilot:
             log.info("yougile callback answer failed: %s", type(exc).__name__)
 
     def reset_focus(
-        self, user_id: int, ver: int | None = None, update_id: int | None = None,
-        *, focus_idx: int | None = None, event_at: datetime | None = None,
+        self,
+        user_id: int,
+        ver: int | None = None,
+        update_id: int | None = None,
+        *,
+        focus_idx: int | None = None,
+        event_at: datetime | None = None,
     ) -> None:
         """Снять ожидание комментария (команда /start, смена контекста, сбой edit)."""
         if not self.b_enabled:
@@ -3243,7 +3632,9 @@ class YougilePilot:
                         " comment_context_update_id=?, updated_at=?"
                         " WHERE cycle_date=? AND tg_user_id=? AND version=?",
                         (
-                            focus_idx, focus_idx, self._ctx_next(cur_ctx, update_id),
+                            focus_idx,
+                            focus_idx,
+                            self._ctx_next(cur_ctx, update_id),
                             _py_iso(self.clock.now()),
                             self.cycle_date_str(),
                             int(user_id),
@@ -3267,7 +3658,11 @@ class YougilePilot:
             )
 
     def _participating_poll(
-        self, user_id: int, received: datetime | None = None, *, callback_update_id: int | None = None
+        self,
+        user_id: int,
+        received: datetime | None = None,
+        *,
+        callback_update_id: int | None = None,
     ) -> Any:
         """Опрос активной версии, который мог быть доставлен к моменту события."""
         if not self.b_enabled:
@@ -3288,8 +3683,12 @@ class YougilePilot:
             attempt = parse_iso(poll["send_started_at"])
             if poll["state"] == "delivery_unknown":
                 start = attempt or start
-            elif (start and attempt and attempt <= received < start
-                  and _is_plain_int(callback_update_id)):
+            elif (
+                start
+                and attempt
+                and attempt <= received < start
+                and _is_plain_int(callback_update_id)
+            ):
                 # До ответа sendMessage доказательством служит уже принятый
                 # callback именно этой карточки. Текст такой связи не имеет.
                 queued = self.repo.get_update_row(callback_update_id)
@@ -3315,14 +3714,11 @@ class YougilePilot:
             n_items = len(json.loads(poll["items_json"]))
         except (TypeError, ValueError, KeyError):
             return False
-        index_ok = kind in {"m", "l", "h", "r", "n", "x"} or (
-            0 <= parsed[1] < n_items
-        )
+        index_ok = kind in {"m", "l", "h", "r", "n", "x"} or (0 <= parsed[1] < n_items)
         owned = _is_plain_int(msg.get("message_id")) and (
             poll["state"] == "sending"
-            or msg["message_id"] in {
-                x for x in (poll["message_id"], poll["active_message_id"]) if x is not None
-            }
+            or msg["message_id"]
+            in {x for x in (poll["message_id"], poll["active_message_id"]) if x is not None}
         )
         if not owned and _is_plain_int(msg.get("message_id")):
             rem = self.repo.conn.execute(
@@ -3333,13 +3729,17 @@ class YougilePilot:
                     poll["cycle_date"],
                     poll["tg_user_id"],
                     msg["message_id"],
-                    self._poll_action_key("reminder", int(poll["tg_user_id"]), int(poll["version"])),
+                    self._poll_action_key(
+                        "reminder", int(poll["tg_user_id"]), int(poll["version"])
+                    ),
                 ),
             ).fetchone()
             owned = rem is not None
         return (
-            sender.get("id") == poll["tg_user_id"] and not sender.get("is_bot")
-            and isinstance(chat, dict) and chat.get("type") == "private"
+            sender.get("id") == poll["tg_user_id"]
+            and not sender.get("is_bot")
+            and isinstance(chat, dict)
+            and chat.get("type") == "private"
             and chat.get("id") == poll["tg_user_id"]
             and owned
             and parsed[2] == poll["version"]
@@ -3364,7 +3764,8 @@ class YougilePilot:
             (self.cycle_date_str(), sender["id"]),
         ).fetchone()
         return bool(
-            poll and parse_iso(poll["send_started_at"]) <= received
+            poll
+            and parse_iso(poll["send_started_at"]) <= received
             and self._read_frozen_plan(self._cycle_row(), poll=poll)[0] is not None
             and self._callback_matches_poll(cq, poll)
         )
@@ -3393,8 +3794,10 @@ class YougilePilot:
                 sender["id"], received, callback_update_id=update.get("update_id")
             )
             return (
-                poll is not None and poll["state"] == "delivered"
-                and self._callback_matches_poll(cq, poll) and self._may_send(sender["id"])
+                poll is not None
+                and poll["state"] == "delivered"
+                and self._callback_matches_poll(cq, poll)
+                and self._may_send(sender["id"])
             )
         msg = update.get("message")
         if not isinstance(msg, dict):
@@ -3441,7 +3844,12 @@ class YougilePilot:
     ) -> bool:
         """Текст — только комментарий в явно открытом фокусе 0.2.1."""
         now = now or self.clock.now()
-        if user_id is None or chat_id != user_id or not text.strip() or text.lstrip().startswith("/"):
+        if (
+            user_id is None
+            or chat_id != user_id
+            or not text.strip()
+            or text.lstrip().startswith("/")
+        ):
             return False
         if update_id is not None:
             # Принадлежность уже принятого текста переживает смену версии,
@@ -3465,7 +3873,7 @@ class YougilePilot:
             return False
         ver = int(cycle["plan_version"] or 1)
         # Незавершённый ввод прежнего UI (имя, админ) не перехватываем.
-        legacy_state = (self.repo.get_ui_state(int(user_id)).get("screen") or {})
+        legacy_state = self.repo.get_ui_state(int(user_id)).get("screen") or {}
         ls = legacy_state.get("s")
         if ls in ("cm", "cmst", "name", "enme", "add_member", "wusr"):
             return False
@@ -3484,24 +3892,38 @@ class YougilePilot:
             if update_id is not None:
                 nxt = self._ctx_next(state.get("ctx"), update_id)
                 self._ui_set_state(
-                    int(user_id), ver, kind=state.get("kind") or "menu",
+                    int(user_id),
+                    ver,
+                    kind=state.get("kind") or "menu",
                     index=int(state.get("index") or 0),
-                    revision=bool(state.get("revision")), comment_focus=None,
-                    ctx=nxt, now=now,
+                    revision=bool(state.get("revision")),
+                    comment_focus=None,
+                    ctx=nxt,
+                    now=now,
                 )
             return False
         if now >= self.bounds["deadline"] or now < self.bounds["survey"]:
             self._ui_set_state(
-                int(user_id), ver, kind="task", index=int(focus),
-                revision=bool(state.get("revision")), comment_focus=None,
-                ctx=self._ctx_next(state.get("ctx"), update_id), now=now,
+                int(user_id),
+                ver,
+                kind="task",
+                index=int(focus),
+                revision=bool(state.get("revision")),
+                comment_focus=None,
+                ctx=self._ctx_next(state.get("ctx"), update_id),
+                now=now,
             )
             return True
         if not self._may_send(int(user_id)):
             self._ui_set_state(
-                int(user_id), ver, kind="task", index=int(focus),
-                revision=bool(state.get("revision")), comment_focus=None,
-                ctx=self._ctx_next(state.get("ctx"), update_id), now=now,
+                int(user_id),
+                ver,
+                kind="task",
+                index=int(focus),
+                revision=bool(state.get("revision")),
+                comment_focus=None,
+                ctx=self._ctx_next(state.get("ctx"), update_id),
+                now=now,
             )
             return True
         plan, _ver, items, _delivery, _err = self._ui_plan_for(int(user_id))
@@ -3510,8 +3932,14 @@ class YougilePilot:
         idx = int(focus)
         if idx < 0 or idx >= len(items):
             self._ui_set_state(
-                int(user_id), ver, kind="menu", index=0, revision=False,
-                comment_focus=None, ctx=self._ctx_next(state.get("ctx"), update_id), now=now,
+                int(user_id),
+                ver,
+                kind="menu",
+                index=0,
+                revision=False,
+                comment_focus=None,
+                ctx=self._ctx_next(state.get("ctx"), update_id),
+                now=now,
             )
             return True
         if self._ctx_stale(state.get("ctx"), update_id):
@@ -3539,9 +3967,8 @@ class YougilePilot:
             existing_row = ans if ans is not None else draft
             poll_focus = None if p2 is None else p2["comment_focus"]
             if (
-                (p2 is not None and (poll_focus is None or int(poll_focus) != idx))
-                or self._ctx_stale(cur_ctx, update_id)
-            ):
+                p2 is not None and (poll_focus is None or int(poll_focus) != idx)
+            ) or self._ctx_stale(cur_ctx, update_id):
                 outcome = "drop"
             elif existing_row is not None and self._event_stale(
                 update_id, existing_row, "comment_update_id", now
@@ -3580,8 +4007,12 @@ class YougilePilot:
                         " yougile_task_comments.comment_update_id),"
                         " updated_at=excluded.updated_at",
                         (
-                            self.cycle_date_str(), ver, task_uuid, int(user_id),
-                            comment, int(update_id) if update_id is not None else None,
+                            self.cycle_date_str(),
+                            ver,
+                            task_uuid,
+                            int(user_id),
+                            comment,
+                            int(update_id) if update_id is not None else None,
                             _py_iso(now),
                         ),
                     )
@@ -3590,19 +4021,27 @@ class YougilePilot:
                     "(cycle_date, plan_version, tg_user_id, update_id, task_uuid, created_at)"
                     " VALUES(?,?,?,?,?,?)",
                     (
-                        self.cycle_date_str(), ver, int(user_id),
+                        self.cycle_date_str(),
+                        ver,
+                        int(user_id),
                         int(update_id) if update_id is not None else -1,
-                        task_uuid, _py_iso(now),
+                        task_uuid,
+                        _py_iso(now),
                     ),
                 )
                 outcome = "ok"
         if outcome in ("drop", "stale"):
             return True  # не передаём старый текст в legacy-меню
         self._ui_set_state(
-            int(user_id), ver, kind="task", index=idx,
-            revision=bool(state.get("revision")), comment_focus=None,
+            int(user_id),
+            ver,
+            kind="task",
+            index=idx,
+            revision=bool(state.get("revision")),
+            comment_focus=None,
             ctx=self._ctx_next(state.get("ctx"), update_id),
-            message_id=state.get("message_id"), now=now,
+            message_id=state.get("message_id"),
+            now=now,
         )
         if self.mode == "pilot" and state.get("message_id"):
             await self._ui_refresh_clicked(int(user_id), ver, now, int(state["message_id"]))
@@ -3645,8 +4084,7 @@ class YougilePilot:
         # Интерфейс активной версии — по строкам опросов этой версии...
         out: dict[int, str] = {}
         for r in self.repo.conn.execute(
-            "SELECT tg_user_id, state FROM yougile_polls"
-            " WHERE cycle_date=? AND version=?",
+            "SELECT tg_user_id, state FROM yougile_polls WHERE cycle_date=? AND version=?",
             (self.cycle_date_str(), ver),
         ).fetchall():
             out[int(r["tg_user_id"])] = str(r["state"])
@@ -3671,7 +4109,8 @@ class YougilePilot:
         # План уже сопоставлен с опросами. Не перечитываем изменяемые копии.
         allowed_pairs = {
             (rec["tg_user_id"], item["task_uuid"])
-            for rec in plan_payload["ready_recipients"] for item in rec["items"]
+            for rec in plan_payload["ready_recipients"]
+            for item in rec["items"]
         }
         ver = int(plan_payload.get("plan_version") or 1)
         answers_rows = self.repo.conn.execute(
@@ -3685,8 +4124,7 @@ class YougilePilot:
             (self.cycle_date_str(), ver),
         ).fetchall()
         comments_only = {
-            (int(r["tg_user_id"]), r["task_uuid"]): str(r["comment"] or "")
-            for r in comment_rows
+            (int(r["tg_user_id"]), r["task_uuid"]): str(r["comment"] or "") for r in comment_rows
         }
         rows: list[dict] = []
         recipients: dict[int, dict] = {}
@@ -3795,7 +4233,8 @@ class YougilePilot:
                         (ans["comment"] if ans else None)
                         or comments_only.get((tid, item["task_uuid"]))
                     ),
-                    "comment_only": ans is None and bool(comments_only.get((tid, item["task_uuid"]))),
+                    "comment_only": ans is None
+                    and bool(comments_only.get((tid, item["task_uuid"]))),
                     "status_label": (
                         STATUS_LABELS.get(ans["status"], ans["status"]) if ans else None
                     ),
@@ -4430,6 +4869,7 @@ class YougilePilot:
             if self.bounds["survey"] <= now < self.bounds["deadline"]:
                 just_sent = set(await self._send_polls(now))
                 await self._send_plan_updates(now)
+                await self._send_plan_retires(now)
             if self.bounds["reminder"] <= now < self.bounds["deadline"]:
                 await self._send_reminders(now, just_sent)
         if (

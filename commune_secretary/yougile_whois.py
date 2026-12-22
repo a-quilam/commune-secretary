@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+from datetime import UTC
 from typing import Any
 
 from .domain import MembershipState
@@ -110,9 +111,7 @@ def _ranked_for(repo, raw_name: str) -> list[Candidate]:
                 label = f"{c.label} (@{uname})"
             else:
                 label = f"{c.label} · {c.tg_user_id}"
-        adjusted.append(
-            Candidate(c.tg_user_id, label, c.distance, c.variant_count)
-        )
+        adjusted.append(Candidate(c.tg_user_id, label, c.distance, c.variant_count))
     return adjusted
 
 
@@ -164,7 +163,12 @@ def sync_requests(pilot, now) -> None:
                     "(cycle_date, norm_name, raw_name, state, source_version,"
                     " reconcile_state, created_at) VALUES(?,?,?,?,?,?,?)",
                     (
-                        pilot.cycle_date_str(), norm, raw, "open", version, "",
+                        pilot.cycle_date_str(),
+                        norm,
+                        raw,
+                        "open",
+                        version,
+                        "",
                         now.isoformat(),
                     ),
                 )
@@ -270,7 +274,7 @@ async def _deliver_invitation(pilot, req, recipient, now) -> bool:
     if not pilot._may_send(uid):
         return False
     # Незавершённый ввод (комментарий, имя, username, админ-форма) не перехватываем.
-    legacy_state = (pilot.repo.get_ui_state(uid).get("screen") or {})
+    legacy_state = pilot.repo.get_ui_state(uid).get("screen") or {}
     if legacy_state.get("s") in ("cm", "cmst", "name", "enme", "add_member", "wusr"):
         return False
     try:
@@ -281,22 +285,32 @@ async def _deliver_invitation(pilot, req, recipient, now) -> bool:
         pass
     if str(recipient["mode"]) == "username":
         return False
-    if str(recipient["state"]) == "waiting" and _has_pending_tasks(pilot, uid, now):
-        pilot.repo.conn.execute(
-            "UPDATE yougile_whois_recipients SET state='queued', updated_at=?"
-            " WHERE request_id=? AND user_id=?",
-            (now.isoformat(), int(req["id"]), uid),
-        )
-        pilot.repo.conn.commit()
+    rstate = str(recipient["state"])
+    if rstate in ("waiting", "queued") and _has_pending_tasks(pilot, uid, now):
+        if rstate != "queued":
+            pilot.repo.conn.execute(
+                "UPDATE yougile_whois_recipients SET state='queued', updated_at=?"
+                " WHERE request_id=? AND user_id=?",
+                (now.isoformat(), int(req["id"]), uid),
+            )
+            pilot.repo.conn.commit()
         return False
     candidates = _snapshot(recipient)
     view = render_whois(
-        int(req["id"]), str(req["raw_name"]), candidates, int(recipient["page"]),
+        int(req["id"]),
+        str(req["raw_name"]),
+        candidates,
+        int(recipient["page"]),
         encode=encode_wy,
     )
     screen = _ui_screen(view)
     cycle_date = pilot.cycle_date_str()
-    akey = f"yougile:{cycle_date}:whois:{int(req['id'])}:{uid}"
+    try:
+        rnd = int(req["reopen_round"] or 0)
+    except (IndexError, KeyError):
+        rnd = 0
+    suffix = f":r{rnd}" if rnd else ""
+    akey = f"yougile:{cycle_date}:whois:{int(req['id'])}:{uid}{suffix}"
     ts = now.isoformat()
     with pilot.repo.tx() as c:
         c.execute(
@@ -332,14 +346,16 @@ async def _deliver_invitation(pilot, req, recipient, now) -> bool:
         " WHERE request_id=? AND user_id=?",
         (
             mid,
-            _snapshot_records(candidates) if not recipient["snapshot_json"] else recipient["snapshot_json"],
-            now.isoformat(), int(req["id"]), uid,
+            _snapshot_records(candidates)
+            if not recipient["snapshot_json"]
+            else recipient["snapshot_json"],
+            now.isoformat(),
+            int(req["id"]),
+            uid,
         ),
     )
     pilot.repo.conn.commit()
-    pilot._finish_action(
-        akey, now, state="delivered", message_id=mid, kind="whois", tg_user_id=uid
-    )
+    pilot._finish_action(akey, now, state="delivered", message_id=mid, kind="whois", tg_user_id=uid)
     others = [m for m in old_ids if m != mid and m != previous]
     if previous and previous != mid and previous not in others:
         others.append(int(previous))
@@ -360,7 +376,7 @@ async def tick(pilot, now) -> None:
         for req in _open_requests(pilot.repo, pilot.cycle_date_str()):
             recipients = _ensure_recipients(pilot, req, now)
             for recipient in recipients:
-                if str(recipient["state"]) == "waiting":
+                if str(recipient["state"]) in ("waiting", "queued"):
                     await _deliver_invitation(pilot, req, recipient, now)
     await reconcile_pending(pilot, now)
 
@@ -369,7 +385,8 @@ async def reconcile_pending(pilot, now) -> None:
     repo = pilot.repo
     rows = repo.conn.execute(
         "SELECT * FROM yougile_whois_requests WHERE cycle_date=?"
-        " AND state='resolved' AND reconcile_state='pending' ORDER BY resolved_at, id",
+        " AND state IN ('resolved','open') AND reconcile_state='pending'"
+        " ORDER BY resolved_at, id",
         (pilot.cycle_date_str(),),
     ).fetchall()
     for req in rows:
@@ -377,8 +394,7 @@ async def reconcile_pending(pilot, now) -> None:
             # Вне окна привязка сохранена для будущих циклов; замороженную
             # сводку и просроченный опрос не трогаем.
             repo.conn.execute(
-                "UPDATE yougile_whois_requests SET reconcile_state='saved_for_future'"
-                " WHERE id=?",
+                "UPDATE yougile_whois_requests SET reconcile_state='saved_for_future' WHERE id=?",
                 (int(req["id"]),),
             )
             repo.conn.commit()
@@ -389,18 +405,22 @@ async def reconcile_pending(pilot, now) -> None:
             live = {t.uuid: t for t in res.items}
             if not res.complete:
                 continue
+            revoked_norm = str(req["revoked_norm"] or "")
+            revoked_uid = req["revoked_uid"]
             prepared = pilot._reconcile_prepare(
-                now, live_tasks=live, reason="0.2.2-whois-resolution"
+                now,
+                live_tasks=live,
+                reason="0.2.2-whois-resolution",
+                revoked_norm=revoked_norm,
+                revoked_uid=int(revoked_uid) if revoked_uid is not None else None,
             )
             result = pilot.activate_reconciled_plan(prepared, now)
             new_version = int(
-                result.get("new_version")
-                or result.get("version")
-                or prepared["new_version"]
+                result.get("new_version") or result.get("version") or prepared["new_version"]
             )
             repo.conn.execute(
                 "UPDATE yougile_whois_requests SET reconcile_state='done',"
-                " reconcile_version=? WHERE id=?",
+                " reconcile_version=?, revoked_norm='', revoked_uid=NULL WHERE id=?",
                 (new_version, int(req["id"])),
             )
             repo.conn.commit()
@@ -413,10 +433,88 @@ async def reconcile_pending(pilot, now) -> None:
             )
 
 
+async def revoke_and_reconcile(
+    pilot,
+    request_id: int,
+    *,
+    expected_chosen_id: int,
+    actor_id: int,
+    reason: str,
+    now,
+    reconcile: bool = True,
+) -> dict[str, Any]:
+    """Адресно отозвать ошибочную привязку и пересобрать активный план версией v+1."""
+    result = revoke_resolution(
+        pilot,
+        int(request_id),
+        expected_chosen_id=int(expected_chosen_id),
+        actor_id=int(actor_id),
+        reason=reason,
+        now=now,
+    )
+    if result.get("status") != "revoked":
+        return result
+    uid = int(expected_chosen_id)
+    own = pilot.repo.get_ui_owner(uid)
+    current = own["message_id"] if own is not None and own["message_id"] is not None else None
+    known = known_message_ids(pilot.repo, uid)
+    stale = [int(m) for m in known if int(m) != int(current or 0)]
+    if stale:
+        await retire(pilot.api, uid, stale, current=current)
+    if not reconcile:
+        pilot.repo.conn.execute(
+            "UPDATE yougile_whois_requests SET reconcile_state='', revoked_norm='',"
+            " revoked_uid=NULL"
+            " WHERE id=? AND cycle_date=? AND state='open'"
+            " AND reconcile_state='pending'",
+            (int(request_id), pilot.cycle_date_str()),
+        )
+        pilot.repo.conn.commit()
+        return result
+    try:
+        got = pilot._open_source().list_open_tasks()
+        if not got.complete:
+            result["reconcile"] = "source_incomplete"
+            pilot.repo.log(
+                "yougile_whois_reconcile_pending",
+                f"cycle={pilot.cycle_date_str()} request={int(request_id)}"
+                f" reason=source_incomplete",
+            )
+            return result
+        live = {t.uuid: t for t in got.items}
+        prepared = pilot._reconcile_prepare(
+            now,
+            live_tasks=live,
+            reason=f"0.2.3-whois-revoke:{int(request_id)}:{str(reason).strip()}",
+            revoked_norm=str(result.get("revoked_norm") or ""),
+            revoked_uid=int(expected_chosen_id),
+        )
+        activated = pilot.activate_reconciled_plan(prepared, now)
+        version = int(
+            activated.get("new_version") or activated.get("version") or prepared["new_version"]
+        )
+        pilot.repo.conn.execute(
+            "UPDATE yougile_whois_requests SET reconcile_state='done',"
+            " reconcile_version=?, revoked_norm='', revoked_uid=NULL"
+            " WHERE id=? AND cycle_date=?",
+            (version, int(request_id), pilot.cycle_date_str()),
+        )
+        pilot.repo.conn.commit()
+        result["reconciled"] = True
+        result["plan_version"] = version
+    except Exception as exc:  # noqa: BLE001
+        log.info("whois revoke reconcile failed: %s", type(exc).__name__)
+        pilot.repo.log(
+            "yougile_whois_reconcile_pending",
+            f"cycle={pilot.cycle_date_str()} request={int(request_id)}"
+            f" reason=revoke error={type(exc).__name__}",
+        )
+        result["reconcile"] = f"error:{type(exc).__name__}"
+    return result
+
+
 def _member_by_id(repo, uid: int):
-    return repo.conn.execute(
-        "SELECT * FROM members WHERE tg_user_id=?", (int(uid),)
-    ).fetchone()
+    return repo.conn.execute("SELECT * FROM members WHERE tg_user_id=?", (int(uid),)).fetchone()
 
 
 def _name_conflict(repo, norm: str, uid: int) -> bool:
@@ -442,16 +540,23 @@ def _resolve(pilot, req, resolver_id: int, chosen_id: int, now) -> str:
         return "forbidden"
     norm = str(req["norm_name"])
     conflict = _name_conflict(repo, norm, chosen_id)
+    raw = str(req["raw_name"]).strip()
+    added_alias = ""
     with repo.tx() as c:
         cur = c.execute(
             "UPDATE yougile_whois_requests SET state=?, resolution_user_id=?,"
-            " resolved_by=?, resolved_at=?, reconcile_state=?"
+            " resolved_by=?, resolved_at=?, reconcile_state=?,"
+            " resolution_added_alias=?, revoked_norm='', revoked_uid=NULL"
             " WHERE id=? AND cycle_date=? AND state='open'",
             (
                 "conflict" if conflict else "resolved",
-                int(chosen_id), int(resolver_id), now.isoformat(),
+                int(chosen_id),
+                int(resolver_id),
+                now.isoformat(),
                 "" if conflict else "pending",
-                int(req["id"]), pilot.cycle_date_str(),
+                "",
+                int(req["id"]),
+                pilot.cycle_date_str(),
             ),
         )
         if cur.rowcount != 1:
@@ -466,12 +571,21 @@ def _resolve(pilot, req, resolver_id: int, chosen_id: int, now) -> str:
                 variants = list(json.loads(row["name_variants"] or "[]"))
             except Exception:
                 variants = []
-            raw = str(req["raw_name"]).strip()
-            if raw and raw not in variants:
+            norm_raw = normalize_name(raw) if raw else ""
+            equivalent = bool(raw) and any(
+                normalize_name(str(v)) == norm_raw for v in variants
+            )
+            if raw and not equivalent:
                 variants.append(raw)
+                added_alias = raw
             c.execute(
                 "UPDATE members SET name_variants=?, updated_at=? WHERE tg_user_id=?",
                 (json.dumps(variants, ensure_ascii=False), now.isoformat(), int(chosen_id)),
+            )
+            c.execute(
+                "UPDATE yougile_whois_requests SET resolution_added_alias=?"
+                " WHERE id=? AND cycle_date=?",
+                (added_alias, int(req["id"]), pilot.cycle_date_str()),
             )
         c.execute(
             "UPDATE yougile_whois_recipients SET state='answered', updated_at=?"
@@ -484,6 +598,104 @@ def _resolve(pilot, req, resolver_id: int, chosen_id: int, now) -> str:
         f" chosen={int(chosen_id)} resolver={int(resolver_id)}",
     )
     return "conflict" if conflict else "resolved"
+
+
+def revoke_resolution(
+    pilot,
+    request_id: int,
+    *,
+    expected_chosen_id: int,
+    actor_id: int,
+    reason: str,
+    now,
+) -> dict[str, Any]:
+    """Адресно отозвать ошибочную привязку имени с аудитом и открыть вопрос заново.
+
+    Сохраняет остальные варианты имени, историю версий плана и ответы по
+    другим парам (UUID карточки, Telegram ID). Старый экран WhoIs гасится:
+    его message_id снимается с получателя, поэтому прежний callback отвергается.
+    """
+    repo = pilot.repo
+    if not str(reason or "").strip():
+        raise ValueError("reason required")
+    admin = int(getattr(pilot.settings, "admin_user_id", 0) or 0)
+    if admin <= 0 or int(actor_id) != admin:
+        return {"status": "forbidden"}
+    req = repo.conn.execute(
+        "SELECT * FROM yougile_whois_requests WHERE id=? AND cycle_date=?",
+        (int(request_id), pilot.cycle_date_str()),
+    ).fetchone()
+    if req is None:
+        return {"status": "not_found"}
+    if str(req["state"]) != "resolved":
+        return {"status": "not_resolved"}
+    if int(req["resolution_user_id"] or 0) != int(expected_chosen_id):
+        return {"status": "mapping_mismatch"}
+    cycle = pilot._cycle_row()
+    if cycle is not None and cycle["summary_frozen_at"]:
+        return {"status": "summary_frozen"}
+    norm = str(req["norm_name"])
+    chosen = _member_by_id(repo, int(expected_chosen_id))
+    if chosen is None:
+        return {"status": "member_missing"}
+    try:
+        variants = list(json.loads(chosen["name_variants"] or "[]"))
+    except Exception:
+        variants = []
+    raw_name = str(req["raw_name"]).strip()
+    added_alias = req["resolution_added_alias"]
+    if added_alias is None:
+        # Записи 0.2.2 не хранили provenance: удаляем только точное значение
+        # raw_name, не затрагивая ранее существовавшие варианты с той же
+        # нормализацией.
+        kept = [v for v in variants if str(v).strip() != raw_name]
+    elif str(added_alias) == "":
+        kept = list(variants)
+    else:
+        kept = [v for v in variants if str(v).strip() != str(added_alias).strip()]
+    removed = len(kept) != len(variants)
+    resolver = int(req["resolved_by"] or req["resolution_user_id"] or 0)
+    detail = (
+        f"cycle={pilot.cycle_date_str()} request={int(request_id)}"
+        f" chosen={int(expected_chosen_id)} resolver={resolver}"
+        f" actor={int(actor_id)} removed_alias={'yes' if removed else 'no'}"
+        f" reason={str(reason).strip()}"
+    )
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE members SET name_variants=?, updated_at=? WHERE tg_user_id=?",
+            (json.dumps(kept, ensure_ascii=False), now.isoformat(), int(expected_chosen_id)),
+        )
+        c.execute(
+            "UPDATE yougile_whois_requests SET state='open', resolution_user_id=NULL,"
+            " resolved_by=NULL, resolved_at=NULL, reconcile_state='pending',"
+            " reconcile_version=NULL, resolution_added_alias=NULL,"
+            " reopen_round=COALESCE(reopen_round,0)+1,"
+            " revoked_norm=?, revoked_uid=?"
+            " WHERE id=? AND cycle_date=?",
+            (norm, int(expected_chosen_id), int(request_id), pilot.cycle_date_str()),
+        )
+        c.execute(
+            "UPDATE yougile_whois_recipients SET state='closed', mode='done',"
+            " message_id=NULL, updated_at=? WHERE request_id=? AND user_id=?",
+            (now.isoformat(), int(request_id), resolver),
+        )
+        c.execute(
+            "UPDATE yougile_whois_recipients SET state='queued', mode='list', page=0,"
+            " message_id=NULL, updated_at=? WHERE request_id=? AND user_id<>?"
+            " AND state IN ('queued','invited','opened','waiting')",
+            (now.isoformat(), int(request_id), resolver),
+        )
+        c.execute(
+            "INSERT INTO event_log(at, kind, detail) VALUES(?,?,?)",
+            (now.astimezone(UTC).isoformat(), "yougile_whois_revoked", detail),
+        )
+    return {
+        "status": "revoked",
+        "removed_alias": removed,
+        "kept_variants": len(kept),
+        "revoked_norm": norm,
+    }
 
 
 def _active_recipient(repo, cycle_date: str, user_id: int, request_id: int):
@@ -521,7 +733,10 @@ async def _restore_screen(pilot, uid: int, ver: int, mid: int, now) -> None:
 async def _edit_recipient(pilot, uid: int, mid: int, screen, now) -> bool:
     try:
         await pilot.api.edit_message_text(
-            uid, int(mid), screen.text, screen.reply_markup,
+            uid,
+            int(mid),
+            screen.text,
+            screen.reply_markup,
             parse_mode=screen.parse_mode,
             disable_web_page_preview=True,
         )

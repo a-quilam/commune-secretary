@@ -977,6 +977,22 @@ class App:
         )
         await self._apply_text_result(user_id, chat_id, result, msg.get("message_id"))
 
+    def _yougile_owned_screen(
+        self, user_id: int | None, message_id: int | None
+    ) -> bool:
+        """Текущее сообщение является экраном пилота или его админки."""
+        if self.yougile is None or user_id is None or message_id is None:
+            return False
+        from .ui_owner import owner as _owner
+
+        own = _owner(self.repo, int(user_id))
+        if not own or not own.get("message_id"):
+            return False
+        if int(own["message_id"]) != int(message_id):
+            return False
+        kind = str(own.get("kind") or "")
+        return kind.startswith("yougile:") or kind.startswith("legacy:admin")
+
     async def _handle_callback_query(
         self,
         cq: dict,
@@ -1009,6 +1025,36 @@ class App:
             return
         # 0.2.2: единственный канонический экран. Старые кнопки не мутируют
         # данные и не редактируют устаревшее сообщение выше актуального.
+        pilot_cb = self.yougile is not None and self.yougile.is_own_callback(data)
+        if pilot_cb and user_id is not None and message_id is not None:
+            from .ui_owner import owner as _owner
+
+            own = _owner(self.repo, int(user_id))
+            have_owner = bool(own and own.get("message_id"))
+            outside_window = chat_id != user_id
+            stale = outside_window or (
+                have_owner and int(own["message_id"]) != int(message_id)
+            )
+            if stale:
+                from .ui_owner import retire as _retire_ui
+
+                await self._answer(cq_id, "⏳ Эти кнопки устарели")
+                await _retire_ui(self.api, int(user_id), [int(message_id)])
+                if (
+                    not outside_window
+                    and have_owner
+                    and str(own.get("kind") or "").startswith("yougile:")
+                ):
+                    try:
+                        await self.yougile.restore_current(
+                            int(user_id),
+                            event_at or self.clock.now(),
+                            message_id=int(own["message_id"]),
+                        )
+                    except Exception:
+                        log.exception("актуализация канонического экрана не удалась")
+                self.repo.finish_callback(cq_id)
+                return
         if user_id is not None and chat_id == user_id and message_id is not None:
             from .ui_owner import owner as _owner
             from .ui_owner import retire as _retire_ui
@@ -1066,19 +1112,36 @@ class App:
                 or data == "mn"
                 or (data.startswith("qs") and (len(data) == 2 or data[2:].isdigit()))
             )
-            and self.yougile.start_screen_enabled(
-                int(user_id), now=event_at or self.clock.now()
+            and (
+                self.yougile.start_screen_enabled(
+                    int(user_id), now=event_at or self.clock.now()
+                )
+                or self._yougile_owned_screen(int(user_id), message_id)
             )
         ):
             # прежние кнопки «Мои вопросы»/«Главное»/«Как это работает» ведут
-            # в новый единый список активного плана, а не в legacy-модель
+            # в новый единый список активного плана, а не в legacy-модель.
+            # Возврат из админки между циклами не должен уводить в legacy:
+            # владение сообщением важнее окна рассылки, а вне окна доступна
+            # актуальная справка (единственный экран пилота без замороженного плана).
+            now_cb = event_at or self.clock.now()
+            in_window = self.yougile.start_screen_enabled(int(user_id), now=now_cb)
+            if data == "hp":
+                view_kind = "help"
+            elif data.startswith("qs") and in_window:
+                view_kind = "list"
+            elif data == "mn" and in_window:
+                view_kind = "menu"
+            else:
+                view_kind = "help"
             try:
                 await self._answer(cq_id, None)
                 await self.yougile.show_start(
                     int(user_id),
-                    event_at or self.clock.now(),
+                    now_cb,
                     update_id=update_id,
-                    view_kind="help" if data == "hp" else "list" if data.startswith("qs") else "menu",
+                    view_kind=view_kind,
+                    message_id=int(message_id) if message_id is not None else None,
                 )
             except Exception:
                 log.exception("сбой перехода legacy-кнопки в UI пилота")
@@ -1102,8 +1165,11 @@ class App:
             if (
                 data == "am"
                 and message_id is not None
-                and self.yougile.start_screen_enabled(
-                    int(user_id), now=event_at or self.clock.now()
+                and (
+                    self.yougile.start_screen_enabled(
+                        int(user_id), now=event_at or self.clock.now()
+                    )
+                    or self._yougile_owned_screen(int(user_id), message_id)
                 )
             ):
                 self.repo.set_ui_state(int(user_id), chat_id, int(message_id), {"s": "main"})

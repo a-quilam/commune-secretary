@@ -183,6 +183,18 @@ class BotApi:
             fields["message_thread_id"] = message_thread_id
         return await self._call_multipart("sendDocument", files, fields)
 
+    async def edit_message_reply_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        reply_markup: dict | None = None,
+        **extra,
+    ) -> dict:
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, **extra}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return await self.call("editMessageReplyMarkup", payload)
+
     async def delete_message(self, chat_id: int, message_id: int) -> dict:
         return await self.call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 

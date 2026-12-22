@@ -212,7 +212,11 @@ def render_list(tasks: Sequence[Task], answers: Mapping[str, Answer], *, tag: st
     return _screen(f"<b>Мои поручения</b>\n\nОтвечено: {answered_count(tasks, answers)} из {len(tasks)}", rows)
 
 
-def render_help(*, tag: str, version: int) -> Screen:
+def render_help(*, tag: str, version: int, is_admin: bool = False) -> Screen:
+    rows = []
+    if is_admin:
+        rows.append([button("⚙️ Администрирование", "am")])
+    rows.append([button("‹ Главное", callback("m", tag, 0, version))])
     return _screen("Выбери статус поручения. После ответа откроется следующее неотвеченное.\n"
                    "Добавить или изменить комментарий и ответ можно через «Мои поручения» до 21:30.",
-                   [[button("‹ Главное", callback("m", tag, 0, version))]])
+                   rows)

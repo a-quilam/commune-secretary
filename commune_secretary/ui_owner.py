@@ -63,8 +63,7 @@ def _known_from_tables(repo, user_id: int) -> list[int]:
         pass
     try:
         rows = repo.conn.execute(
-            "SELECT message_id FROM yougile_delivery"
-            " WHERE tg_user_id=? AND message_id IS NOT NULL",
+            "SELECT message_id FROM yougile_delivery WHERE tg_user_id=? AND message_id IS NOT NULL",
             (int(user_id),),
         ).fetchall()
         ids.extend(int(r["message_id"]) for r in rows if r["message_id"])
@@ -128,19 +127,21 @@ def is_current(repo, user_id: int, message_id: int | None, *, bootstrap: bool = 
 
 
 async def retire(api, user_id: int, message_ids: Iterable[int], current: int | None = None) -> None:
-    """Погасить клавиатуры старых известных экранов (delete или markup=None)."""
+    """Погасить клавиатуры старых известных экранов, сохраняя историю чата.
+
+    История не удаляется: снимается только inline-клавиатура через
+    editMessageReplyMarkup. Если Telegram не даёт отредактировать сообщение,
+    его старые callbacks всё равно отвергаются проверкой владельца экрана.
+    """
     for mid in message_ids:
         if not mid or int(mid) <= 0 or (current and int(mid) == int(current)):
             continue
         try:
-            await api.delete_message(int(user_id), int(mid))
+            edit_kb = getattr(api, "edit_message_reply_markup", None)
+            if edit_kb is not None:
+                await edit_kb(int(user_id), int(mid), None)
         except Exception:
-            try:
-                edit_kb = getattr(api, "edit_message_reply_markup", None)
-                if edit_kb is not None:
-                    await edit_kb(int(user_id), int(mid), None)
-            except Exception:
-                pass
+            log.info("старый экран %s не отредактирован", mid)
 
 
 async def switch_owner(

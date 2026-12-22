@@ -421,6 +421,24 @@ async def test_021_reconcile_new_recipient_fallback_and_rollback(tmp_path):
         # повторный тик не создаёт ещё один экран
         await p.tick(msk(2026, 12, 22, 13, 6))
         assert len(api.messages(U1, "sendMessage")) == before_sends + 1
+        # кнопки старого заменённого экрана инвалидированы
+        tag = p._cycle_tag()
+        await p.handle_callback(
+            "oldbtn",
+            U1,
+            U1,
+            poll3["message_id"],
+            f"yg:s:{tag}:0:1:d",
+            msk(2026, 12, 22, 13, 6, 30),
+            update_id=999,
+        )
+        assert (
+            repo.conn.execute(
+                "SELECT COUNT(*) FROM yougile_answers WHERE tg_user_id=? AND plan_version=3",
+                (U1,),
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         api.edit_message_text = real_edit
     # rollback активной версии на v1: рабочая история и ответы не разрушены

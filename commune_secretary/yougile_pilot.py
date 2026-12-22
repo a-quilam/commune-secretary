@@ -1895,9 +1895,12 @@ class YougilePilot:
                     return int(message_id)
                 log.info("yougile ui edit failed: %s", type(exc).__name__)
                 # Заменяющий экран — только при доказанно окончательном 400
-                # (например, message to edit not found). Таймаут/5xx/429
-                # неоднозначны: слепой дубль запрещён.
-                if int(getattr(exc, "status", 0) or 0) != 400:
+                # «message to edit not found». Прочие 400 (parse entities,
+                # can't be edited), 429, 5xx и таймауты не доказывают потерю
+                # экрана: слепой дубль запрещён.
+                desc = str(getattr(exc, "description", "") or exc).lower()
+                status = int(getattr(exc, "status", 0) or 0)
+                if not (status == 400 and ("not found" in desc or "message to edit" in desc)):
                     return None
         if not allow_send:
             return None
@@ -2386,6 +2389,7 @@ class YougilePilot:
             return True
         async with lock:
             last_status: int | None = None
+            last_desc = ""
             for _attempt in range(5):
                 cycle = self._cycle_row()
                 if cycle is None or int(cycle["plan_version"] or 0) != int(ver):
@@ -2464,6 +2468,7 @@ class YougilePilot:
                     desc = str(getattr(exc, "description", "") or exc).lower()
                     failed = "not modified" not in desc
                     last_status = int(getattr(exc, "status", 0) or 0)
+                    last_desc = desc
                     if failed:
                         log.info("yougile ui edit failed: %s", type(exc).__name__)
                 post = self._ui_state(user_id, ver)
@@ -2496,7 +2501,10 @@ class YougilePilot:
             # Окончательный отказ edit: заменяющий экран создаём только для
             # доказанно окончательного 400. При неоднозначном таймауте/5xx/429
             # оставляем старый экран и помечаем refresh_pending для повтора.
-            if last_status != 400:
+            if not (
+                last_status == 400
+                and ("not found" in last_desc or "message to edit" in last_desc)
+            ):
                 self.repo.conn.execute(
                     "UPDATE yougile_polls SET refresh_pending=1"
                     " WHERE cycle_date=? AND tg_user_id=? AND version=?",
@@ -2540,10 +2548,12 @@ class YougilePilot:
         if message_id is None:
             return False
         poll = self._ui_poll_row(user_id, ver)
-        if poll is not None and int(message_id) in {
-            int(x) for x in (poll["message_id"], poll["active_message_id"]) if x
-        }:
-            return True
+        if poll is not None:
+            # После замены/перехода активен только current screen; старые
+            # кнопки инвалидируются (повторный клик получит «устарело»).
+            active = poll["active_message_id"] or poll["message_id"]
+            if active is not None and int(message_id) == int(active):
+                return True
         row = self._ui_screen_row(user_id, ver)
         if row is not None and row["message_id"] is not None and int(message_id) == int(row["message_id"]):
             return True

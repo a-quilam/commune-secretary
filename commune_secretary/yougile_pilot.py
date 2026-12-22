@@ -1846,12 +1846,16 @@ class YougilePilot:
                 self._finish_action(akey, now, state="not_delivered", error=f"429:{desc_short}")
                 return "not_delivered"
             delay = 30
-            with contextlib.suppress(Exception):
-                import re
+            explicit = getattr(exc, "retry_after", None)
+            if isinstance(explicit, int) and explicit > 0:
+                delay = max(5, min(explicit, 86400))
+            else:
+                with contextlib.suppress(Exception):
+                    import re
 
-                m = re.search(r"retry_after[^0-9]*(\d+)", desc.lower())
-                if m:
-                    delay = max(5, min(int(m.group(1)), 86400))
+                    m = re.search(r"retry[\s_]+after[^0-9]*(\d+)", desc.lower())
+                    if m:
+                        delay = max(5, min(int(m.group(1)), 86400))
             if deadline is not None and now + timedelta(seconds=delay) >= deadline:
                 self._finish_action(akey, now, state="not_delivered", error=f"429:{desc_short}")
                 return "not_delivered"
@@ -1863,6 +1867,13 @@ class YougilePilot:
                 not_before=now + timedelta(seconds=delay),
             )
             return "retry"
+        if status == 408:
+            # Request Timeout is ambiguous: the server may have accepted the
+            # request; never resend automatically or try a fallback renderer.
+            self._finish_action(
+                akey, now, state="delivery_unknown", error=f"{status}:{desc_short}"
+            )
+            return "delivery_unknown"
         if 400 <= status < 500:
             self._finish_action(
                 akey,
@@ -4308,26 +4319,42 @@ class YougilePilot:
                     self.repo.meta_set(flag, "1")
                 return
         multi = len(parts) > 1
+        part_keys = [f"{akey}:part:{i + 1}:{len(parts)}" for i in range(len(parts))]
         # An old summary used the single base key. Never turn an already
-        # delivered/ambiguous legacy ledger row into a new multipart resend.
+        # delivered/ambiguous legacy ledger row into a new multipart resend;
+        # a retryable legacy prepared/429 row may continue with base as part 1.
         legacy_row = self.repo.conn.execute(
-            "SELECT state FROM yougile_delivery WHERE action_key=?", (akey,)
+            "SELECT state, not_before FROM yougile_delivery WHERE action_key=?", (akey,)
         ).fetchone()
         if legacy_row is not None:
-            if multi:
-                return
-            if legacy_row["state"] in (
-                "delivered",
+            legacy_state = legacy_row["state"]
+            if legacy_state in (
                 "delivery_unknown",
                 "sending",
                 "not_delivered",
                 "rich_rejected",
             ):
                 return
-        keys = (
-            [f"{akey}:part:{i + 1}:{len(parts)}" for i in range(len(parts))]
-            if multi else [akey]
-        )
+            if legacy_state == "delivered":
+                if not multi:
+                    return
+                existing_parts = self.repo.conn.execute(
+                    "SELECT state FROM yougile_delivery WHERE action_key IN ("
+                    + ",".join("?" for _ in part_keys)
+                    + ")",
+                    tuple(part_keys),
+                ).fetchall()
+                if not existing_parts:
+                    return
+                if all(r["state"] == "delivered" for r in existing_parts):
+                    return
+                keys = [akey, *part_keys[1:]]
+            elif legacy_state in ("prepared", "retry"):
+                keys = [akey, *part_keys[1:]] if multi else [akey]
+            else:
+                return
+        else:
+            keys = part_keys if multi else [akey]
         # Prepare every part once, so restart/retry can deliver only the
         # missing pieces and never resends a part with an unknown outcome.
         with self.repo.tx() as c:
@@ -4488,6 +4515,9 @@ class YougilePilot:
             "rich_exceeds_limits": rich_exceeds,
             "requires_attachment": attachment_required,
             "fallback_available": not old_rb.exceeds_limits,
+            # Freeze the exact old-renderer payload in cycle metadata.  A
+            # retry must not accept replacement artifact content.
+            "fallback_rich": old_rb.rich_message if not old_rb.exceeds_limits else None,
             "diagnostics": [e.get("code") for e in out.diagnostics.entries][:20],
         }
         _write_private(self._art_dir() / "protocol.txt", text)
@@ -4592,11 +4622,14 @@ class YougilePilot:
         info = meta.get("info") if isinstance(meta, dict) else {}
         if not isinstance(info, dict) or not info.get("fallback_available"):
             return "unavailable"
-        path = self._art_dir() / "protocol.fallback.rich.json"
-        try:
-            fallback = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return "unavailable"
+        fallback = info.get("fallback_rich")
+        if fallback is None:
+            path = self._art_dir() / "protocol.fallback.rich.json"
+            try:
+                fallback = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return "unavailable"
+        fallback = json.loads(json.dumps(fallback, ensure_ascii=False))
         if isinstance(fallback, dict) and fallback.get("blocks") is not None:
             fallback.setdefault("skip_entity_detection", True)
         if measure_message(fallback)["errors"]:
@@ -4611,13 +4644,17 @@ class YougilePilot:
                 (key, self.cycle_date_str(), "protocol", "prepared", payload_hash, _py_iso(now), _py_iso(now)),
             )
         lrow = self.repo.conn.execute(
-            "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
+            "SELECT state, payload_hash FROM yougile_delivery WHERE action_key=?", (key,)
         ).fetchone()
         state = lrow["state"] if lrow else "prepared"
         if state == "delivered":
             return "delivered"
         if state not in ("prepared", "retry"):
             return "delivery_unknown" if state in ("delivery_unknown", "sending") else "not_delivered"
+        if lrow is not None and lrow["payload_hash"] and lrow["payload_hash"] != payload_hash:
+            # A retry may only reuse the exact payload that was frozen when
+            # the fallback ledger row was created.
+            return "unavailable"
         now = self._fresh_now(now)
         if now > self.bounds["protocol_retry_until"]:
             self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
@@ -4844,8 +4881,7 @@ class YougilePilot:
                     item["kind"] == "message"
                     and item["index"] == 0
                     and delivered_messages == 0
-                    and 400 <= status < 500
-                    and status != 429
+                    and status == 400
                 )
                 outcome = self._retry_or_fail(key, now, exc, self.bounds["protocol_retry_until"])
                 if can_fallback:
@@ -4862,7 +4898,7 @@ class YougilePilot:
                 elif outcome == "delivery_unknown":
                     self._update_cycle(now, protocol_state="delivery_unknown")
                 else:
-                    rejected = 400 <= status < 500 and status != 429
+                    rejected = status == 400
                     self._update_cycle(
                         now,
                         protocol_state=(
@@ -4979,16 +5015,21 @@ class YougilePilot:
                             "SELECT state FROM yougile_delivery WHERE action_key=?",
                             (summary_akey,),
                         ).fetchone()
-                        published = bool(srow and srow["state"] == "delivered")
-                        if not published:
-                            part_rows = c.execute(
-                                "SELECT state FROM yougile_delivery"
-                                " WHERE kind='summary' AND action_key LIKE ?",
-                                (summary_akey + ":part:%",),
-                            ).fetchall()
-                            published = bool(part_rows) and all(
+                        part_rows = c.execute(
+                            "SELECT state FROM yougile_delivery"
+                            " WHERE kind='summary' AND action_key LIKE ?",
+                            (summary_akey + ":part:%",),
+                        ).fetchall()
+                        base_ok = bool(srow and srow["state"] == "delivered")
+                        if part_rows:
+                            published = base_ok and all(
                                 r["state"] == "delivered" for r in part_rows
+                            ) or (
+                                srow is None
+                                and all(r["state"] == "delivered" for r in part_rows)
                             )
+                        else:
+                            published = base_ok
                         frow = c.execute("SELECT value FROM meta WHERE key=?", (flag,)).fetchone()
                         if not published and not (frow and frow["value"] == "1"):
                             c.execute(

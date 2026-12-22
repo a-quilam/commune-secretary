@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections import Counter, OrderedDict
 from datetime import date
@@ -48,9 +49,19 @@ def _norm(s):
     )
 
 
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
 def _name(value):
     s = str(value or "").strip()
     return s.capitalize() if s.isupper() else s
+
+
+def _is_technical(value):
+    s = str(value or "").strip()
+    return bool(_UUID_RE.fullmatch(s)) or s.startswith(("yougile:", "yougile_user:"))
 
 
 def _plural(n, one, few, many):
@@ -75,7 +86,7 @@ def build_snapshot(
     No live YouGile lookup, no matching by display name, no write. The existing
     ready_recipients gate remains authoritative; raw names are display evidence.
     """
-    from ..yougile.links import task_url
+    from ..yougile.links import PUBLIC_ID_RE, task_url
 
     allowed = {
         (r["tg_user_id"], str(i["task_uuid"])) for r in plan["ready_recipients"] for i in r["items"]
@@ -108,7 +119,7 @@ def build_snapshot(
             name = _name(p.get("raw_name") or p.get("member_display_name"))
             # Never render technical IDs as people. Unknown native refs without
             # a name are evidence, not automatically a separate human.
-            if name.startswith(("yougile:", "yougile_user:")):
+            if _is_technical(name):
                 name = ""
             if not tid and not name:
                 unmapped_native = True
@@ -142,13 +153,21 @@ def build_snapshot(
             notes.append("unresolved_native")
         if notes:
             card_notes[uuid] = notes
-        # Links are generated only from the approved team base and public ID;
-        # a URL stored in an older plan is not itself proof of the team.
-        url = task_url(team_base, item.get("public_id")) if links_verified else None
+        # Links and labels are generated only from the approved team base and
+        # a syntactically valid public ID; malformed technical IDs/UUIDs stay
+        # out of the public message.
+        raw_pid = item.get("public_id")
+        public_id = (
+            str(raw_pid) if raw_pid is not None and PUBLIC_ID_RE.fullmatch(str(raw_pid)) else None
+        )
+        url = task_url(team_base, public_id) if links_verified and public_id else None
+        raw_title = str(item.get("title") or "")
+        if _is_technical(raw_title):
+            raw_title = ""
         base = {
             "task_uuid": uuid,
-            "public_id": item.get("public_id"),
-            "title": item.get("title") or "",
+            "public_id": public_id,
+            "title": raw_title,
             "url": url,
             "merge_code": item.get("merge_code"),
         }
@@ -376,26 +395,47 @@ def _summary_units(snapshot):
             first = rs[0]
             url = first.get("url") if links_verified else None
             title = title_link(first.get("title"), url, first.get("public_id"))
-            card: list[dict] = []
-            if section == "Без ответственного":
-                card.append(para(title))
-            elif shared_unsent:
-                card.append(para([title, " — ", ", ".join(str(r["assignee"]) for r in rs)]))
-            elif section == "Не удалось опросить" and len(rs) == 1 and not first.get("comment"):
-                card.append(para([title, " — ", *_line(first)]))
-            else:
-                card.append(para(title))
-                for r in rs:
-                    line = _line(r)
-                    if line:
-                        card.append(para(line))
-                    if r.get("comment"):
-                        card.append(quote(r["comment"]))
+            notes: list[dict] = []
             for code in card_notes.get(first.get("task_uuid"), []):
                 phrase = note_text.get(code)
-                if phrase and phrase not in visible_text(card):
-                    card.append(para(phrase))
-            units.append({"blocks": card, "section": section, "repeat": card[0]})
+                if phrase and phrase not in visible_text(notes):
+                    notes.append(para(phrase))
+            if section == "Без ответственного":
+                card = [para(title), *notes]
+                units.append({"blocks": card, "section": section})
+            elif shared_unsent:
+                card = [
+                    para([title, " — ", ", ".join(str(r["assignee"]) for r in rs)]),
+                    *notes,
+                ]
+                units.append({"blocks": card, "section": section})
+            elif section == "Не удалось опросить" and len(rs) == 1 and not first.get("comment"):
+                card = [para([title, " — ", *_line(first)]), *notes]
+                units.append({"blocks": card, "section": section})
+            else:
+                title_block = para(title)
+                card_title_blocks = [title_block, *notes]
+                units.append({"blocks": card_title_blocks, "section": section})
+                for r in rs:
+                    line = _line(r)
+                    row_blocks: list[dict] = []
+                    line_block = None
+                    if line:
+                        line_block = para(line)
+                        row_blocks.append(line_block)
+                    if r.get("comment"):
+                        row_blocks.append(quote(r["comment"]))
+                    if not row_blocks:
+                        continue
+                    continue_ctx = [title_block, *([line_block] if line_block is not None else [])]
+                    units.append(
+                        {
+                            "blocks": row_blocks,
+                            "section": section,
+                            "repeat": card_title_blocks,
+                            "continue_repeat": continue_ctx,
+                        }
+                    )
     footer = [
         divider(),
         para(

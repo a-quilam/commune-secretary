@@ -659,3 +659,285 @@ async def test_024_review_fakeapi_validates_dict_richtext():
         await api.send_rich_message(CHAT, bad)
     ok = {"blocks": [{"type": "paragraph", "text": {"type": "bold", "text": "ok"}}]}
     assert (await api.send_rich_message(CHAT, ok))["message_id"]
+
+
+@pytest.mark.asyncio
+async def test_024_review2_408_is_ambiguous_no_fallback(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path, source=FakeSource(pages=[_page("")]))
+    api.fail("sendRichMessage", TelegramError(408, "Request Timeout"))
+    await p.tick(msk(2026, 12, 23, 6, 0))
+    assert p._cycle_row()["protocol_state"] == "delivery_unknown"
+    assert _rich_messages(api) == []
+    rows = repo.conn.execute("SELECT state FROM yougile_delivery WHERE kind='protocol'").fetchall()
+    assert len(rows) == 1 and rows[0]["state"] == "delivery_unknown"
+
+
+def test_024_review2_uuid_not_in_public_summary():
+    uuid = "12345678-1234-1234-1234-123456789abc"
+    item = _item(1, [_ref(uuid, 10)], [10])
+    item["public_id"] = uuid
+    item["title"] = uuid
+    s = _snapshot([item], {10: "delivered"}, {(10, "t1"): {"status": "done"}})
+    blob = json.dumps(render_summary_rich(s), ensure_ascii=False)
+    assert uuid not in blob
+
+
+def test_024_review2_agenda_decisions_in_fallback_and_strict_text():
+    from commune_secretary.meeting.models import (
+        Decision,
+        DecisionKind,
+        Disposition,
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+    from commune_secretary.meeting.rendering import (
+        build_rich_message,
+        render_strict_text,
+    )
+
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-22",
+        header=MeetingHeader(meeting_date="2026-12-22"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(
+                    task_uuid="a",
+                    public_id="DEMO-1",
+                    title="Повестка",
+                    url="https://ru.yougile.com/team/demo/#DEMO-1",
+                ),
+                section=Section.OLD_QUESTIONS,
+                origin=QuestionOrigin.OLD,
+                membership=Membership.AGENDA_ONLY,
+                disposition=Disposition.UNKNOWN,
+                decision_kind=DecisionKind.CONFIRMED_CURRENT,
+                decisions=[
+                    Decision(text="Решение из повестки", source_type="page", belongs_to="current"),
+                    Decision(
+                        text="Старая запись",
+                        source_type="comment",
+                        belongs_to="historical",
+                        recorded_date="24.11",
+                    ),
+                ],
+            )
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-22"),
+    )
+    doc = ProtocolDoc(meeting=m, generated_from_version="test")
+    strict = render_strict_text(doc)
+    old = visible_text(build_rich_message(doc).rich_message)
+    for text in (strict, old):
+        assert "Решение из повестки" in text
+        assert "Старая запись" in text
+
+
+def test_024_review2_table_row_order_with_huge_cell():
+    from commune_secretary.publication_blocks import heading
+    from commune_secretary.publication_delivery import pack_units
+
+    header = [
+        {"text": "H" * 300, "align": "left", "valign": "top", "is_header": True},
+        {"text": "I" * 300, "align": "left", "valign": "top", "is_header": True},
+    ]
+    first = [
+        {"text": "FIRST", "align": "left", "valign": "top"},
+        {"text": "x", "align": "left", "valign": "top"},
+    ]
+    second = [
+        {"text": "SECOND" + "x" * 32200, "align": "left", "valign": "top"},
+        {"text": "y", "align": "left", "valign": "top"},
+    ]
+    last = [
+        {"text": "LAST", "align": "left", "valign": "top"},
+        {"text": "z", "align": "left", "valign": "top"},
+    ]
+    msgs = pack_units(
+        [heading("T", 1)],
+        [
+            {
+                "blocks": [
+                    {
+                        "type": "table",
+                        "cells": [header, first, second, last],
+                        "is_bordered": True,
+                        "is_compact": True,
+                    }
+                ],
+                "section": None,
+            }
+        ],
+        None,
+        continuation_factory=lambda tag: [heading(f"T — {tag}", 1)],
+    )
+    assert all(valid_message(m) for m in msgs)
+    text = "\n".join(visible_text(m) for m in msgs)
+    assert text.index("FIRST") < text.index("SECOND") < text.index("LAST")
+
+
+@pytest.mark.asyncio
+async def test_024_review2_botapi_retry_after_parameter_honored():
+    import httpx
+
+    from commune_secretary.tg.api import BotApi
+    from commune_secretary.tg.api import TelegramError as ApiError
+
+    def handler(request):
+        return httpx.Response(
+            429,
+            json={
+                "ok": False,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 120",
+                "parameters": {"retry_after": 120},
+            },
+        )
+
+    api = BotApi(
+        "x",
+        base_url="https://api.test",
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(ApiError) as ei:
+        await api.send_message(1, "hi")
+    assert ei.value.retry_after == 120
+    await api.aclose()
+
+
+@pytest.mark.asyncio
+async def test_024_review2_legacy_prepared_summary_retries_exactly_once(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await p._freeze_summary(msk(2026, 12, 22, 21, 30))
+    snap = json.loads(p._cycle_row()["summary_snapshot"])
+    snap["rows"][0]["comment"] = "x" * 70000
+    snap.pop("rich_message", None)
+    snap.pop("rich_messages", None)
+    base = f"yougile:{p.cycle_date_str()}:summary:{CHAT}:{THREAD}"
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_cycles SET summary_snapshot=? WHERE cycle_date=?",
+            (json.dumps(snap, ensure_ascii=False), p.cycle_date_str()),
+        )
+        c.execute("DELETE FROM yougile_delivery WHERE kind='summary'")
+        c.execute(
+            "INSERT INTO yougile_delivery(action_key, cycle_date, kind, state, created_at, updated_at)"
+            " VALUES(?,?,'summary','prepared','x','x')",
+            (base, p.cycle_date_str()),
+        )
+    await p.tick(msk(2026, 12, 22, 21, 30))
+    sends = _rich_messages(api)
+    assert len(sends) == 3
+    rows = {
+        r["action_key"]: r["state"]
+        for r in repo.conn.execute(
+            "SELECT action_key, state FROM yougile_delivery WHERE kind='summary'"
+        )
+    }
+    assert rows[base] == "delivered"
+    assert len([k for k, v in rows.items() if k.endswith(":part:2:3") and v == "delivered"]) == 1
+    await p.tick(msk(2026, 12, 22, 21, 31))
+    assert len(_rich_messages(api)) == 3
+
+
+def test_024_review2_split_card_attribution_and_title_once_per_part():
+    s = _snapshot(
+        [_item(1, [_ref("Аня", 10), _ref("Боря", 20)], [10, 20])],
+        {10: "delivered", 20: "delivered"},
+        {(10, "t1"): {"status": "blocked", "comment": "x" * 64000}, (20, "t1"): {"status": "done"}},
+    )
+    parts = render_summary_messages(s)
+    assert len(parts) >= 2 and all(valid_message(p) for p in parts)
+    for part in parts:
+        text = visible_text(part)
+        assert text.count("Задача 1") <= 1
+    with_comment = [visible_text(p) for p in parts if "xxxx" in visible_text(p)]
+    assert len(with_comment) == 2
+    for text in with_comment:
+        assert "Задача 1" in text and "Аня" in text
+
+
+@pytest.mark.asyncio
+async def test_024_review2_fallback_payload_frozen_across_retry(tmp_path):
+    from tests.fake_env import FakeApi
+
+    class SeqApi(FakeApi):
+        def __init__(self):
+            super().__init__()
+            self.pending_errors = [
+                TelegramError(400, "Bad Request: unknown block"),
+                TelegramError(429, "retry_after 5"),
+            ]
+
+        async def send_rich_message(self, *args, **kwargs):
+            if self.pending_errors:
+                raise self.pending_errors.pop(0)
+            return await super().send_rich_message(*args, **kwargs)
+
+    p, repo, _api, *_ = make_pilot(tmp_path, source=FakeSource(pages=[_page("")]))
+    api = SeqApi()
+    p2 = type(p)(
+        repo,
+        api,
+        p.settings,
+        p.clock,
+        source_factory=lambda: FakeSource(pages=[_page("")]),
+        config=p.config,
+    )
+    await p2.tick(msk(2026, 12, 23, 6, 0))
+    assert p2._cycle_row()["protocol_state"] == "ready"
+    (p2._art_dir() / "protocol.fallback.rich.json").write_text(
+        json.dumps(
+            {"blocks": [{"type": "paragraph", "text": "REPLACED"}], "skip_entity_detection": True}
+        ),
+        encoding="utf-8",
+    )
+    await p2.tick(msk(2026, 12, 23, 6, 0, 35))
+    assert p2._cycle_row()["protocol_state"] == "delivered"
+    msg = _rich_messages(api)[0].payload["rich_message"]
+    assert "СОБРАНИЕ КОММУНЫ" in visible_text(msg)
+    assert "REPLACED" not in visible_text(msg)
+
+
+@pytest.mark.asyncio
+async def test_024_review2_nested_validation_and_checkbox_contract():
+    from tests.fake_env import FakeApi, TelegramError
+
+    api = FakeApi()
+    details_long = {
+        "blocks": [
+            {
+                "type": "details",
+                "summary": "d",
+                "blocks": [{"type": "paragraph", "text": {"type": "bold", "text": "x" * 33000}}],
+            }
+        ]
+    }
+    with pytest.raises(TelegramError):
+        await api.send_rich_message(CHAT, details_long)
+    bad_dict = {
+        "blocks": [
+            {"type": "details", "summary": "d", "blocks": {"type": "paragraph", "text": "x"}}
+        ]
+    }
+    with pytest.raises(TelegramError):
+        await api.send_rich_message(CHAT, bad_dict)
+    bad_checkbox = {
+        "blocks": [
+            {
+                "type": "list",
+                "items": [{"blocks": [{"type": "paragraph", "text": "x"}], "has_checkbox": False}],
+            }
+        ]
+    }
+    with pytest.raises(TelegramError):
+        await api.send_rich_message(CHAT, bad_checkbox)

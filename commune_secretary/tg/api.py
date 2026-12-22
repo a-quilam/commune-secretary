@@ -16,10 +16,11 @@ LONG_POLL_TIMEOUT = 50  # секунд long polling в get_updates
 class TelegramError(Exception):
     """Ошибка Telegram API или транспортного слоя (status=0 — сеть)."""
 
-    def __init__(self, status: int, description: str):
+    def __init__(self, status: int, description: str, retry_after: int | None = None):
         super().__init__(f"Telegram {status}: {description}")
         self.status = status
         self.description = description
+        self.retry_after = retry_after
 
 
 def is_expired_callback_error(exc: Exception) -> bool:
@@ -101,7 +102,13 @@ class BotApi:
         if isinstance(body, dict) and body.get("ok") is False:
             status = int(body.get("error_code") or resp.status_code or 0)
             desc = body.get("description") or f"{method} failed (HTTP {resp.status_code})"
-            raise TelegramError(status, str(desc))
+            params = body.get("parameters") if isinstance(body.get("parameters"), dict) else {}
+            retry_after = params.get("retry_after")
+            try:
+                retry_after = int(retry_after) if retry_after is not None else None
+            except (TypeError, ValueError):
+                retry_after = None
+            raise TelegramError(status, str(desc), retry_after=retry_after)
         raise TelegramError(resp.status_code, f"{method} failed (HTTP {resp.status_code})")
 
     # ==== типизированные помощники (сигнатуры совпадают с FakeApi) ====

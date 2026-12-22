@@ -146,11 +146,15 @@ def _extra_blocks(m: MeetingModel) -> list[str]:
     unknown = [q for q in m.questions if q.origin is QuestionOrigin.UNKNOWN]
     if unknown:
         lines.append("Категория не подтверждена:")
-        lines.extend(_compact_line(q) for q in unknown)
+        for q in unknown:
+            lines.append(_compact_line(q))
+            lines.extend(_decision_lines(q))
     uncertain = [q for q in m.questions if q.membership is Membership.UNCERTAIN]
     if uncertain:
         lines.append("Не удалось подтвердить принадлежность:")
-        lines.extend(_compact_line(q) for q in uncertain)
+        for q in uncertain:
+            lines.append(_compact_line(q))
+            lines.extend(_decision_lines(q))
     return lines
 
 
@@ -276,6 +280,7 @@ def render_strict_text(doc: ProtocolDoc) -> str:
             out.append(AGENDA_SUBSECTION_TITLE)
             for q in agenda_qs:
                 out.append(_compact_line(q))
+                out.extend(_decision_lines(q))
 
     extra = _extra_blocks(m)
     if extra:
@@ -355,6 +360,7 @@ def render_markdown(doc: ProtocolDoc) -> str:
             out.append("")
             for q in agenda_qs:
                 out.append(_compact_line(q))
+                out.extend(_decision_lines(q))
             out.append("")
 
     extra = _extra_blocks(m)
@@ -551,6 +557,8 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
             )
             for q in agenda_qs:
                 block("paragraph", text=_esc(_compact_line(q)))
+                for line in _decision_lines(q):
+                    block("paragraph", text=line)
 
     extra = _extra_blocks(m)
     for line in extra:

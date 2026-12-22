@@ -31,12 +31,14 @@ def details(summary, blocks):
 
 def title_link(title, url, public_id=None, *, strong=True):
     """Only a validated YouGile card URL; never display raw technical IDs."""
-    title = str(title or public_id or "Карточка недоступна")
+    import re
+
+    raw_pid = str(public_id) if public_id is not None else ""
+    valid_pid = raw_pid if re.fullmatch(r"[A-Z0-9][A-Z0-9_-]*-[0-9]+", raw_pid) else None
+    title = str(title or valid_pid or "Карточка недоступна")
     ok = False
     try:
         u = urlsplit(url or "")
-        import re
-
         ok = bool(
             u.scheme == "https"
             and u.hostname in {"yougile.com", "ru.yougile.com", "rf.yougile.com"}
@@ -46,13 +48,13 @@ def title_link(title, url, public_id=None, *, strong=True):
             and not u.query
             and re.fullmatch(r"/team/[A-Za-z0-9_-]+/?", u.path)
             and re.fullmatch(r"[A-Z0-9][A-Z0-9_-]*-[0-9]+", u.fragment)
-            and (not public_id or u.fragment == public_id)
+            and (not valid_pid or u.fragment == valid_pid)
         )
     except (ValueError, TypeError):
         pass
     if ok:
         return {"type": "url", "text": bold(title) if strong else title, "url": url}
-    label = title + (f" ({public_id})" if public_id and public_id != title else "")
+    label = title + (f" ({valid_pid})" if valid_pid and valid_pid != title else "")
     return bold(label) if strong else label
 
 

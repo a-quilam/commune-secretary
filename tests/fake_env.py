@@ -32,10 +32,11 @@ __all__ = [
 class TelegramError(Exception):
     """Ошибка Telegram API (как её отдаёт HTTP-слой)."""
 
-    def __init__(self, status: int, description: str):
+    def __init__(self, status: int, description: str, retry_after: int | None = None):
         super().__init__(f"Telegram {status}: {description}")
         self.status = status
         self.description = description
+        self.retry_after = retry_after
 
 
 def MSK(year: int, month: int, day: int, hour: int, minute: int = 0) -> datetime:
@@ -322,17 +323,30 @@ class FakeApi:
                     max_depth = max(max_depth, depth)
                     walk_text(b)
                     for key in ("blocks", "items"):
-                        for sub in b.get(key) or []:
+                        value = b.get(key)
+                        if value is None:
+                            continue
+                        if not isinstance(value, list):
+                            raise TelegramError(400, f"Bad Request: {key} must be a list")
+                        for sub in value:
+                            if not isinstance(sub, dict):
+                                raise TelegramError(400, "Bad Request: invalid nested block")
                             if key == "items":
                                 count += 1
                                 max_depth = max(max_depth, depth + 1)
-                                if not isinstance(sub, dict) or not isinstance(
-                                    sub.get("blocks"), list
-                                ):
+                                if not isinstance(sub.get("blocks"), list):
                                     raise TelegramError(400, "Bad Request: invalid list item")
+                                if "has_checkbox" in sub and sub.get("has_checkbox") is not True:
+                                    raise TelegramError(
+                                        400, "Bad Request: has_checkbox may only be True"
+                                    )
+                                if "is_checked" in sub and sub.get("has_checkbox") is not True:
+                                    raise TelegramError(
+                                        400, "Bad Request: is_checked requires has_checkbox=True"
+                                    )
                                 walk_blocks(sub["blocks"], depth + 2)
                             else:
-                                walk_blocks(sub if isinstance(sub, list) else [], depth + 1)
+                                walk_blocks([sub], depth + 1)
                     cells = b.get("cells")
                     if cells is not None:
                         if not isinstance(cells, list) or not cells:

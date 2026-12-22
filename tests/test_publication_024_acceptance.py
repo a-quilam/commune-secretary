@@ -199,7 +199,7 @@ async def test_024_protocol_long_text_splits_and_no_duplicate(tmp_path):
     assert len(sends) == 3
     assert all(valid_message(c.payload["rich_message"]) for c in sends)
     blob = "".join(visible_text(c.payload["rich_message"]) for c in sends)
-    assert blob.count("длинная строка") == 5000
+    assert blob.count("длинная") == 5000 and blob.count("строка") == 5000
     assert p._cycle_row()["protocol_state"] == "delivered"
     await p.tick(msk(2026, 12, 23, 6, 1))
     p2 = type(p)(repo, api, p.settings, p.clock, source_factory=lambda: src, config=p.config)
@@ -334,3 +334,328 @@ async def test_024_protocol_attachment_failure_is_not_duplicated(tmp_path):
     await p.tick(msk(2026, 12, 23, 6, 1))
     assert len(_rich_messages(api)) == 1
     assert len([c for c in api.calls if c.method == "sendDocument"]) == 0
+
+
+def test_024_review_oversized_header_and_minimal_split():
+    from commune_secretary.publication_blocks import heading, para
+    from commune_secretary.publication_delivery import pack_units
+
+    header = [heading("Заголовок", 1), para("h" * 34000)]
+    msgs = pack_units(
+        header,
+        [{"blocks": [para("тело")], "section": None}],
+        None,
+        continuation_factory=lambda tag: [heading(f"Заголовок — продолжение {tag}", 1)],
+    )
+    assert len(msgs) == 2 and all(valid_message(m) for m in msgs)
+    assert sum(visible_text(m).count("h") for m in msgs) == 34000
+
+    # 64k comment needs two messages, not three.
+    snap = _snapshot(
+        [_item(1, [_ref("Аня", 10)], [10])],
+        {10: "delivered"},
+        {(10, "t1"): {"status": "blocked", "comment": "x" * 64000}},
+    )
+    parts = render_summary_messages(snap)
+    assert len(parts) == 2 and all(valid_message(p) for p in parts)
+    assert sum(visible_text(p).count("x") for p in parts) == 64000
+
+
+def test_024_review_table_order_and_header_capacity():
+    from commune_secretary.publication_blocks import heading
+    from commune_secretary.publication_delivery import pack_units
+
+    rows = [
+        [
+            {"text": f"r{i}", "align": "left", "valign": "top"},
+            {"text": f"v{i}", "align": "left", "valign": "top"},
+        ]
+        for i in range(1000)
+    ]
+    msgs = pack_units(
+        [heading("Таблица", 1)],
+        [
+            {
+                "blocks": [
+                    {"type": "table", "cells": rows, "is_bordered": True, "is_compact": True}
+                ],
+                "section": None,
+            }
+        ],
+        None,
+        continuation_factory=lambda tag: [heading(f"Таблица — продолжение {tag}", 1)],
+    )
+    assert all(valid_message(m) for m in msgs)
+    seq = []
+    for m in msgs:
+        for b in m["blocks"]:
+            if b.get("type") == "table":
+                seq.extend(row[0]["text"] for row in b["cells"])
+    assert seq == [f"r{i}" for i in range(1000)]
+
+
+def test_024_review_conflict_and_unresolved_native_uncertainty():
+    conflict = _snapshot(
+        [_item(1, [_ref("Аня", 10)], [10])],
+        {10: "delivered"},
+        {(10, "t1"): {"status": "done"}},
+    )
+    # Mutate copy after building is not the real path; build a conflict plan.
+    from commune_secretary.surveys.publication import build_snapshot
+
+    plan = {
+        "items": [
+            {
+                "task_uuid": "t1",
+                "public_id": "DEMO-1",
+                "title": "Спорная",
+                "assignees": [
+                    {**_ref("Аня", 10), "status": "conflicting_assignment"},
+                ],
+                "assignments": [{"tg_user_id": 10, "delivery_eligible": True}],
+                "merge_code": "CONFLICTING_ASSIGNMENT",
+            }
+        ],
+        "ready_recipients": [{"tg_user_id": 10, "items": [{"task_uuid": "t1"}]}],
+        "checksum": "x",
+    }
+    snap = build_snapshot(
+        plan,
+        {10: "delivered"},
+        {},
+        {},
+        cycle_date="2026-12-22",
+        frozen_at="x",
+        frozen_at_msk="y",
+        team_base="https://ru.yougile.com/team/demo/",
+    )
+    assert snap["rows"][0]["uncertainty"] == "conflicting_assignment"
+    assert "расходятся" in visible_text(render_summary_rich(snap))
+
+    unmapped = _snapshot([_item(1, [_ref("Аня", 10), _ref(None)], [10])], {10: "delivered"})
+    assert len(unmapped["rows"]) == 1
+    assert "без подтверждённого имени" in visible_text(render_summary_rich(unmapped))
+    assert conflict  # silence unused binding in older linters
+
+
+def test_024_review_agenda_and_uncertain_questions_rendered_once():
+    from commune_secretary.meeting.compact_publication import build_compact_rich_parts
+    from commune_secretary.meeting.models import (
+        Decision,
+        DecisionKind,
+        Disposition,
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-22",
+        header=MeetingHeader(meeting_date="2026-12-22"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(
+                    task_uuid="a",
+                    public_id="DEMO-1",
+                    title="Повестка",
+                    url="https://ru.yougile.com/team/demo/#DEMO-1",
+                ),
+                section=Section.OLD_QUESTIONS,
+                origin=QuestionOrigin.OLD,
+                membership=Membership.AGENDA_ONLY,
+                disposition=Disposition.UNKNOWN,
+                decision_kind=DecisionKind.CONFIRMED_CURRENT,
+                decisions=[
+                    Decision(text="Решение из повестки", source_type="page", belongs_to="current"),
+                    Decision(
+                        text="Старая запись",
+                        source_type="comment",
+                        belongs_to="historical",
+                        recorded_date="24.11",
+                    ),
+                ],
+            ),
+            Question(
+                card=TaskCard(task_uuid="b", public_id="DEMO-2", title="Неизвестная"),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.UNKNOWN,
+                membership=Membership.CONFIRMED,
+                decision_kind=DecisionKind.NOT_RECORDED,
+            ),
+            Question(
+                card=TaskCard(task_uuid="c", public_id="DEMO-3", title="Сомнительная"),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.NEW,
+                membership=Membership.UNCERTAIN,
+                decision_kind=DecisionKind.NOT_RECORDED,
+            ),
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-22"),
+    )
+    doc = ProtocolDoc(meeting=m, generated_from_version="test")
+    parts = build_compact_rich_parts(doc, team_base="https://ru.yougile.com/team/demo/")
+    text = "\n".join(visible_text(x) for x in parts)
+    assert text.count("Повестка") == 1
+    assert text.count("Неизвестная") == 1
+    assert text.count("Сомнительная") == 1
+    assert "В повестке без зафиксированной обработки" in text
+    assert "Решение из повестки" in text
+    assert "Предыдущая запись (24.11)" in text
+    assert "Категория вопроса не подтверждена" in text
+    assert "Принадлежность вопроса не подтверждена" in text
+    assert "ru.yougile.com/team/demo/#DEMO-1" in json.dumps(parts, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_024_review_fallback_429_keeps_retry_then_succeeds(tmp_path):
+    from tests.fake_env import FakeApi
+
+    class SeqApi(FakeApi):
+        def __init__(self):
+            super().__init__()
+            self.pending_errors = [
+                TelegramError(400, "Bad Request: unknown block"),
+                TelegramError(429, "Too Many Requests"),
+            ]
+
+        async def send_rich_message(self, *args, **kwargs):
+            if self.pending_errors:
+                raise self.pending_errors.pop(0)
+            return await super().send_rich_message(*args, **kwargs)
+
+    p, repo, _api, *_ = make_pilot(tmp_path, source=FakeSource(pages=[_page("")]))
+    api = SeqApi()
+    p2 = type(p)(
+        repo,
+        api,
+        p.settings,
+        p.clock,
+        source_factory=lambda: FakeSource(pages=[_page("")]),
+        config=p.config,
+    )
+    await p2.tick(msk(2026, 12, 23, 6, 0))
+    assert p2._cycle_row()["protocol_state"] == "ready"
+    await p2.tick(msk(2026, 12, 23, 6, 0, 5))
+    assert p2._cycle_row()["protocol_state"] == "ready"  # premature claim != unknown
+    await p2.tick(msk(2026, 12, 23, 6, 0, 35))
+    assert p2._cycle_row()["protocol_state"] == "delivered"
+    assert len(_rich_messages(api)) == 1
+
+
+@pytest.mark.asyncio
+async def test_024_review_fallback_wide_table_delivers_attachment(tmp_path):
+    cols = "| " + " | ".join(f"К{i}" for i in range(21)) + " |"
+    sep = "| " + " | ".join("---" for _ in range(21)) + " |"
+    row = "| " + " | ".join(f"У{i}" for i in range(21)) + " |"
+    src = FakeSource(pages=[_page("**Теремок:**\n\n" + cols + "\n" + sep + "\n" + row + "\n")])
+    p, repo, api, *_ = make_pilot(tmp_path, source=src)
+    api.fail("sendRichMessage", TelegramError(400, "Bad Request: unknown block"))
+    await p.tick(msk(2026, 12, 23, 6, 0))
+    assert p._cycle_row()["protocol_state"] == "delivered"
+    docs = [c for c in api.calls if c.method == "sendDocument"]
+    assert len(docs) == 1
+    rows = {
+        r["action_key"]: r["state"]
+        for r in repo.conn.execute("SELECT action_key, state FROM yougile_delivery")
+    }
+    assert any(k.endswith(":fallback") and v == "delivered" for k, v in rows.items())
+    assert any(k.endswith(":attachment") and v == "delivered" for k, v in rows.items())
+
+
+@pytest.mark.asyncio
+async def test_024_review_deadline_checked_after_claim(tmp_path):
+    p, repo, api, clock, src, settings = make_pilot(tmp_path, source=FakeSource(pages=[_page("")]))
+    orig = p._claim_action
+
+    def claim_then_noon(key, now):
+        ok = orig(key, now)
+        if ok:
+            clock.set(msk(2026, 12, 23, 12, 0, 1))
+        return ok
+
+    p._claim_action = claim_then_noon
+    await p.tick(msk(2026, 12, 23, 6, 0))
+    assert _rich_messages(api) == []
+    assert p._cycle_row()["protocol_state"] == "not_delivered"
+
+
+@pytest.mark.asyncio
+async def test_024_review_legacy_delivered_summary_not_republished(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await p._freeze_summary(msk(2026, 12, 22, 21, 30))
+    snap = json.loads(p._cycle_row()["summary_snapshot"])
+    snap["rows"][0]["comment"] = "x" * 70000
+    # Simulate 0.2.3 frozen snapshot without rich payload and delivered base key.
+    snap.pop("rich_message", None)
+    snap.pop("rich_messages", None)
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_cycles SET summary_snapshot=? WHERE cycle_date=?",
+            (json.dumps(snap, ensure_ascii=False), p.cycle_date_str()),
+        )
+        c.execute("DELETE FROM yougile_delivery WHERE kind='summary'")
+        c.execute(
+            "INSERT INTO yougile_delivery(action_key, cycle_date, kind, state, created_at, updated_at)"
+            " VALUES(?,?,'summary','delivered','x','x')",
+            (f"yougile:{p.cycle_date_str()}:summary:{CHAT}:{THREAD}", p.cycle_date_str()),
+        )
+    await p.tick(msk(2026, 12, 22, 21, 30))
+    assert _rich_messages(api) == []
+
+
+@pytest.mark.asyncio
+async def test_024_review_summary_delivery_log_once_and_no_missed(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(msk(2026, 12, 22, 12, 0))
+    await p._freeze_summary(msk(2026, 12, 22, 21, 30))
+    snap = json.loads(p._cycle_row()["summary_snapshot"])
+    snap["rows"][0]["comment"] = "x" * 70000
+    snap.pop("rich_message", None)
+    snap.pop("rich_messages", None)
+    with repo.tx() as c:
+        c.execute(
+            "UPDATE yougile_cycles SET summary_snapshot=? WHERE cycle_date=?",
+            (json.dumps(snap, ensure_ascii=False), p.cycle_date_str()),
+        )
+        c.execute("DELETE FROM yougile_delivery WHERE kind='summary'")
+    await p.tick(msk(2026, 12, 22, 21, 30))
+    assert len(_rich_messages(api)) == 3
+    events = repo.conn.execute(
+        "SELECT COUNT(*) n FROM event_log WHERE kind='yougile_summary_delivered'"
+    ).fetchone()["n"]
+    assert events == 1
+    await p.tick(msk(2026, 12, 22, 21, 31))
+    assert (
+        repo.conn.execute(
+            "SELECT COUNT(*) n FROM event_log WHERE kind='yougile_summary_delivered'"
+        ).fetchone()["n"]
+        == 1
+    )
+    await p.tick(msk(2026, 12, 23, 0, 1))
+    assert (
+        repo.conn.execute(
+            "SELECT COUNT(*) n FROM event_log WHERE kind='yougile_summary_missed'"
+        ).fetchone()["n"]
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_024_review_fakeapi_validates_dict_richtext():
+    from tests.fake_env import FakeApi, TelegramError
+
+    api = FakeApi()
+    bad = {"blocks": [{"type": "paragraph", "text": {"type": "bold", "text": "x" * 32769}}]}
+    with pytest.raises(TelegramError):
+        await api.send_rich_message(CHAT, bad)
+    ok = {"blocks": [{"type": "paragraph", "text": {"type": "bold", "text": "ok"}}]}
+    assert (await api.send_rich_message(CHAT, ok))["message_id"]

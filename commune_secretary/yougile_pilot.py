@@ -1578,21 +1578,6 @@ class YougilePilot:
         current = row["protocol_state"] or ""
         if current not in ("ready", "sending", "retry", "not_delivered"):
             return
-        # A used old-renderer fallback is itself the authoritative delivery.
-        fb = self.repo.conn.execute(
-            "SELECT state FROM yougile_delivery WHERE action_key=?", (base + ":fallback",)
-        ).fetchone()
-        if fb is not None:
-            if fb["state"] == "delivered":
-                if current != "delivered":
-                    self._update_cycle(now, protocol_state="delivered")
-                return
-            if fb["state"] == "delivery_unknown":
-                if current != "delivery_unknown":
-                    self._update_cycle(now, protocol_state="delivery_unknown")
-                return
-            if fb["state"] in ("prepared", "retry", "sending"):
-                return
         try:
             payload = json.loads(row["protocol_rich_json"] or "{}")
             meta = json.loads(row["protocol_meta"] or "{}")
@@ -1600,6 +1585,42 @@ class YougilePilot:
             payload, meta = {}, {}
         info = meta.get("info") if isinstance(meta, dict) else None
         attachment = bool(info.get("requires_attachment")) if isinstance(info, dict) else False
+        # A used old-renderer fallback is itself the authoritative delivery,
+        # but a required full-text attachment must also be delivered.
+        fb = self.repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (base + ":fallback",)
+        ).fetchone()
+        if fb is not None:
+            if fb["state"] == "delivered":
+                if attachment:
+                    arow = self.repo.conn.execute(
+                        "SELECT state FROM yougile_delivery WHERE action_key=?",
+                        (base + ":attachment",),
+                    ).fetchone()
+                    astate = arow["state"] if arow else "prepared"
+                    if astate == "delivery_unknown":
+                        target = "delivery_unknown"
+                    elif astate in ("not_delivered", "rich_rejected"):
+                        target = "not_delivered"
+                    elif astate == "delivered":
+                        target = "delivered"
+                    else:
+                        return
+                else:
+                    target = "delivered"
+                if current != target:
+                    self._update_cycle(now, protocol_state=target)
+                return
+            if fb["state"] == "delivery_unknown":
+                if current != "delivery_unknown":
+                    self._update_cycle(now, protocol_state="delivery_unknown")
+                return
+            if fb["state"] in ("not_delivered", "rich_rejected"):
+                if current != "not_delivered":
+                    self._update_cycle(now, protocol_state="not_delivered")
+                return
+            if fb["state"] in ("prepared", "retry", "sending"):
+                return
         keys = self._protocol_item_keys(payload, base, attachment=attachment)
         rows = {
             r["action_key"]: r["state"]
@@ -4287,6 +4308,22 @@ class YougilePilot:
                     self.repo.meta_set(flag, "1")
                 return
         multi = len(parts) > 1
+        # An old summary used the single base key. Never turn an already
+        # delivered/ambiguous legacy ledger row into a new multipart resend.
+        legacy_row = self.repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (akey,)
+        ).fetchone()
+        if legacy_row is not None:
+            if multi:
+                return
+            if legacy_row["state"] in (
+                "delivered",
+                "delivery_unknown",
+                "sending",
+                "not_delivered",
+                "rich_rejected",
+            ):
+                return
         keys = (
             [f"{akey}:part:{i + 1}:{len(parts)}" for i in range(len(parts))]
             if multi else [akey]
@@ -4302,6 +4339,7 @@ class YougilePilot:
                     " VALUES(?,?,?,?,?,?,?)",
                     (key, self.cycle_date_str(), "summary", "prepared", digest, _py_iso(now), _py_iso(now)),
                 )
+        newly_delivered = False
         for key, part in zip(keys, parts, strict=True):
             lrow = self.repo.conn.execute(
                 "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
@@ -4331,7 +4369,9 @@ class YougilePilot:
                 self._retry_or_fail(key, now, exc, self.bounds["summary_until"])
                 return
             self._finish_action(key, now, state="delivered", message_id=int(msg["message_id"]))
-        self.repo.log("yougile_summary_delivered", f"cycle={self.cycle_date_str()} parts={len(parts)}")
+            newly_delivered = True
+        if newly_delivered:
+            self.repo.log("yougile_summary_delivered", f"cycle={self.cycle_date_str()} parts={len(parts)}")
 
     # ==== протокол ====
     async def _build_protocol(self, now: datetime) -> tuple[str, dict, dict] | None:
@@ -4583,7 +4623,16 @@ class YougilePilot:
             self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
             return "not_delivered"
         if not self._claim_action(key, now):
+            lrow = self.repo.conn.execute(
+                "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
+            ).fetchone()
+            if lrow is not None and lrow["state"] in ("prepared", "retry"):
+                return "retry"
             return "delivery_unknown"
+        now = self._fresh_now(now)
+        if now > self.bounds["protocol_retry_until"]:
+            self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+            return "not_delivered"
         try:
             msg = await self.api.send_rich_message(int(chat_id), fallback, message_thread_id=thread_id)
         except asyncio.CancelledError:
@@ -4593,6 +4642,65 @@ class YougilePilot:
             return self._retry_or_fail(key, now, exc, self.bounds["protocol_retry_until"])
         self._finish_action(key, now, state="delivered", message_id=int(msg["message_id"]))
         self.repo.log("yougile_protocol_fallback_delivered", f"cycle={self.cycle_date_str()}")
+        return "delivered"
+
+    async def _send_protocol_attachment(
+        self, now: datetime, chat_id: int, thread_id: int | None, base: str
+    ) -> str:
+        """Deliver the full protocol.txt attachment required by a wide table."""
+        row = self._cycle_row()
+        if row is None:
+            return "not_delivered"
+        key = base + ":attachment"
+        digest = _sha256_text(row["protocol_text"] or "")
+        with self.repo.tx() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO yougile_delivery"
+                "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (key, self.cycle_date_str(), "protocol", "prepared", digest, _py_iso(now), _py_iso(now)),
+            )
+        lrow = self.repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
+        ).fetchone()
+        state = lrow["state"] if lrow else "prepared"
+        if state == "delivered":
+            return "delivered"
+        if state in ("sending", "delivery_unknown"):
+            return "delivery_unknown"
+        if state not in ("prepared", "retry"):
+            return "not_delivered"
+        now = self._fresh_now(now)
+        if now > self.bounds["protocol_retry_until"]:
+            self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+            return "not_delivered"
+        if not self._claim_action(key, now):
+            lrow = self.repo.conn.execute(
+                "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
+            ).fetchone()
+            if lrow is not None and lrow["state"] in ("prepared", "retry"):
+                return "retry"
+            return "delivery_unknown"
+        now = self._fresh_now(now)
+        if now > self.bounds["protocol_retry_until"]:
+            self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+            return "not_delivered"
+        try:
+            msg = await self.api.send_document(
+                int(chat_id),
+                (row["protocol_text"] or "").encode("utf-8"),
+                filename=f"protocol-{self.cycle_date_str()}.txt",
+                caption="Полный текст протокола",
+                message_thread_id=thread_id,
+            )
+        except asyncio.CancelledError:
+            self._finish_action(
+                key, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send"
+            )
+            raise
+        except Exception as exc:
+            return self._retry_or_fail(key, now, exc, self.bounds["protocol_retry_until"])
+        self._finish_action(key, now, state="delivered", message_id=int(msg["message_id"]))
         return "delivered"
 
     async def _send_protocol(self, now: datetime) -> None:
@@ -4610,21 +4718,6 @@ class YougilePilot:
             return
         target = f"{chat_id}:{thread_id}"
         base = action_key("protocol", self.pilot_date, target)
-        # Resume an already-started old-renderer fallback (e.g. after a 429).
-        fb = self.repo.conn.execute(
-            "SELECT state FROM yougile_delivery WHERE action_key=?", (base + ":fallback",)
-        ).fetchone()
-        if fb is not None and fb["state"] in ("prepared", "retry", "delivered"):
-            outcome = await self._attempt_protocol_fallback(now, int(chat_id), thread_id, base)
-            if outcome == "delivered":
-                self._update_cycle(now, protocol_state="delivered")
-            elif outcome == "delivery_unknown":
-                self._update_cycle(now, protocol_state="delivery_unknown")
-            elif outcome == "retry":
-                self._update_cycle(now, protocol_state="ready")
-            else:
-                self._update_cycle(now, protocol_state="not_delivered")
-            return
         try:
             payload = json.loads(row["protocol_rich_json"])
             meta = json.loads(row["protocol_meta"] or "{}")
@@ -4632,6 +4725,36 @@ class YougilePilot:
             payload, meta = {}, {}
         info = meta.get("info") if isinstance(meta, dict) else {}
         attachment = bool(info.get("requires_attachment")) if isinstance(info, dict) else False
+
+        async def finish_after_fallback(outcome: str) -> None:
+            if outcome == "delivered":
+                if attachment:
+                    att = await self._send_protocol_attachment(now, int(chat_id), thread_id, base)
+                    if att == "delivered":
+                        self._update_cycle(now, protocol_state="delivered")
+                    elif att == "retry":
+                        self._update_cycle(now, protocol_state="ready")
+                    elif att == "delivery_unknown":
+                        self._update_cycle(now, protocol_state="delivery_unknown")
+                    else:
+                        self._update_cycle(now, protocol_state="not_delivered")
+                else:
+                    self._update_cycle(now, protocol_state="delivered")
+            elif outcome == "delivery_unknown":
+                self._update_cycle(now, protocol_state="delivery_unknown")
+            elif outcome == "retry":
+                self._update_cycle(now, protocol_state="ready")
+            else:
+                self._update_cycle(now, protocol_state="not_delivered")
+
+        # Resume an already-started old-renderer fallback (e.g. after a 429).
+        fb = self.repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (base + ":fallback",)
+        ).fetchone()
+        if fb is not None and fb["state"] in ("prepared", "retry", "delivered"):
+            outcome = await self._attempt_protocol_fallback(now, int(chat_id), thread_id, base)
+            await finish_after_fallback(outcome)
+            return
         parts = payload.get("parts") if isinstance(payload, dict) else None
         if not isinstance(parts, list) or not parts:
             parts = [payload]
@@ -4691,6 +4814,11 @@ class YougilePilot:
                 return
             if not self._claim_action(key, now):
                 return
+            now = self._fresh_now(now)
+            if now > self.bounds["protocol_retry_until"]:
+                self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+                self._update_cycle(now, protocol_state="not_delivered")
+                return
             try:
                 if item["kind"] == "message":
                     msg = await self.api.send_rich_message(
@@ -4724,12 +4852,8 @@ class YougilePilot:
                     fb_outcome = await self._attempt_protocol_fallback(
                         now, int(chat_id), thread_id, base
                     )
-                    if fb_outcome == "delivered":
-                        self._update_cycle(now, protocol_state="delivered")
-                    elif fb_outcome == "delivery_unknown":
-                        self._update_cycle(now, protocol_state="delivery_unknown")
-                    elif fb_outcome == "retry":
-                        self._update_cycle(now, protocol_state="ready")
+                    if fb_outcome in ("delivered", "delivery_unknown", "retry"):
+                        await finish_after_fallback(fb_outcome)
                     else:
                         self._update_cycle(now, protocol_state="rich_rejected")
                     return
@@ -4856,6 +4980,15 @@ class YougilePilot:
                             (summary_akey,),
                         ).fetchone()
                         published = bool(srow and srow["state"] == "delivered")
+                        if not published:
+                            part_rows = c.execute(
+                                "SELECT state FROM yougile_delivery"
+                                " WHERE kind='summary' AND action_key LIKE ?",
+                                (summary_akey + ":part:%",),
+                            ).fetchall()
+                            published = bool(part_rows) and all(
+                                r["state"] == "delivered" for r in part_rows
+                            )
                         frow = c.execute("SELECT value FROM meta WHERE key=?", (flag,)).fetchone()
                         if not published and not (frow and frow["value"] == "1"):
                             c.execute(

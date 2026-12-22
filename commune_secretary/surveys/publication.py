@@ -87,6 +87,8 @@ def build_snapshot(
     rows = []
     recipients = {}
     no_address = 0
+    links_verified = bool(task_url(team_base, "DEMO-1"))
+    card_notes: dict[str, list[str]] = {}
     for uuid, copies in grouped.items():
         item = copies[0]
         refs = [p for i in copies for p in (i.get("assignees") or [])]
@@ -99,6 +101,8 @@ def build_snapshot(
             and (a["tg_user_id"], uuid) in allowed
         }
         known = OrderedDict()
+        uncertainty_by_key: dict[str, str] = {}
+        unmapped_native = False
         for p in refs:
             tid = _uid(p.get("member_tg_id"))
             name = _name(p.get("raw_name") or p.get("member_display_name"))
@@ -107,19 +111,45 @@ def build_snapshot(
             if name.startswith(("yougile:", "yougile_user:")):
                 name = ""
             if not tid and not name:
+                unmapped_native = True
                 continue
             key = f"tg:{tid}" if tid else "name:" + _norm(name)
             known.setdefault(key, (tid, name or "Имя не установлено"))
+            ref_status = str(p.get("status") or "")
+            if ref_status in ("conflicting_assignment", "ambiguous_person"):
+                uncertainty_by_key.setdefault(
+                    key,
+                    "conflicting_assignment"
+                    if ref_status == "conflicting_assignment"
+                    else "ambiguous_assignment",
+                )
+            elif ref_status == "unknown_person":
+                uncertainty_by_key.setdefault(key, "unconfirmed_identity")
         for a in assignments:
             tid = _uid(a.get("tg_user_id"))
             if tid:
                 known.setdefault(f"tg:{tid}", (tid, "Имя не установлено"))
-        url = task_url(team_base, item.get("public_id")) if team_base else None
+        conflict = any(i.get("merge_code") == "CONFLICTING_ASSIGNMENT" for i in copies) or any(
+            str(p.get("status") or "") == "conflicting_assignment" for p in refs
+        )
+        ambiguous = any(str(p.get("status") or "") == "ambiguous_person" for p in refs)
+        notes: list[str] = []
+        if conflict:
+            notes.append("conflicting_assignment")
+        if ambiguous:
+            notes.append("ambiguous_assignment")
+        if unmapped_native:
+            notes.append("unresolved_native")
+        if notes:
+            card_notes[uuid] = notes
+        # Links are generated only from the approved team base and public ID;
+        # a URL stored in an older plan is not itself proof of the team.
+        url = task_url(team_base, item.get("public_id")) if links_verified else None
         base = {
             "task_uuid": uuid,
             "public_id": item.get("public_id"),
             "title": item.get("title") or "",
-            "url": url or item.get("url"),
+            "url": url,
             "merge_code": item.get("merge_code"),
         }
         if not eligible:
@@ -153,6 +183,9 @@ def build_snapshot(
                 "comment_only": bool(comment and not valid),
                 "state": code if delivery == "delivered" else None,
                 "eligible": ready,
+                "uncertainty": (
+                    "conflicting_assignment" if conflict else uncertainty_by_key.get(key)
+                ),
             }
             rows.append(row)
             if ready:
@@ -166,7 +199,12 @@ def build_snapshot(
         if not known:
             # Only explicit UNASSIGNED with no evidence proves no assignee.
             # Revoked/unavailable/conflicting evidence must not become unassigned.
-            unassigned = all(i.get("merge_code") == "UNASSIGNED" for i in copies) and not refs
+            unassigned = (
+                all(i.get("merge_code") == "UNASSIGNED" for i in copies)
+                and not refs
+                and not conflict
+                and not unmapped_native
+            )
             rows.append(
                 {
                     **base,
@@ -179,6 +217,7 @@ def build_snapshot(
                     "answer_status": None,
                     "comment": None,
                     "eligible": False,
+                    "uncertainty": ("conflicting_assignment" if conflict else None),
                 }
             )
     for rec in recipients.values():
@@ -215,6 +254,8 @@ def build_snapshot(
         "frozen_at": frozen_at,
         "frozen_at_msk": frozen_at_msk,
         "plan_checksum": plan.get("checksum"),
+        "links_verified": links_verified,
+        "card_notes": card_notes,
         "counters": counters,
         "rows": rows,
         "recipients_private": [{"tg_user_id": tid, **r} for tid, r in sorted(recipients.items())],
@@ -268,6 +309,13 @@ def _line(r):
         label = "опрос не отправлен"
     if status and code not in ("answered", "partially_answered"):
         label = f"{status} · {label}"
+    uncertainty = r.get("uncertainty")
+    if uncertainty == "conflicting_assignment":
+        label = f"{label} · источники расходятся"
+    elif uncertainty == "ambiguous_assignment":
+        label = f"{label} · несколько кандидатов"
+    elif uncertainty == "unconfirmed_identity":
+        label = f"{label} · принадлежность имени не подтверждена"
     return [str(r.get("assignee") or "Имя ответственного не установлено"), " — ", bold(label)]
 
 
@@ -317,9 +365,17 @@ def _summary_units(snapshot):
         if shared_unsent:
             head_blocks.append(para("Имя известно из YouGile, опрос не отправлен:"))
         units.append({"blocks": head_blocks, "section": section, "opens_section": True})
+        card_notes = snapshot.get("card_notes") or {}
+        links_verified = snapshot.get("links_verified") is True
+        note_text = {
+            "conflicting_assignment": "Источники расходятся: назначение не подтверждено.",
+            "ambiguous_assignment": "Несколько кандидатов: назначение не подтверждено.",
+            "unresolved_native": "Есть назначение без подтверждённого имени; опрос не отправлен.",
+        }
         for rs in cards:
             first = rs[0]
-            title = title_link(first.get("title"), first.get("url"), first.get("public_id"))
+            url = first.get("url") if links_verified else None
+            title = title_link(first.get("title"), url, first.get("public_id"))
             card: list[dict] = []
             if section == "Без ответственного":
                 card.append(para(title))
@@ -335,6 +391,10 @@ def _summary_units(snapshot):
                         card.append(para(line))
                     if r.get("comment"):
                         card.append(quote(r["comment"]))
+            for code in card_notes.get(first.get("task_uuid"), []):
+                phrase = note_text.get(code)
+                if phrase and phrase not in visible_text(card):
+                    card.append(para(phrase))
             units.append({"blocks": card, "section": section, "repeat": card[0]})
     footer = [
         divider(),

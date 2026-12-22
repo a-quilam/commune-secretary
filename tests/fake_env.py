@@ -305,7 +305,7 @@ class FakeApi:
                     t = obj.get("text")
                     if isinstance(t, str):
                         joined.append(t)
-                    elif isinstance(t, list):
+                    elif isinstance(t, (list, dict)):
                         walk_text(t)
                     if "summary" in obj:
                         walk_text(obj.get("summary"))
@@ -326,7 +326,9 @@ class FakeApi:
                             if key == "items":
                                 count += 1
                                 max_depth = max(max_depth, depth + 1)
-                                if not isinstance(sub, dict) or not isinstance(sub.get("blocks"), list):
+                                if not isinstance(sub, dict) or not isinstance(
+                                    sub.get("blocks"), list
+                                ):
                                     raise TelegramError(400, "Bad Request: invalid list item")
                                 walk_blocks(sub["blocks"], depth + 2)
                             else:

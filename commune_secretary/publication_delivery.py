@@ -218,8 +218,9 @@ def _split_paragraph_like(block: dict, max_chars: int, max_blocks: int) -> list[
             nb["text"] = piece
             out.append(nb)
         return out
-    if isinstance(text, list):
-        pieces = _split_inline_nodes(text, max(1, max_chars - 16))
+    nodes_in = text if isinstance(text, list) else [text] if isinstance(text, dict) else None
+    if nodes_in is not None:
+        pieces = _split_inline_nodes(nodes_in, max(1, max_chars - 16))
         out = []
         for nodes in pieces:
             nb = deepcopy(block)
@@ -340,36 +341,36 @@ def _split_oversized_block(block: dict, max_blocks: int, max_chars: int) -> list
         rows = list(block.get("cells") or [])
         if not rows:
             return [deepcopy(block)]
-        header = rows[0] if rows and any(c.get("is_header") for c in rows[0]) else None
+        header = rows[0] if any(c.get("is_header") for c in rows[0]) else None
+        data_rows = rows[1:] if header is not None else rows
         groups: list[list] = []
-        cur: list = []
-        for row in rows:
-            if cur and not _fits([table_block([*cur, row], block)], max_blocks, max_chars):
-                groups.append(cur)
-                cur = []
-            if not _fits([table_block([row], block)], max_blocks, max_chars):
-                if cur:
-                    groups.append(cur)
-                    cur = []
-                # A single row with extremely long cells: split cell text into
-                # continuation rows, preserving every character.
-                split_rows = _split_table_row(row, max_chars - 80)
-                for sr in split_rows:
-                    if cur and not _fits([table_block([*cur, sr], block)], max_blocks, max_chars):
-                        groups.append(cur)
-                        cur = [sr]
-                    else:
-                        cur.append(sr)
+        cur: list = [header] if header is not None else []
+        for row in data_rows:
+            candidate = [*cur, row]
+            if _fits([table_block(candidate, block)], max_blocks, max_chars):
+                cur = candidate
                 continue
-            cur.append(row)
-        if cur:
+            if cur and (header is None or len(cur) > 1):
+                groups.append(cur)
+                cur = [header] if header is not None else []
+            if _fits([table_block([*cur, row], block)], max_blocks, max_chars):
+                cur = [*cur, row]
+                continue
+            # A single row with extremely long cells: split cell text into
+            # continuation rows, preserving every character.
+            split_rows = _split_table_row(row, max_chars - 120)
+            for sr in split_rows:
+                if _fits([table_block([*cur, sr], block)], max_blocks, max_chars):
+                    cur = [*cur, sr]
+                else:
+                    if cur and (header is None or len(cur) > 1):
+                        groups.append(cur)
+                    cur = [header, sr] if header is not None else [sr]
+        if cur and (header is None or len(cur) > 1):
             groups.append(cur)
-        out = []
-        for g in groups:
-            if header is not None and g and g[0] is not header and not any(x == header for x in g):
-                g = [header, *g]
-            out.append(table_block(g, block))
-        return out
+        if not groups and header is not None:
+            groups.append([header])
+        return [table_block(g, block) for g in groups]
     if btype == "divider":
         return [deepcopy(block)]
     return _split_paragraph_like(
@@ -465,14 +466,23 @@ def pack_units(
     Each unit is ``{"blocks": [...], "section": str|None, "repeat": block|None,
     "opens_section": bool}``.  Sections are repeated at message boundaries and
     oversized cards/questions repeat their title on continuation pieces.
+    Header blocks are split as content too: a huge header never disappears.
     """
-    units = list(units)
+    header_groups = split_blocks_to_fit(
+        list(header_blocks), max_blocks=MAX_BLOCKS - 8, max_chars=MAX_CHARS - 800
+    )
+    if not header_groups:
+        header_groups = [[]]
+    first_header = header_groups[0]
+    units = [
+        {"blocks": list(g), "section": None, "repeat": None} for g in header_groups[1:]
+    ] + list(units)
     if footer_blocks:
         units.append({"blocks": list(footer_blocks), "section": None, "repeat": None})
 
     def prefix(part_index: int) -> list[dict]:
         if part_index == 0:
-            return list(header_blocks)
+            return list(first_header)
         return continuation_factory(PLACEHOLDER)
 
     def fits_part(part_index: int, body: list[dict]) -> bool:
@@ -490,77 +500,88 @@ def pack_units(
         allow_split: bool = True,
     ) -> None:
         nonlocal part_index
-        # Keep section context visible in a continuation message.
+        blocks = list(blocks)
+        if not blocks:
+            return
         extras: list[dict] = []
         if opens_section:
-            # The heading block is the first block; remember its context.
             head = blocks[0] if blocks else None
             new_section = inline_text(head.get("text", "")) if isinstance(head, dict) else None
         else:
             new_section = section
-            body = part_bodies[part_index]
             if new_section and part_sections[part_index] != new_section:
                 extras.append({"type": "heading", "text": new_section, "size": 2})
-            if repeat is not None:
-                if not body and not extras:
-                    pass
-                if not (blocks and blocks[0] == repeat):
-                    extras.append(repeat)
+            if repeat is not None and not (blocks and blocks[0] == repeat):
+                extras.append(repeat)
         candidate = [*part_bodies[part_index], *extras, *blocks]
         if fits_part(part_index, candidate):
             part_bodies[part_index] = candidate
             if opens_section or new_section:
                 part_sections[part_index] = new_section
             return
-        # If the unit itself cannot fit even in an empty message, divide it
-        # before deciding whether the first piece can use remaining space.
         if allow_split:
-            fresh_prefix = prefix(0 if part_index == 0 else 1)
-            fresh_extras: list[dict] = []
-            if not opens_section and section:
-                fresh_extras.append({"type": "heading", "text": section, "size": 2})
-            alone = [*fresh_prefix, *fresh_extras, *blocks]
-            if not _fits(alone):
-                groups = split_blocks_to_fit(
-                    blocks, max_blocks=MAX_BLOCKS - 8, max_chars=MAX_CHARS - 2200
-                )
-                if len(groups) == 1 and groups[0] == blocks:
-                    groups = split_blocks_to_fit(
-                        blocks, max_blocks=MAX_BLOCKS - 12, max_chars=MAX_CHARS - 5000
-                    )
-                for idx, group in enumerate(groups):
-                    rep = repeat if idx > 0 else None
-                    if (
-                        idx > 0
-                        and repeat is None
-                        and isinstance(blocks[0], dict)
-                        and blocks[0].get("type") == "heading"
-                    ):
-                        rep = blocks[0]
-                    place(group, section, rep, False, allow_split=False)
-                return
+            base = [*prefix(part_index), *part_bodies[part_index], *extras]
+            base_m = measure_message({"blocks": base, "skip_entity_detection": True})
+            avail_chars = MAX_CHARS - base_m["chars"] - 2
+            avail_blocks = MAX_BLOCKS - base_m["blocks"]
+            if avail_chars > 500 and avail_blocks > 2:
+                groups = split_blocks_to_fit(blocks, max_blocks=avail_blocks, max_chars=avail_chars)
+                first = groups[0] if groups else []
+                if first and fits_part(part_index, [*part_bodies[part_index], *extras, *first]):
+                    # Fill the remaining space of the current message, then
+                    # continue with the rest at full capacity of new messages.
+                    part_bodies[part_index] = [*part_bodies[part_index], *extras, *first]
+                    if opens_section and isinstance(first[0], dict):
+                        part_sections[part_index] = inline_text(first[0].get("text", ""))
+                    elif new_section:
+                        part_sections[part_index] = new_section
+                    rest = [b for g in groups[1:] for b in g]
+                    if rest:
+                        rep_cont = repeat
+                        if (
+                            rep_cont is None
+                            and isinstance(blocks[0], dict)
+                            and blocks[0].get("type") == "heading"
+                        ):
+                            rep_cont = blocks[0]
+                        place(rest, section if not opens_section else None, rep_cont, False, True)
+                    return
         if part_bodies[part_index]:
             part_index += 1
             part_bodies.append([])
             part_sections.append(None)
             place(blocks, section, repeat, opens_section, allow_split)
             return
-        # Defensive terminal fallback: split as paragraphs, never truncate.
-        if not allow_split:
-            groups = split_blocks_to_fit(
-                blocks, max_blocks=MAX_BLOCKS - 12, max_chars=MAX_CHARS - 5000
-            )
-            for group in groups:
-                if fits_part(part_index, [*part_bodies[part_index], *group]):
-                    part_bodies[part_index] = [*part_bodies[part_index], *group]
-                else:
-                    part_index += 1
-                    part_bodies.append(group)
-                    part_sections.append(section if not opens_section else None)
-            return
-        groups = split_blocks_to_fit(blocks, max_blocks=MAX_BLOCKS - 12, max_chars=MAX_CHARS - 5000)
-        for group in groups:
-            place(group, section, None, False, allow_split=False)
+        # The unit alone in a fresh message still does not fit (for example an
+        # unexpectedly huge repeated context): split aggressively, never drop.
+        groups = split_blocks_to_fit(blocks, max_blocks=MAX_BLOCKS - 8, max_chars=MAX_CHARS - 1000)
+        for idx, group in enumerate(groups):
+            if fits_part(part_index, [*part_bodies[part_index], *extras, *group]):
+                part_bodies[part_index] = [*part_bodies[part_index], *extras, *group]
+                if new_section:
+                    part_sections[part_index] = new_section
+                continue
+            if part_bodies[part_index]:
+                part_index += 1
+                part_bodies.append([])
+                part_sections.append(None)
+            rep = repeat if idx > 0 else None
+            if rep is not None and not (group and group[0] == rep):
+                group = [rep, *group]
+            if fits_part(part_index, [*group]):
+                part_bodies[part_index] = [*extras, *group] if idx == 0 else list(group)
+            else:
+                # Last resort: split visible text into paragraphs that fit.
+                txt = visible_text(group)
+                for chunk in _split_text(txt, MAX_CHARS - 1200):
+                    para_group = [{"type": "paragraph", "text": chunk}]
+                    if not fits_part(part_index, para_group):
+                        part_index += 1
+                        part_bodies.append([])
+                        part_sections.append(None)
+                    part_bodies[part_index] = [*part_bodies[part_index], *para_group]
+            if new_section:
+                part_sections[part_index] = new_section
 
     for unit in units:
         place(
@@ -573,17 +594,14 @@ def pack_units(
     n = len(part_bodies)
     messages: list[dict] = []
     for idx, body in enumerate(part_bodies):
-        head = list(header_blocks) if idx == 0 else continuation_factory(f"{idx + 1} из {n}")
+        head = list(first_header) if idx == 0 else continuation_factory(f"{idx + 1} из {n}")
         message = {"blocks": [*head, *body], "skip_entity_detection": True}
-        errors = measure_message(message)["errors"]
-        if errors:
-            # Should be unreachable; if a boundary calculation was tight,
-            # split this part once more without dropping content.
-            groups = split_blocks_to_fit(
-                body, max_blocks=MAX_BLOCKS - 10, max_chars=MAX_CHARS - 3000
-            )
-            for group in groups:
-                messages.append({"blocks": [*head, *group], "skip_entity_detection": True})
+        if measure_message(message)["errors"]:
+            # Safety net: keep order and content, split this message's blocks.
+            for group in split_blocks_to_fit(
+                message["blocks"], max_blocks=MAX_BLOCKS - 2, max_chars=MAX_CHARS - 200
+            ):
+                messages.append({"blocks": group, "skip_entity_detection": True})
         else:
             messages.append(message)
     return messages

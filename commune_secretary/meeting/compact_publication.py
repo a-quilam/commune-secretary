@@ -152,7 +152,7 @@ def requires_protocol_attachment(doc) -> bool:
 def _protocol_data(doc, team_base=None):
     from ..yougile.links import task_url
     from . import rendering as r
-    from .models import Completeness
+    from .models import Completeness, Membership, QuestionOrigin
 
     m = doc.meeting
     h = m.header
@@ -210,10 +210,45 @@ def _protocol_data(doc, team_base=None):
 
     def linked(q):
         pid = q.card.public_id
-        url = task_url(team_base, pid) or q.card.url
-        return title_link(r._card_label(q.card), url, pid)
+        # Only the approved team base + public ID produces a clickable URL.
+        return title_link(r._card_label(q.card), task_url(team_base, pid), pid)
+
+    def question_blocks(q):
+        q_blocks: list[dict] = [para(linked(q))]
+        if q.origin is QuestionOrigin.UNKNOWN:
+            q_blocks.append(para("Категория вопроса не подтверждена."))
+        if q.membership is Membership.UNCERTAIN:
+            q_blocks.append(para("Принадлежность вопроса не подтверждена."))
+        historical = []
+        visible = []
+        decision_lines = list(r._decision_lines(q))
+        outcome_idx = next(
+            (i for i, line in enumerate(decision_lines) if line.startswith("Итог в YouGile: ")),
+            None,
+        )
+        if outcome_idx is not None:
+            outcome = decision_lines.pop(outcome_idx).removeprefix("Итог в YouGile: ")
+            outcome = outcome[:1].upper() + outcome[1:]
+            if decision_lines and decision_lines[-1].startswith(
+                ("Решение не зафиксировано", "Не удалось установить запись решения")
+            ):
+                outcome += " · " + decision_lines.pop()
+            visible.append(para(outcome))
+        for line in decision_lines:
+            if line.startswith("Предыдущая запись") and ": " in line:
+                label, txt = line.split(": ", 1)
+                historical.append(details(label, [quote(txt)]))
+            elif line.startswith(("Решение: ", "Запись в карточке (датировка не подтверждена): ")):
+                label, txt = line.split(": ", 1)
+                visible += [para(label + ":"), quote(txt)]
+            else:
+                visible.append(para(line.removeprefix("Итог в YouGile: ")))
+        q_blocks.extend(visible)
+        q_blocks.extend(historical)
+        return q_blocks
 
     sections = r.questions_by_section(m)
+    rendered_ids: set[int] = set()
     for sec in r.SECTION_ORDER:
         sec_title = r.SECTION_TITLES[sec]
         qs = sections[sec]
@@ -227,48 +262,42 @@ def _protocol_data(doc, team_base=None):
             )
             continue
         units.append({"blocks": [heading(sec_title)], "section": sec_title, "opens_section": True})
-        main, agenda = r._split_agenda(qs)
-        for q in main:
-            q_blocks: list[dict] = [para(linked(q))]
-            historical = []
-            visible = []
-            decision_lines = list(r._decision_lines(q))
-            outcome_idx = next(
-                (i for i, line in enumerate(decision_lines) if line.startswith("Итог в YouGile: ")),
-                None,
-            )
-            if outcome_idx is not None:
-                outcome = decision_lines.pop(outcome_idx).removeprefix("Итог в YouGile: ")
-                outcome = outcome[:1].upper() + outcome[1:]
-                if decision_lines and decision_lines[-1].startswith(
-                    ("Решение не зафиксировано", "Не удалось установить запись решения")
-                ):
-                    outcome += " · " + decision_lines.pop()
-                visible.append(para(outcome))
-            for line in decision_lines:
-                if line.startswith("Предыдущая запись") and ": " in line:
-                    label, txt = line.split(": ", 1)
-                    historical.append(details(label, [quote(txt)]))
-                elif line.startswith(
-                    ("Решение: ", "Запись в карточке (датировка не подтверждена): ")
-                ):
-                    label, txt = line.split(": ", 1)
-                    visible += [para(label + ":"), quote(txt)]
-                else:
-                    visible.append(para(line.removeprefix("Итог в YouGile: ")))
-            q_blocks.extend(visible)
-            q_blocks.extend(historical)
+        prev_kind = None
+        for q in qs:
+            if q.membership is Membership.AGENDA_ONLY:
+                kind = "agenda"
+            elif q.origin is QuestionOrigin.UNKNOWN or q.membership is Membership.UNCERTAIN:
+                kind = "uncertain"
+            else:
+                kind = "main"
+            if kind == "agenda" and prev_kind != "agenda":
+                units.append(
+                    {"blocks": [para(bold(r.AGENDA_SUBSECTION_TITLE))], "section": sec_title}
+                )
+            elif kind == "uncertain" and prev_kind != "uncertain":
+                units.append(
+                    {
+                        "blocks": [
+                            para(bold("Не удалось подтвердить категорию или принадлежность"))
+                        ],
+                        "section": sec_title,
+                    }
+                )
+            q_blocks = question_blocks(q)
             units.append({"blocks": q_blocks, "section": sec_title, "repeat": q_blocks[0]})
-        if agenda:
-            agenda_blocks: list[dict] = [para(bold(r.AGENDA_SUBSECTION_TITLE))]
-            agenda_blocks.extend(para(linked(q)) for q in agenda)
-            units.append(
-                {"blocks": agenda_blocks, "section": sec_title, "repeat": agenda_blocks[0]}
-            )
+            rendered_ids.add(id(q))
+            prev_kind = kind
 
-    # Preserve diagnostic categories without silently excluding candidates.
-    for line in r._extra_blocks(m):
-        units.append({"blocks": [para(line)], "section": None})
+    # Questions outside the three known sections still appear once, with their
+    # evidence and link, instead of being dropped or duplicated in diagnostics.
+    remaining = [q for q in m.questions if id(q) not in rendered_ids]
+    if remaining:
+        units.append(
+            {"blocks": [para(bold("Вопросы вне подтверждённых разделов"))], "section": None}
+        )
+        for q in remaining:
+            q_blocks = question_blocks(q)
+            units.append({"blocks": q_blocks, "section": None, "repeat": q_blocks[0]})
 
     footer: list[dict] = []
     raw_footer = r._completeness_footer(m)

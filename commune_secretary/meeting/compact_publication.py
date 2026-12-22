@@ -215,6 +215,8 @@ def _protocol_data(doc, team_base=None):
 
     def question_blocks(q):
         q_blocks: list[dict] = [para(linked(q))]
+        if q.membership is Membership.AGENDA_ONLY:
+            q_blocks.append(para(r.AGENDA_SUBSECTION_TITLE))
         if q.origin is QuestionOrigin.UNKNOWN:
             q_blocks.append(para("Категория вопроса не подтверждена."))
         if q.membership is Membership.UNCERTAIN:
@@ -284,7 +286,19 @@ def _protocol_data(doc, team_base=None):
                     }
                 )
             q_blocks = question_blocks(q)
-            units.append({"blocks": q_blocks, "section": sec_title, "repeat": q_blocks[0]})
+            continuation = [
+                b
+                for b in q_blocks
+                if isinstance(b, dict) and b.get("type") not in ("blockquote", "details")
+            ]
+            units.append(
+                {
+                    "blocks": q_blocks,
+                    "section": sec_title,
+                    "repeat": q_blocks[0],
+                    "continue_repeat": continuation,
+                }
+            )
             rendered_ids.add(id(q))
             prev_kind = kind
 
@@ -297,7 +311,19 @@ def _protocol_data(doc, team_base=None):
         )
         for q in remaining:
             q_blocks = question_blocks(q)
-            units.append({"blocks": q_blocks, "section": None, "repeat": q_blocks[0]})
+            continuation = [
+                b
+                for b in q_blocks
+                if isinstance(b, dict) and b.get("type") not in ("blockquote", "details")
+            ]
+            units.append(
+                {
+                    "blocks": q_blocks,
+                    "section": None,
+                    "repeat": q_blocks[0],
+                    "continue_repeat": continuation,
+                }
+            )
 
     footer: list[dict] = []
     raw_footer = r._completeness_footer(m)

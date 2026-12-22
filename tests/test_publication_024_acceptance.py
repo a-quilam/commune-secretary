@@ -941,3 +941,254 @@ async def test_024_review2_nested_validation_and_checkbox_contract():
     }
     with pytest.raises(TelegramError):
         await api.send_rich_message(CHAT, bad_checkbox)
+
+
+def test_024_review3_candidate_decision_not_confirmed():
+    from commune_secretary.meeting.models import (
+        Decision,
+        DecisionKind,
+        Disposition,
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+    from commune_secretary.meeting.rendering import (
+        build_rich_message,
+        render_strict_text,
+    )
+
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-22",
+        header=MeetingHeader(meeting_date="2026-12-22"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(task_uuid="a", public_id="DEMO-1", title="Карточка"),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.NEW,
+                membership=Membership.CONFIRMED,
+                disposition=Disposition.IN_PROGRESS,
+                decision_kind=DecisionKind.CONFIRMED_CURRENT,
+                decisions=[
+                    Decision(
+                        text="Подтверждённое",
+                        source_type="description",
+                        belongs_to="current",
+                        kind=DecisionKind.CONFIRMED_CURRENT,
+                    ),
+                    Decision(
+                        text="Кандидат",
+                        source_type="description",
+                        belongs_to="current",
+                        kind=DecisionKind.CANDIDATE_CURRENT,
+                    ),
+                ],
+            )
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-22"),
+    )
+    doc = ProtocolDoc(meeting=m, generated_from_version="test")
+    for text in (render_strict_text(doc), visible_text(build_rich_message(doc).rich_message)):
+        assert "Решение: Подтверждённое" in text
+        assert "Запись в карточке (датировка не подтверждена): Кандидат" in text
+        assert "Решение: Кандидат" not in text
+
+
+def test_024_review3_pair_delivery_counters_after_failed_update():
+    plan = {
+        "items": [
+            {
+                "task_uuid": "t1",
+                "public_id": "DEMO-1",
+                "title": "T1",
+                "assignees": [_ref("Аня", 10)],
+                "assignments": [{"tg_user_id": 10, "delivery_eligible": True}],
+                "merge_code": "RESOLVED",
+            },
+            {
+                "task_uuid": "t2",
+                "public_id": "DEMO-2",
+                "title": "T2",
+                "assignees": [_ref("Аня", 10)],
+                "assignments": [{"tg_user_id": 10, "delivery_eligible": True}],
+                "merge_code": "RESOLVED",
+            },
+        ],
+        "ready_recipients": [
+            {"tg_user_id": 10, "items": [{"task_uuid": "t1"}, {"task_uuid": "t2"}]}
+        ],
+        "checksum": "x",
+    }
+    snap = build_snapshot(
+        plan,
+        {10: "delivered"},
+        {(10, "t1"): {"status": "blocked"}},
+        {},
+        pair_deliveries={(10, "t1"): "delivered", (10, "t2"): "not_delivered"},
+        cycle_date="2026-12-22",
+        frozen_at="x",
+        frozen_at_msk="y",
+    )
+    rows = {r["task_uuid"]: r for r in snap["rows"]}
+    assert rows["t1"]["delivery"] == "delivered"
+    assert rows["t2"]["delivery"] == "not_delivered"
+    assert snap["counters"]["delivered_assignments"] == 1
+    assert snap["counters"]["answered_assignments"] == 1
+    assert snap["counters"]["recipients_by_status"]["answered"] == 1
+    text = visible_text(render_summary_rich(snap))
+    assert "1 ответ из 1 доставленных назначений" in text
+
+
+def test_024_review3_table_headers_preserved_in_multipart():
+    from commune_secretary.meeting.compact_publication import _table
+    from commune_secretary.publication_blocks import heading, para
+    from commune_secretary.publication_delivery import pack_units
+
+    checklist = []
+    for i in range(243):
+        checklist.append(para(f"Пункт {i}"))
+    inner = [para("Теремок:"), *_table("| ROOM | NAME |\n| --- | --- |\n| A | B |\n| C | D |")]
+    blocks = [
+        {
+            "type": "details",
+            "summary": "Чек-лист",
+            "blocks": [
+                {
+                    "type": "list",
+                    "items": [
+                        {"blocks": [para(f"Пункт {i}")], "has_checkbox": True} for i in range(243)
+                    ],
+                }
+            ],
+        },
+        {"type": "details", "summary": "Теремок", "blocks": inner},
+    ]
+    msgs = pack_units(
+        [heading("Собрание коммуны", 1), para("22 декабря 2026")],
+        [{"blocks": [b], "section": None} for b in blocks],
+        None,
+        continuation_factory=lambda tag: [heading("Собрание коммуны — продолжение " + tag, 1)],
+    )
+    assert all(valid_message(m) for m in msgs)
+    text = "\n".join(visible_text(m) for m in msgs)
+    assert "ROOM" in text and "NAME" in text
+    assert text.index("ROOM") < text.index("A") < text.index("C")
+
+
+def test_024_review3_tg_prefix_and_numeric_uuid_sanitized():
+    item = _item(1, [_ref("tg:123456789", 10)], [10])
+    item["public_id"] = "12345678-1234-4234-8234-123456789012"
+    item["title"] = "12345678-1234-4234-8234-123456789012"
+    s = _snapshot([item], {10: "delivered"}, {(10, "t1"): {"status": "done"}})
+    blob = json.dumps(render_summary_rich(s), ensure_ascii=False)
+    assert "123456789" not in blob
+    assert "12345678-1234-4234-8234-123456789012" not in blob
+
+
+def test_024_review3_agenda_continuation_keeps_qualification():
+    from commune_secretary.meeting.compact_publication import build_compact_rich_parts
+    from commune_secretary.meeting.models import (
+        Decision,
+        DecisionKind,
+        Disposition,
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-22",
+        header=MeetingHeader(meeting_date="2026-12-22"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(task_uuid="a", public_id="DEMO-1", title="Длинная повестка"),
+                section=Section.OLD_QUESTIONS,
+                origin=QuestionOrigin.OLD,
+                membership=Membership.AGENDA_ONLY,
+                disposition=Disposition.UNKNOWN,
+                decision_kind=DecisionKind.CANDIDATE_CURRENT,
+                decisions=[
+                    Decision(
+                        text="x" * 50000,
+                        source_type="description",
+                        belongs_to="current",
+                        kind=DecisionKind.CANDIDATE_CURRENT,
+                    )
+                ],
+            )
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-22"),
+    )
+    parts = build_compact_rich_parts(ProtocolDoc(meeting=m, generated_from_version="test"))
+    assert len(parts) >= 2 and all(valid_message(p) for p in parts)
+    second = visible_text(parts[1])
+    assert "В повестке без зафиксированной обработки" in second
+    assert "датировка не подтверждена" in second
+
+
+def test_024_review3_fallback_literal_and_no_uncertain_duplicates():
+    from commune_secretary.meeting.models import (
+        Decision,
+        DecisionKind,
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+    from commune_secretary.meeting.rendering import build_rich_message
+
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-22",
+        header=MeetingHeader(meeting_date="2026-12-22"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(task_uuid="a", public_id="DEMO-1", title="A & B"),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.UNKNOWN,
+                membership=Membership.UNCERTAIN,
+                decision_kind=DecisionKind.CANDIDATE_CURRENT,
+                decisions=[
+                    Decision(
+                        text="Запись & решение",
+                        source_type="description",
+                        belongs_to="current",
+                        kind=DecisionKind.CANDIDATE_CURRENT,
+                    )
+                ],
+            )
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-22"),
+    )
+    text = visible_text(
+        build_rich_message(ProtocolDoc(meeting=m, generated_from_version="t")).rich_message
+    )
+    assert text.count("A & B") == 1
+    assert "&amp;" not in text
+    assert text.count("Запись & решение") == 1
+    assert (
+        text.count("Категория не подтверждена")
+        + text.count("Не удалось подтвердить принадлежность")
+        <= 1
+    )

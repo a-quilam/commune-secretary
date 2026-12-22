@@ -173,12 +173,12 @@ def _decision_lines(q) -> list[str]:
     outcome = _outcome_line(q)
     if outcome:
         lines.append(outcome)
-    is_confirmed = q.decision_kind is DecisionKind.CONFIRMED_CURRENT
     for d in q.decisions:
+        d_kind = d.kind or q.decision_kind
         if d.belongs_to == "historical":
             when = f" ({d.recorded_date})" if d.recorded_date else ""
             lines.append(f"Предыдущая запись{when}: {html_to_readable(d.text)}")
-        elif d.belongs_to == "current" and is_confirmed:
+        elif d.belongs_to == "current" and d_kind is DecisionKind.CONFIRMED_CURRENT:
             lines.append(f"Решение: {html_to_readable(d.text)}")
         else:
             # current без подтверждения и unknown: запись есть, датировка не доказана
@@ -467,19 +467,11 @@ def _esc(text: str) -> str:
 
 
 def build_rich_message(doc: ProtocolDoc) -> RichBuild:
-    """Rich Message из канонической модели (ТЗ §22, Q3 §C).
+    """Old diagnostic/fallback Rich renderer.
 
-    Контракт InputRichBlock подтверждён официальной документацией Bot API
-    (core.telegram.org/bots/api/rich-messages, прочитана 18.12.2026):
-    InputRichBlockParagraph — {type:"paragraph", text: RichText};
-    InputRichBlockSectionHeading — {type:"heading", text, size: 1..6};
-    InputRichBlockDivider — {type:"divider"}; RichText — строка, массив
-    RichText или объект RichText*; ссылка — {"type":"url","text":...,"url":...},
-    жирный — {"type":"bold","text":...}. Узла {"type":"plain"} НЕ существует —
-    простой текст кладётся строкой (живой дефект 16.11.2026).
-    Лимиты: 32768 UTF-8 символов, 500 блоков (с учётом вложенных).
-    Содержимое экранируется; произвольные HTML-элементы из YouGile
-    не переносятся.
+    RichText nodes are literal strings (never HTML-escaped again), so `&`,
+    `<`, `>` and quotes stay readable.  Kept as a safe fallback only when
+    the compact renderer is rejected by the Bot API.
     """
     m = doc.meeting
     h = m.header
@@ -490,8 +482,8 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
         b.update(kw)
         blocks.append(b)
 
-    block("heading", text=_esc("СОБРАНИЕ КОММУНЫ"), size=1)
-    block("paragraph", text=_esc(_format_date_human(m.meeting_date)))
+    block("heading", text="СОБРАНИЕ КОММУНЫ", size=1)
+    block("paragraph", text=_format_date_human(m.meeting_date))
     block("divider")
     header_lines = [
         f"Ведущий: {h.host or 'не записано'}",
@@ -503,77 +495,100 @@ def build_rich_message(doc: ProtocolDoc) -> RichBuild:
     ]
     for line in header_lines:
         parts = line.split(":", 1)
-        text: list[object] = [{"type": "bold", "text": _esc(parts[0] + ":")}]
-        rest = _esc(parts[1] if len(parts) > 1 else "")
+        text: list[object] = [{"type": "bold", "text": parts[0] + ":"}]
+        rest = parts[1] if len(parts) > 1 else ""
         if rest:
             text.append(rest)
         block("paragraph", text=text)
-    notes = _header_notes(h)
-    for line in notes:
-        block("paragraph", text=_esc(line))
+    for line in _header_notes(h):
+        block("paragraph", text=line)
     block("divider")
 
     if m.duties:
-        block("heading", text=_esc("I. Дежурные пункты"), size=2)
+        block("heading", text="I. Дежурные пункты", size=2)
         for b in m.duties:
             for line in b.text.split("\n"):
-                block("paragraph", text=_esc(line))
+                block("paragraph", text=line)
         block("divider")
 
     sections = questions_by_section(m)
+    rendered_ids: set[int] = set()
     for sec, roman_n, title in zip(
         SECTION_ORDER,
         ["II", "III", "IV"],
         ["Старые вопросы", "Перенесённые вопросы", "Новые вопросы"],
         strict=True,
     ):
-        block("heading", text=_esc(f"{roman_n}. {title}"), size=2)
+        block("heading", text=f"{roman_n}. {title}", size=2)
         qs = sections[sec]
         if not qs:
-            block("paragraph", text=_esc(_empty_section_line(m)))
+            block("paragraph", text=_empty_section_line(m))
             continue
         main_qs, agenda_qs = _split_agenda(qs)
         for q in main_qs:
-            block("heading", text=_esc(_card_label(q.card)), size=3)
+            block("heading", text=_card_label(q.card), size=3)
             pid = q.card.public_id
             if pid:
                 if q.card.url:
                     block(
                         "paragraph",
-                        text=[{"type": "url", "text": _esc(pid), "url": q.card.url}],
+                        text=[{"type": "url", "text": pid, "url": q.card.url}],
                     )
                 else:
-                    block("paragraph", text=_esc(f"{pid} — {NO_LINK_LABEL}"))
-            # Строки решений — дословно, без HTML-экранирования: узлы RichText
-            # это литеральный текст (Q3 §C), экранирование искажало видимый
-            # текст и рвало эквивалентность трёх представлений (Q3.1: строка
-            # решения candidate с «<p>…</p>» терялась в rich_payload.json).
+                    block("paragraph", text=f"{pid} — {NO_LINK_LABEL}")
             for line in _decision_lines(q):
                 block("paragraph", text=line)
+            rendered_ids.add(id(q))
         if agenda_qs:
-            block(
-                "paragraph",
-                text=[{"type": "bold", "text": _esc(AGENDA_SUBSECTION_TITLE)}],
-            )
+            block("paragraph", text=[{"type": "bold", "text": AGENDA_SUBSECTION_TITLE}])
             for q in agenda_qs:
-                block("paragraph", text=_esc(_compact_line(q)))
+                block("paragraph", text=_compact_line(q))
                 for line in _decision_lines(q):
                     block("paragraph", text=line)
+                rendered_ids.add(id(q))
 
-    extra = _extra_blocks(m)
-    for line in extra:
-        block("paragraph", text=_esc(line))
+    # Questions without a recognised section are shown once with their
+    # evidence, preferring the "category unknown" label if both apply.
+    unplaced = [q for q in m.questions if id(q) not in rendered_ids]
+    groups = [
+        ("Категория не подтверждена:", [q for q in unplaced if q.origin is QuestionOrigin.UNKNOWN]),
+        (
+            "Не удалось подтвердить принадлежность:",
+            [
+                q
+                for q in unplaced
+                if q.origin is not QuestionOrigin.UNKNOWN and q.membership is Membership.UNCERTAIN
+            ],
+        ),
+    ]
+    placed_extra: set[int] = set()
+    for label, qs in groups:
+        qs = [q for q in qs if id(q) not in placed_extra]
+        if not qs:
+            continue
+        block("paragraph", text=[{"type": "bold", "text": label}])
+        for q in qs:
+            block("paragraph", text=_compact_line(q))
+            for line in _decision_lines(q):
+                block("paragraph", text=line)
+            placed_extra.add(id(q))
+    other = [q for q in unplaced if id(q) not in placed_extra]
+    for q in other:
+        block("paragraph", text=_compact_line(q))
+        for line in _decision_lines(q):
+            block("paragraph", text=line)
+
     footer = _completeness_footer(m)
     for line in footer.splitlines():
         if line.strip():
-            block("paragraph", text=_esc(line))
+            block("paragraph", text=line)
 
     chars = sum(len(json.dumps(b, ensure_ascii=False)) for b in blocks)
     exceeds = chars > RICH_LIMIT_CHARS or len(blocks) > RICH_LIMIT_BLOCKS
     rich = {"blocks": blocks}
     api_body = {
         "method": "sendRichMessage",
-        "chat_id": None,  # заполняется на этапе интеграции; здесь тело без токена
+        "chat_id": None,
         "message_thread_id": None,
         "rich_message": rich,
     }

@@ -59,9 +59,17 @@ def _name(value):
     return s.capitalize() if s.isupper() else s
 
 
+_TECH_PREFIX_RE = re.compile(r"^(?:tg|telegram|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
+
+
 def _is_technical(value):
     s = str(value or "").strip()
-    return bool(_UUID_RE.fullmatch(s)) or s.startswith(("yougile:", "yougile_user:"))
+    return (
+        bool(_UUID_RE.fullmatch(s))
+        or bool(_TECH_PREFIX_RE.fullmatch(s))
+        or bool(re.fullmatch(r"\d{5,}", s))
+        or s.startswith(("yougile:", "yougile_user:"))
+    )
 
 
 def _plural(n, one, few, many):
@@ -79,7 +87,16 @@ def _day(s):
 
 
 def build_snapshot(
-    plan, deliveries, answers, comments, *, cycle_date, frozen_at, frozen_at_msk, team_base=None
+    plan,
+    deliveries,
+    answers,
+    comments,
+    *,
+    pair_deliveries=None,
+    cycle_date,
+    frozen_at,
+    frozen_at_msk,
+    team_base=None,
 ):
     """Pure adapter. answers/comments keyed by (TG ID, task UUID), from active version only.
 
@@ -175,7 +192,14 @@ def build_snapshot(
             no_address += 1
         for key, (tid, name) in known.items():
             ready = tid in eligible
-            delivery = deliveries.get(tid, "prepared") if ready else "prepared"
+            if ready:
+                delivery = (
+                    pair_deliveries.get((tid, uuid), "prepared")
+                    if pair_deliveries is not None
+                    else deliveries.get(tid, "prepared")
+                )
+            else:
+                delivery = "prepared"
             ans = answers.get((tid, uuid)) if ready else None
             status = ans.get("status") if ans else None
             valid = status in LABELS
@@ -212,9 +236,13 @@ def build_snapshot(
                     tid,
                     {"name": name, "delivery": delivery, "total": 0, "answered": 0, "partial": 0},
                 )
-                rec["total"] += 1
-                rec["answered"] += int(delivery == "delivered" and valid)
-                rec["partial"] += int(delivery == "delivered" and not valid and bool(comment))
+                rank = {"prepared": 0, "not_delivered": 1, "delivery_unknown": 2, "delivered": 3}
+                if rank.get(delivery, 0) > rank.get(rec["delivery"], 0):
+                    rec["delivery"] = delivery
+                if delivery == "delivered":
+                    rec["total"] += 1
+                    rec["answered"] += int(valid)
+                    rec["partial"] += int(not valid and bool(comment))
         if not known:
             # Only explicit UNASSIGNED with no evidence proves no assignee.
             # Revoked/unavailable/conflicting evidence must not become unassigned.

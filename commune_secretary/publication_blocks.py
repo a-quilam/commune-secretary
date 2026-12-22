@@ -34,7 +34,7 @@ def title_link(title, url, public_id=None, *, strong=True):
     import re
 
     raw_pid = str(public_id) if public_id is not None else ""
-    valid_pid = raw_pid if re.fullmatch(r"[A-Z0-9][A-Z0-9_-]*-[0-9]+", raw_pid) else None
+    valid_pid = raw_pid if re.fullmatch(r"(?=.*[A-Z])[A-Z0-9][A-Z0-9_-]*-[0-9]+", raw_pid) else None
     title = str(title or valid_pid or "Карточка недоступна")
     ok = False
     try:
@@ -47,7 +47,7 @@ def title_link(title, url, public_id=None, *, strong=True):
             and u.port is None
             and not u.query
             and re.fullmatch(r"/team/[A-Za-z0-9_-]+/?", u.path)
-            and re.fullmatch(r"[A-Z0-9][A-Z0-9_-]*-[0-9]+", u.fragment)
+            and re.fullmatch(r"(?=.*[A-Z])[A-Z0-9][A-Z0-9_-]*-[0-9]+", u.fragment)
             and (not valid_pid or u.fragment == valid_pid)
         )
     except (ValueError, TypeError):

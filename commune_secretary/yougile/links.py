@@ -19,7 +19,7 @@ ALLOWED_YOUGILE_HOSTS = frozenset({"yougile.com", "ru.yougile.com", "rf.yougile.
 # /team/<slug> с необязательным слешем на конце (fullmatch)
 TEAM_PATH_RE = re.compile(r"/team/[A-Za-z0-9_-]+/?")
 # публичный ID карточки, например RNDM-123 (fullmatch)
-PUBLIC_ID_RE = re.compile(r"[A-Z0-9][A-Z0-9_-]*-[0-9]+")
+PUBLIC_ID_RE = re.compile(r"(?=.*[A-Z])[A-Z0-9][A-Z0-9_-]*-[0-9]+")
 
 # происхождение team base (ТЗ §A): подтверждённая ссылка владельца /
 # подтверждение через UI / непроверенное значение по умолчанию

@@ -316,8 +316,10 @@ def test_html_escaped_in_rich():
     )
     rich = build_rich_message(out.doc)
     s = str(rich.rich_message)
-    assert "<script>" not in s
-    assert "&lt;script&gt;" in s
+    # Literal RichText: '<script>' is plain text in JSON blocks, not HTML
+    # markup and must not be double-escaped into visible entities.
+    assert "<script>" in s
+    assert "&lt;script&gt;" not in s
 
 
 def test_all_formats_from_one_model():
@@ -431,10 +433,7 @@ def test_decision_line_with_html_tags_equivalent_in_rich():
     )
     assert out.model.questions[0].decision_kind.name == "CANDIDATE_CURRENT"
     # исходное описание неприкосновенно, отображаемый HTML преобразован
-    assert (
-        out.model.questions[0].card.description
-        == "<p>Забанили. Участник В напишет.</p>"
-    )
+    assert out.model.questions[0].card.description == "<p>Забанили. Участник В напишет.</p>"
     line = "Запись в карточке (датировка не подтверждена): Забанили. Участник В напишет."
     from commune_secretary.experimental.cli import _comparison_report, _flat_rich_text
 

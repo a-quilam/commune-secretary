@@ -1870,9 +1870,7 @@ class YougilePilot:
         if status == 408:
             # Request Timeout is ambiguous: the server may have accepted the
             # request; never resend automatically or try a fallback renderer.
-            self._finish_action(
-                akey, now, state="delivery_unknown", error=f"{status}:{desc_short}"
-            )
+            self._finish_action(akey, now, state="delivery_unknown", error=f"{status}:{desc_short}")
             return "delivery_unknown"
         if 400 <= status < 500:
             self._finish_action(
@@ -4186,6 +4184,86 @@ class YougilePilot:
             out[int(r["tg_user_id"])] = r["state"]
         return out
 
+    def _pair_delivery_states(self, version: int, plan_payload: dict) -> dict[tuple[int, str], str]:
+        """Per-pair delivery proof for the active plan version.
+
+        A reconciled version copies the old poll's delivered flag before its
+        survey_update succeeds.  Pairs newly added to that version are only
+        delivered when the version's survey_update (or its initial survey for
+        a new recipient) is actually delivered; older pairs remain delivered
+        from the earlier delivered version.
+        """
+        ver = int(version)
+        polls = self.repo.conn.execute(
+            "SELECT tg_user_id, version, state, items_json FROM yougile_polls"
+            " WHERE cycle_date=? ORDER BY version",
+            (self.cycle_date_str(),),
+        ).fetchall()
+        update_states: dict[tuple[int, int], str] = {}
+        for r in self.repo.conn.execute(
+            "SELECT tg_user_id, action_key, state FROM yougile_delivery"
+            " WHERE cycle_date=? AND kind='survey_update'",
+            (self.cycle_date_str(),),
+        ).fetchall():
+            update_states[
+                (int(r["tg_user_id"]), _poll_version_from_action_key(str(r["action_key"])))
+            ] = str(r["state"])
+        survey_states: dict[tuple[int, int], str] = {}
+        for r in self.repo.conn.execute(
+            "SELECT tg_user_id, action_key, state FROM yougile_delivery"
+            " WHERE cycle_date=? AND kind='survey' AND tg_user_id IS NOT NULL",
+            (self.cycle_date_str(),),
+        ).fetchall():
+            survey_states[
+                (int(r["tg_user_id"]), _poll_version_from_action_key(str(r["action_key"])))
+            ] = str(r["state"])
+        delivered_pairs: set[tuple[int, str]] = set()
+        active_poll: dict[int, str] = {}
+        for r in polls:
+            tid = int(r["tg_user_id"])
+            v = int(r["version"])
+            state = str(r["state"])
+            if v == ver:
+                active_poll[tid] = state
+            if state != "delivered":
+                continue
+            try:
+                items = json.loads(r["items_json"] or "[]")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                items = []
+            uuids = {
+                str(x.get("task_uuid")) for x in items if isinstance(x, dict) and x.get("task_uuid")
+            }
+            upd = update_states.get((tid, v))
+            # No survey_update row means an initial poll send for this
+            # version; its survey ledger state (or the poll row when no ledger
+            # row exists) proves the screen. When an update row exists, only
+            # its delivered state proves the newly added pairs.
+            if upd is None:
+                proof_state = survey_states.get((tid, v), state)
+                if proof_state == "delivered":
+                    delivered_pairs |= {(tid, uuid) for uuid in uuids}
+            elif upd == "delivered":
+                delivered_pairs |= {(tid, uuid) for uuid in uuids}
+        out: dict[tuple[int, str], str] = {}
+        for rec in plan_payload.get("ready_recipients") or []:
+            tid = int(rec["tg_user_id"])
+            for item in rec.get("items") or []:
+                uuid = str(item.get("task_uuid"))
+                if (tid, uuid) in delivered_pairs:
+                    out[(tid, uuid)] = "delivered"
+                    continue
+                upd = update_states.get((tid, ver))
+                pstate = active_poll.get(tid, "prepared")
+                pair_state = upd or survey_states.get((tid, ver), pstate)
+                if pair_state in ("delivery_unknown", "sending"):
+                    out[(tid, uuid)] = "delivery_unknown"
+                elif pair_state in ("not_delivered", "failed"):
+                    out[(tid, uuid)] = "not_delivered"
+                else:
+                    out[(tid, uuid)] = "prepared"
+        return out
+
     def _build_summary(self, now: datetime, plan_payload: dict) -> dict:
         from .surveys.publication import build_snapshot
 
@@ -4206,8 +4284,14 @@ class YougilePilot:
             )
         }
         return build_snapshot(
-            plan_payload, self._delivery_states(ver), answers, comments,
-            cycle_date=self.cycle_date_str(), frozen_at=_py_iso(now), frozen_at_msk=_msk_iso(now),
+            plan_payload,
+            self._delivery_states(ver),
+            answers,
+            comments,
+            pair_deliveries=self._pair_delivery_states(ver, plan_payload),
+            cycle_date=self.cycle_date_str(),
+            frozen_at=_py_iso(now),
+            frozen_at_msk=_msk_iso(now),
             team_base=getattr(self.config, "team_base", None),
         )
 
@@ -4267,7 +4351,10 @@ class YougilePilot:
             snapshot["rich_message"] = parts[0]
             snapshot["rich_messages"] = parts
             rich_artifact = {"parts": parts}
-        _write_private(self._art_dir() / "summary.rich.json", json.dumps(rich_artifact, ensure_ascii=False, allow_nan=False))
+        _write_private(
+            self._art_dir() / "summary.rich.json",
+            json.dumps(rich_artifact, ensure_ascii=False, allow_nan=False),
+        )
         text = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
         _write_private(self._art_dir() / "summary.json", text)
         render = self._render_summary(snapshot)
@@ -4307,7 +4394,11 @@ class YougilePilot:
             if snapshot.get("rich_message"):
                 parts = [snapshot["rich_message"]]
             else:
-                parts = render_summary_messages(snapshot) if snapshot.get("rows") else [render_summary_rich(snapshot)]
+                parts = (
+                    render_summary_messages(snapshot)
+                    if snapshot.get("rows")
+                    else [render_summary_rich(snapshot)]
+                )
         for part in parts:
             errors = measure_message(part)["errors"]
             if errors:
@@ -4359,12 +4450,24 @@ class YougilePilot:
         # missing pieces and never resends a part with an unknown outcome.
         with self.repo.tx() as c:
             for key, part in zip(keys, parts, strict=True):
-                digest = _sha256_text(json.dumps(part, ensure_ascii=False, sort_keys=True)) if multi else _sha256_text(row["summary_snapshot"])
+                digest = (
+                    _sha256_text(json.dumps(part, ensure_ascii=False, sort_keys=True))
+                    if multi
+                    else _sha256_text(row["summary_snapshot"])
+                )
                 c.execute(
                     "INSERT OR IGNORE INTO yougile_delivery"
                     "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
                     " VALUES(?,?,?,?,?,?,?)",
-                    (key, self.cycle_date_str(), "summary", "prepared", digest, _py_iso(now), _py_iso(now)),
+                    (
+                        key,
+                        self.cycle_date_str(),
+                        "summary",
+                        "prepared",
+                        digest,
+                        _py_iso(now),
+                        _py_iso(now),
+                    ),
                 )
         newly_delivered = False
         for key, part in zip(keys, parts, strict=True):
@@ -4386,7 +4489,9 @@ class YougilePilot:
                 self._finish_action(key, now, state="not_delivered", error="after_midnight")
                 return
             try:
-                msg = await self.api.send_rich_message(int(chat_id), part, message_thread_id=thread_id)
+                msg = await self.api.send_rich_message(
+                    int(chat_id), part, message_thread_id=thread_id
+                )
             except asyncio.CancelledError:
                 self._finish_action(
                     key, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send"
@@ -4398,7 +4503,9 @@ class YougilePilot:
             self._finish_action(key, now, state="delivered", message_id=int(msg["message_id"]))
             newly_delivered = True
         if newly_delivered:
-            self.repo.log("yougile_summary_delivered", f"cycle={self.cycle_date_str()} parts={len(parts)}")
+            self.repo.log(
+                "yougile_summary_delivered", f"cycle={self.cycle_date_str()} parts={len(parts)}"
+            )
 
     # ==== протокол ====
     async def _build_protocol(self, now: datetime) -> tuple[str, dict, dict] | None:
@@ -4641,7 +4748,15 @@ class YougilePilot:
                 "INSERT OR IGNORE INTO yougile_delivery"
                 "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
                 " VALUES(?,?,?,?,?,?,?)",
-                (key, self.cycle_date_str(), "protocol", "prepared", payload_hash, _py_iso(now), _py_iso(now)),
+                (
+                    key,
+                    self.cycle_date_str(),
+                    "protocol",
+                    "prepared",
+                    payload_hash,
+                    _py_iso(now),
+                    _py_iso(now),
+                ),
             )
         lrow = self.repo.conn.execute(
             "SELECT state, payload_hash FROM yougile_delivery WHERE action_key=?", (key,)
@@ -4650,7 +4765,9 @@ class YougilePilot:
         if state == "delivered":
             return "delivered"
         if state not in ("prepared", "retry"):
-            return "delivery_unknown" if state in ("delivery_unknown", "sending") else "not_delivered"
+            return (
+                "delivery_unknown" if state in ("delivery_unknown", "sending") else "not_delivered"
+            )
         if lrow is not None and lrow["payload_hash"] and lrow["payload_hash"] != payload_hash:
             # A retry may only reuse the exact payload that was frozen when
             # the fallback ledger row was created.
@@ -4671,9 +4788,13 @@ class YougilePilot:
             self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
             return "not_delivered"
         try:
-            msg = await self.api.send_rich_message(int(chat_id), fallback, message_thread_id=thread_id)
+            msg = await self.api.send_rich_message(
+                int(chat_id), fallback, message_thread_id=thread_id
+            )
         except asyncio.CancelledError:
-            self._finish_action(key, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send")
+            self._finish_action(
+                key, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send"
+            )
             raise
         except Exception as exc:
             return self._retry_or_fail(key, now, exc, self.bounds["protocol_retry_until"])
@@ -4695,7 +4816,15 @@ class YougilePilot:
                 "INSERT OR IGNORE INTO yougile_delivery"
                 "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
                 " VALUES(?,?,?,?,?,?,?)",
-                (key, self.cycle_date_str(), "protocol", "prepared", digest, _py_iso(now), _py_iso(now)),
+                (
+                    key,
+                    self.cycle_date_str(),
+                    "protocol",
+                    "prepared",
+                    digest,
+                    _py_iso(now),
+                    _py_iso(now),
+                ),
             )
         lrow = self.repo.conn.execute(
             "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
@@ -4808,7 +4937,8 @@ class YougilePilot:
                 if item["kind"] == "message":
                     digest = (
                         _sha256_text(json.dumps(item["part"], ensure_ascii=False, sort_keys=True))
-                        if multi else _sha256_text(row["protocol_rich_json"])
+                        if multi
+                        else _sha256_text(row["protocol_rich_json"])
                     )
                 else:
                     digest = _sha256_text(row["protocol_text"] or "")
@@ -4816,7 +4946,15 @@ class YougilePilot:
                     "INSERT OR IGNORE INTO yougile_delivery"
                     "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
                     " VALUES(?,?,?,?,?,?,?)",
-                    (item["key"], self.cycle_date_str(), "protocol", "prepared", digest, _py_iso(now), _py_iso(now)),
+                    (
+                        item["key"],
+                        self.cycle_date_str(),
+                        "protocol",
+                        "prepared",
+                        digest,
+                        _py_iso(now),
+                        _py_iso(now),
+                    ),
                 )
         states = {
             r["action_key"]: r["state"]
@@ -4912,7 +5050,9 @@ class YougilePilot:
             if item["kind"] == "message":
                 delivered_messages += 1
         self._update_cycle(now, protocol_state="delivered")
-        self.repo.log("yougile_protocol_delivered", f"cycle={self.cycle_date_str()} parts={len(parts)}")
+        self.repo.log(
+            "yougile_protocol_delivered", f"cycle={self.cycle_date_str()} parts={len(parts)}"
+        )
 
     # ==== главный тик ====
     async def _refresh_pending_screens(self, now: datetime) -> None:
@@ -5022,11 +5162,13 @@ class YougilePilot:
                         ).fetchall()
                         base_ok = bool(srow and srow["state"] == "delivered")
                         if part_rows:
-                            published = base_ok and all(
-                                r["state"] == "delivered" for r in part_rows
-                            ) or (
-                                srow is None
+                            published = (
+                                base_ok
                                 and all(r["state"] == "delivered" for r in part_rows)
+                                or (
+                                    srow is None
+                                    and all(r["state"] == "delivered" for r in part_rows)
+                                )
                             )
                         else:
                             published = base_ok

@@ -1831,6 +1831,16 @@ class YougilePilot:
             screen = ui.render_help(tag=tag, version=version)
         else:
             screen = ui.render_menu(tasks, answers, tag=tag, version=version, editable=editable, note=note)
+        # Администратор сохраняет вход в штатное администрирование (действующая
+        # авторизация legacy-контроллера), при этом меню поручений остаётся
+        # единственным источником истины для опросов.
+        if int(tg_id) == int(getattr(self.settings, "admin_user_id", 0) or 0):
+            rows = screen.reply_markup.get("inline_keyboard")
+            if isinstance(rows, list) and not any(
+                isinstance(btn, dict) and btn.get("callback_data") == "am"
+                for row in rows if isinstance(row, list) for btn in row
+            ):
+                rows.append([{"text": "⚙ Администрирование", "callback_data": "am"}])
         return screen
 
     def _ui_plan_for(self, tg_id: int) -> tuple[dict | None, int, list, str | None, str | None]:
@@ -1884,6 +1894,11 @@ class YougilePilot:
                 if "not modified" in str(exc).lower():
                     return int(message_id)
                 log.info("yougile ui edit failed: %s", type(exc).__name__)
+                # Заменяющий экран — только при доказанно окончательном 400
+                # (например, message to edit not found). Таймаут/5xx/429
+                # неоднозначны: слепой дубль запрещён.
+                if int(getattr(exc, "status", 0) or 0) != 400:
+                    return None
         if not allow_send:
             return None
         try:
@@ -2370,6 +2385,7 @@ class YougilePilot:
             self.repo.conn.commit()
             return True
         async with lock:
+            last_status: int | None = None
             for _attempt in range(5):
                 cycle = self._cycle_row()
                 if cycle is None or int(cycle["plan_version"] or 0) != int(ver):
@@ -2447,6 +2463,7 @@ class YougilePilot:
                 except Exception as exc:  # noqa: BLE001
                     desc = str(getattr(exc, "description", "") or exc).lower()
                     failed = "not modified" not in desc
+                    last_status = int(getattr(exc, "status", 0) or 0)
                     if failed:
                         log.info("yougile ui edit failed: %s", type(exc).__name__)
                 post = self._ui_state(user_id, ver)
@@ -2476,8 +2493,17 @@ class YougilePilot:
                     self.repo.conn.commit()
                     return True
                 break
-            # Окончательный отказ edit: один заменяющий экран с новым message_id;
-            # старые кнопки инвалидируются проверкой ownership.
+            # Окончательный отказ edit: заменяющий экран создаём только для
+            # доказанно окончательного 400. При неоднозначном таймауте/5xx/429
+            # оставляем старый экран и помечаем refresh_pending для повтора.
+            if last_status != 400:
+                self.repo.conn.execute(
+                    "UPDATE yougile_polls SET refresh_pending=1"
+                    " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                    (self.cycle_date_str(), int(user_id), int(ver)),
+                )
+                self.repo.conn.commit()
+                return False
             try:
                 screen = self._ui_screen_for_state(
                     user_id, ver, self._ui_state(user_id, ver),

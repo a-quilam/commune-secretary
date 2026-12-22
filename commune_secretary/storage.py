@@ -381,6 +381,7 @@ CREATE TABLE IF NOT EXISTS yougile_ui_screens (
     edit_revision INTEGER NOT NULL DEFAULT 0,
     comment_focus INTEGER,
     comment_context_update_id INTEGER,
+    refresh_pending INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (cycle_date, version, tg_user_id)
 );
@@ -522,6 +523,7 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("yougile_polls", "view_kind", "TEXT NOT NULL DEFAULT 'task'"),
     ("yougile_polls", "edit_revision", "INTEGER NOT NULL DEFAULT 0"),
     ("yougile_polls", "active_message_id", "INTEGER"),
+    ("yougile_ui_screens", "refresh_pending", "INTEGER NOT NULL DEFAULT 0"),
     ("yougile_answers", "source_update_id", "INTEGER"),
     ("yougile_answers", "status_update_id", "INTEGER"),
     ("yougile_answers", "comment_update_id", "INTEGER"),

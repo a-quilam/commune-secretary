@@ -1039,6 +1039,18 @@ class App:
             await self._answer(cq_id, "Неизвестная кнопка")
             return
         if self.yougile is not None and user_id is not None:
+            # Вход в админку с экрана пилота: legacy-контроллер проверяет
+            # актуальность message_id по своему ui_state. Синхронизируем
+            # указатель на текущее сообщение, не меняя проверку прав:
+            # не-админа контроллер всё равно отклонит сам.
+            if (
+                data == "am"
+                and message_id is not None
+                and self.yougile.start_screen_enabled(
+                    int(user_id), now=event_at or self.clock.now()
+                )
+            ):
+                self.repo.set_ui_state(int(user_id), chat_id, int(message_id), {"s": "main"})
             # снимаем ожидание комментария ДО переключения основного экрана:
             # отмена/таймаут контроллера не оставляет старый фокус
             self.yougile.reset_focus(int(user_id), update_id=update_id, event_at=event_at)

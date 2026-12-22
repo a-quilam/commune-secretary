@@ -1901,6 +1901,19 @@ class YougilePilot:
                 desc = str(getattr(exc, "description", "") or exc).lower()
                 status = int(getattr(exc, "status", 0) or 0)
                 if not (status == 400 and ("not found" in desc or "message to edit" in desc)):
+                    # Неоднозначный/временный сбой edit: не шлём дубль, но
+                    # сохраняем намерение обновить экран для следующего тика.
+                    self.repo.conn.execute(
+                        "UPDATE yougile_polls SET refresh_pending=1"
+                        " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                        (self.cycle_date_str(), int(tg_id), int(version)),
+                    )
+                    self.repo.conn.execute(
+                        "UPDATE yougile_ui_screens SET refresh_pending=1"
+                        " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                        (self.cycle_date_str(), int(tg_id), int(version)),
+                    )
+                    self.repo.conn.commit()
                     return None
         if not allow_send:
             return None
@@ -2385,6 +2398,11 @@ class YougilePilot:
                 " WHERE cycle_date=? AND tg_user_id=? AND version=?",
                 (_py_iso(now), self.cycle_date_str(), int(user_id), int(ver)),
             )
+            self.repo.conn.execute(
+                "UPDATE yougile_ui_screens SET refresh_pending=1, updated_at=?"
+                " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                (_py_iso(now), self.cycle_date_str(), int(user_id), int(ver)),
+            )
             self.repo.conn.commit()
             return True
         async with lock:
@@ -2460,6 +2478,11 @@ class YougilePilot:
                                 " WHERE cycle_date=? AND tg_user_id=? AND version=?",
                                 (self.cycle_date_str(), int(user_id), int(ver)),
                             )
+                            self.repo.conn.execute(
+                                "UPDATE yougile_ui_screens SET refresh_pending=0"
+                                " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                                (self.cycle_date_str(), int(user_id), int(ver)),
+                            )
                             self.repo.conn.commit()
                         except BaseException:
                             pass
@@ -2495,6 +2518,11 @@ class YougilePilot:
                         " WHERE cycle_date=? AND tg_user_id=? AND version=?",
                         (self.cycle_date_str(), int(user_id), int(ver)),
                     )
+                    self.repo.conn.execute(
+                        "UPDATE yougile_ui_screens SET refresh_pending=0"
+                        " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                        (self.cycle_date_str(), int(user_id), int(ver)),
+                    )
                     self.repo.conn.commit()
                     return True
                 break
@@ -2507,6 +2535,11 @@ class YougilePilot:
             ):
                 self.repo.conn.execute(
                     "UPDATE yougile_polls SET refresh_pending=1"
+                    " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                    (self.cycle_date_str(), int(user_id), int(ver)),
+                )
+                self.repo.conn.execute(
+                    "UPDATE yougile_ui_screens SET refresh_pending=1"
                     " WHERE cycle_date=? AND tg_user_id=? AND version=?",
                     (self.cycle_date_str(), int(user_id), int(ver)),
                 )
@@ -4163,6 +4196,15 @@ class YougilePilot:
             if not mid:
                 continue
             await self._ui_refresh_clicked(tid, ver, now, int(mid))
+        screens = self.repo.conn.execute(
+            "SELECT * FROM yougile_ui_screens WHERE cycle_date=? AND version=?"
+            " AND refresh_pending=1 AND message_id IS NOT NULL ORDER BY tg_user_id",
+            (self.cycle_date_str(), ver),
+        ).fetchall()
+        for row in screens:
+            await self._ui_refresh_clicked(
+                int(row["tg_user_id"]), ver, now, int(row["message_id"])
+            )
 
     async def tick(self, now: datetime | None = None) -> None:
         now = now or self.clock.now()

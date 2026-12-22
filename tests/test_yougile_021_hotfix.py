@@ -480,3 +480,40 @@ async def test_021_transient_edit_failure_keeps_answer_without_blind_replacement
     assert len(api.messages(U1, "editMessageText")) >= 1
     assert len(api.messages(U1, "sendMessage")) == 1
     assert _poll(p)["refresh_pending"] == 0
+
+
+@pytest.mark.asyncio
+async def test_021_admin_entry_from_pilot_screen_preserves_authorization(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path, extra_settings={"admin_user_id": U1})
+    await p.tick(NOON)
+    await p.show_start(U1, NOON, update_id=90)
+    poll = _poll(p)
+    mid = poll["active_message_id"] or poll["message_id"]
+    app = _app(p)
+    # legacy ui_state указывает на старое сообщение, но клик пришёл с экрана пилота
+    repo.set_ui_state(U1, U1, 500, {"s": "main"})
+    n = len(api.calls)
+    await app.handle_update(make_callback_update("am", U1, U1, mid, update_id=91))
+    new = api.calls[n:]
+    assert any(
+        c.method == "editMessageText"
+        and isinstance(c.payload.get("text"), str)
+        and "Администрирование" in c.payload["text"]
+        and c.payload.get("message_id") == mid
+        for c in new
+    )
+    assert not any(
+        isinstance(c.payload.get("text"), str) and "устарели" in c.payload["text"]
+        for c in new
+    )
+    # не-админу кнопка не показывается и админка остаётся запрещённой
+    p2, repo2, api2, *_ = make_pilot(tmp_path / "u2")
+    await p2.tick(NOON)
+    await p2.show_start(U1, NOON, update_id=92)
+    kb = json.dumps(
+        (api2.last(U1, "editMessageText") or api2.last(U1, "sendMessage")).payload.get(
+            "reply_markup"
+        ),
+        ensure_ascii=False,
+    )
+    assert '"am"' not in kb

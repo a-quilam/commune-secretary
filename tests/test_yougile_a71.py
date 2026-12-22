@@ -62,6 +62,7 @@ async def test_n01_ack_retry_never_reinterprets_private_text(tmp_path, restart):
     repo.finish_update = finish
     assert repo.get_update_row(12)["status"] == "pending"
     repo.set_ui_state(U1, U1, 456, {"s": "mn"})
+    repo.claim_ui_owner(U1, U1, 456, "legacy:mn")
     await app.handle_update(make_callback_update("enme", U1, U1, 456, update_id=13))
     assert repo.get_ui_state(U1)["screen"]["s"] == "name"
     if restart:

@@ -174,12 +174,36 @@ class App:
         (storage.py вне зоны пакета D), контракт таблицы тот же.
         """
         from .ui.controller import keyboard_of
+        from .ui_owner import owner as _owner
 
         rows = self.repo.conn.execute(
-            "SELECT user_id, message_id FROM ui_state WHERE message_id IS NOT NULL"
+            "SELECT user_id, message_id FROM ui_ownership WHERE message_id IS NOT NULL"
+            " UNION SELECT user_id, message_id FROM ui_state WHERE message_id IS NOT NULL"
         ).fetchall()
         for row in rows:
             uid, mid = row["user_id"], row["message_id"]
+            own = _owner(self.repo, uid)
+            if own is not None:
+                kind = str(own.get("kind") or "")
+                if kind == "legacy:admin":
+                    continue  # админ-экран уже показан; не подменять главным
+                if kind.startswith("yougile:") and self.yougile is not None:
+                    own_mid = int(own.get("message_id") or mid)
+                    if kind == "yougile:whois":
+                        # активный вопрос о имени восстанавливается своим экраном
+                        from . import yougile_whois
+
+                        if yougile_whois.active_for_message(
+                            self.repo, self.yougile.cycle_date_str(), int(uid), own_mid
+                        ):
+                            continue
+                    try:
+                        await self.yougile.restore_current(
+                            int(uid), self.clock.now(), message_id=own_mid
+                        )
+                    except Exception:
+                        log.exception("восстановление экрана пилота %s не удалось", uid)
+                    continue
             screen = self.controller.build_resume_screen(uid)
             if screen is None:
                 continue
@@ -903,6 +927,7 @@ class App:
                     int(user_id),
                     now_msk,
                     update_id=update_id,
+                    force_new=True,
                 )
             else:
                 # активные вопросы: показываем опрос; предпочтительно edit
@@ -982,6 +1007,37 @@ class App:
             # «query is too old» — _answer обрабатывает это штатно (info-лог).
             await self._answer(cq_id, "Уже обработано")
             return
+        # 0.2.2: единственный канонический экран. Старые кнопки не мутируют
+        # данные и не редактируют устаревшее сообщение выше актуального.
+        if user_id is not None and chat_id == user_id and message_id is not None:
+            from .ui_owner import owner as _owner
+            from .ui_owner import retire as _retire_ui
+
+            own = _owner(self.repo, int(user_id))
+            stale = False
+            have_owner = bool(own and own.get("message_id"))
+            if have_owner:
+                stale = int(own["message_id"]) != int(message_id)
+            if stale:
+                await self._answer(cq_id, "⏳ Эти кнопки устарели")
+                await _retire_ui(self.api, int(user_id), [int(message_id)])
+                own = _owner(self.repo, int(user_id))
+                if (
+                    own
+                    and own.get("message_id")
+                    and str(own.get("kind") or "").startswith("yougile:")
+                    and self.yougile is not None
+                ):
+                    try:
+                        await self.yougile.restore_current(
+                            int(user_id),
+                            event_at or self.clock.now(),
+                            message_id=int(own["message_id"]),
+                        )
+                    except Exception:
+                        log.exception("актуализация канонического экрана не удалась")
+                self.repo.finish_callback(cq_id)
+                return
         if self.yougile is not None and self.yougile.is_own_callback(data):
             try:
                 await self.yougile.handle_callback(
@@ -1265,6 +1321,14 @@ class App:
                     self.repo.set_ui_state(
                         user_id, chat_id, edit_message_id, state or {"s": "main"}
                     )
+                    from .ui_owner import claim as _claim_ui
+
+                    _claim_ui(
+                        self.repo,
+                        int(user_id),
+                        int(edit_message_id),
+                        f"legacy:{(state or {}).get('s') or 'main'}",
+                    )
                 return
             except TelegramError as exc:
                 from .ui.controller import _is_not_modified
@@ -1286,8 +1350,21 @@ class App:
                     if edit_kb is not None:
                         await edit_kb(chat_id, edit_message_id, None)
         msg = await self.api.send_message(chat_id, screen.text, kb)
+        from .ui_owner import claim as _claim_ui
+        from .ui_owner import known_message_ids
+        from .ui_owner import retire as _retire_ui
+
+        old_ids = known_message_ids(self.repo, int(user_id), exclude=int(msg["message_id"])) if user_id else []
         if user_id:
             self.repo.set_ui_state(user_id, chat_id, msg["message_id"], state or {"s": "main"})
+            _claim_ui(
+                self.repo,
+                int(user_id),
+                int(msg["message_id"]),
+                f"legacy:{(state or {}).get('s') or 'main'}",
+            )
+        if old_ids:
+            await _retire_ui(self.api, int(user_id), old_ids, current=int(msg["message_id"]))
 
     async def _answer(self, cq_id: str | None, alert: str | None) -> None:
         if not cq_id or cq_id in self._answered_cqs:

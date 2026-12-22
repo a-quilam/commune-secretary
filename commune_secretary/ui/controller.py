@@ -651,7 +651,7 @@ class UIController:
             return await self._admin_archive(user_id, int(arg or 0))
         if act == "r":  # восстановить
             target = int(arg or 0)
-            saved = await self._run_roster(restore_member, target)
+            saved = await restore_member(self.repo, self.clock, target, admin_id=user_id)
             alert = "♻️ Восстановлен" if saved else "Не получилось восстановить"
             scr2, state, _ = self._archive_page(user_id, 0)
             return scr2, state, alert
@@ -661,6 +661,8 @@ class UIController:
             return self._pending_page(user_id, int(arg or 0))
         if act == "y":  # допустить участника (PENDING -> ACTIVE)
             return await self._admin_admit(user_id, int(arg or 0))
+        if act == "t":  # отклонить PENDING (ARCHIVED с записью решения)
+            return await self._admin_reject(user_id, int(arg or 0))
         if act == "l":  # архив
             return self._archive_page(user_id, 0)
         if act == "g":  # страница архива
@@ -703,6 +705,27 @@ class UIController:
         summary = f"Активных: {active_count}" + (f" · Ожидают: {len(pending)}" if pending else "")
         screen = scr.admin_screen(members, page, summary, pending_count=len(pending))
         return screen, {"s": "admin", "page": page}, None
+
+    async def _admin_reject(self, user_id: int, target: int) -> tuple[Screen, dict, str | None]:
+        """Отклонить PENDING-заявку: архивировать, но помнить решение.
+
+        Повторное нажатие идемпотентно; ACTIVE не отклоняется; восстановление
+        возвращает такую запись в PENDING, а не в ACTIVE.
+        """
+
+        if target == user_id or target == self.admin_id:
+            return self._pending_page(user_id, 0)[0:2] + ("Нельзя отклонить администратора",)
+        result = self.repo.reject_pending_member(target, user_id, self.clock.now())
+        alerts = {
+            "rejected": "🗑 Заявка удалена",
+            "already_rejected": "Заявка уже удалена",
+            "active": "Участник уже активен — не отклонён",
+            "invalid": "Нельзя отклонить эту запись",
+            "missing": "Заявка не найдена",
+            "not_pending": "Заявка уже не ожидает",
+        }
+        screen, state, _ = self._pending_page(user_id, 0)
+        return screen, state, alerts.get(result, "Доступ не выдан")
 
     def _pending_page(self, user_id: int, page: int) -> tuple[Screen, dict, str | None]:
         """UI-13b: список зарегистрировавшихся и ожидающих допуска (PENDING)."""
@@ -790,7 +813,7 @@ class UIController:
             scr2, state = self._after_question_resolved(user_id)
             return done(scr2, state, "Записал: имя остаётся неразрешённым")
 
-        if act == "nn":
+        if act == "nn" or act == "na":
             out = await resolve_request(
                 self.repo, self.clock, sess.id, rid, "nobody", answer_user_id=user_id
             )
@@ -1195,8 +1218,11 @@ class UIController:
         нельзя — снимаем клавиатуру старого (ошибки глушим).
         """
         deleted: list[tuple[int, int]] = []
+        from ..ui_owner import claim as _claim_ui
+        from ..ui_owner import owner as _ui_owner
         ui_st = self.repo.get_ui_state(user_id)
-        main_mid = main_message_id or ui_st.get("message_id")
+        own = _ui_owner(self.repo, user_id)
+        main_mid = main_message_id or (own.get("message_id") if own else None) or ui_st.get("message_id")
         kb = keyboard_of(screen)
         new_mid = main_mid
         if main_mid:
@@ -1214,6 +1240,8 @@ class UIController:
         # новое экранное сообщение уже актуально: фиксируем ID ДО удаления
         # старого (атомарность — одна SQL-операция upsert)
         self.repo.set_ui_state(user_id, chat_id, new_mid, state)
+        if new_mid:
+            _claim_ui(self.repo, user_id, new_mid, f"legacy:{state.get('s') or 'main'}")
         # фолбэк на новое сообщение: старое больше не актуально. Порядок:
         # delete; если Telegram не дал удалить (старше 48 ч) — снять клавиатуру
         if main_mid and new_mid != main_mid:
@@ -1240,5 +1268,10 @@ class UIController:
         """
         if message_id is None:
             return True  # вызывающая сторона не передала message (тестовый контур)
+        from ..ui_owner import owner as _ui_owner
+        own = _ui_owner(self.repo, user_id)
+        if own is not None and own.get("message_id"):
+            return int(own["message_id"]) == int(message_id)
+        # Совместимость legacy до появления канонического владельца.
         st = self.repo.get_ui_state(user_id)
         return st.get("message_id") in (None, message_id)

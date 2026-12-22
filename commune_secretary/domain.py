@@ -295,10 +295,10 @@ def cb_status(status: Status) -> str:
     return CODE_OF[status]
 
 
-_REQUEST_ACTIONS = {"pk", "nk", "nn", "pg", "hd"}  # known|не знаю|никого|страница|скрыть
+_REQUEST_ACTIONS = {"pk", "nk", "nn", "pg", "hd", "na"}
 # меню, страница, карточка, архив, restore, add, список, стр., назад,
-# ожидающие (w), допуск (y)
-_ADMIN_ACTIONS = set("mpcxrdlgabwy")
+# ожидающие (w), допуск (y), отклонение заявки (t)
+_ADMIN_ACTIONS = set("mpcxrdlgabwyt")
 
 
 def decode_cb(data: str) -> dict:
@@ -348,6 +348,7 @@ def decode_cb(data: str) -> dict:
         }
     m = _CB_REQUEST.match(data)
     if m:
+        # 0.2.2: конечная кнопка компактного WhoIs ведёт в необязательный ввод.
         act = m.group(2)
         if act not in _REQUEST_ACTIONS:
             raise CallbackParseError(f"неизвестное действие запроса: {data!r}")

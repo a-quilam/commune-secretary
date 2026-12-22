@@ -85,13 +85,20 @@ async def archive_member(repo, clock, user_id: int) -> bool:
     return True
 
 
-async def restore_member(repo, clock, user_id: int) -> bool:
-    """Восстановление из архива в ACTIVE (§27). True — если переведён."""
+async def restore_member(repo, clock, user_id: int, admin_id: int | None = None) -> bool:
+    """Восстановление из архива: отклонённая PENDING возвращается в PENDING.
+
+    Обычный архивный участник возвращается в ACTIVE как раньше. Восстановление
+    отклонённой заявки не должно автоматически выдавать допуск.
+    """
     if user_id <= 0 or is_synthetic_id(user_id):
         return False
     member = repo.get_member(user_id)
     if member is None or member.membership_state is MembershipState.ACTIVE:
         return False
+    if member.membership_state is MembershipState.ARCHIVED and repo.get_member_decision(user_id) == "rejected_pending":
+        actor = int(admin_id or 0) or (getattr(clock, "admin_id", 0) or 0)
+        return repo.restore_rejected_member(user_id, actor, clock.now())
     repo.set_member_state(user_id, MembershipState.ACTIVE, clock.now())
     return True
 

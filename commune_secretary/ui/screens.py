@@ -447,7 +447,12 @@ def pending_list_screen(members: list, page: int, per_page: int = PER_PAGE) -> S
 
     rows: list[tuple[Btn, ...]] = []
     for m in chunk:
-        rows.append((Btn(f"✅ {member_label(m)}", encode_admin("y", m.tg_user_id)),))
+        rows.append(
+            (
+                Btn(f"✅ {member_label(m)}", encode_admin("y", m.tg_user_id)),
+                Btn("🗑 Удалить", encode_admin("t", m.tg_user_id)),
+            )
+        )
     if pages > 1:
         nav: list[Btn] = []
         if page > 0:
@@ -461,7 +466,7 @@ def pending_list_screen(members: list, page: int, per_page: int = PER_PAGE) -> S
     if not members:
         text += "\n\nЗаявок на допуск нет."
     else:
-        text += "\n\nНажми «✅», чтобы открыть участнику доступ к опросам."
+        text += "\n\nНажми «✅», чтобы открыть доступ, или «🗑 Удалить», чтобы отклонить заявку."
     return Screen(text, tuple(rows))
 
 
@@ -469,26 +474,18 @@ def pending_list_screen(members: list, page: int, per_page: int = PER_PAGE) -> S
 
 
 def whois_screen(req: NameRequest, members: list, page: int = 0) -> Screen:
-    """UI-17 (§29): запрос распознавания имени. Все ACTIVE, ≤8 на страницу."""
-    pages = max(1, ceil(len(members) / PER_PAGE))
-    page = max(0, min(page, pages - 1))
-    chunk = members[page * PER_PAGE : (page + 1) * PER_PAGE]
+    """UI-17 (0.2.2): компактные 4 имени + «Другой»/«Не знаю».
 
-    rows: list[tuple[Btn, ...]] = []
-    for m in chunk:
-        rows.append((Btn(m.display_name, encode_request(req.id, "pk", str(m.tg_user_id))),))
-    if pages > 1:
-        nav: list[Btn] = []
-        if page > 0:
-            nav.append(Btn("◀️", encode_request(req.id, "pg", str(page - 1))))
-        if page < pages - 1:
-            nav.append(Btn("▶️", encode_request(req.id, "pg", str(page + 1))))
-        rows.append(tuple(nav))
-    rows.append((Btn("Не знаю", encode_request(req.id, "nk")),))
-    rows.append((Btn("Никого из списка", encode_request(req.id, "nn")),))
+    Порядок фиксируется DL-ранжированием; legacy-режим использует тот же
+    компонент, чтобы не показывать отвергнутый владельцем макет.
+    """
+    from .whois_order import rank_candidates
+    from .whois_ui import render_whois
 
-    text = f"❓ Кто такой «{req.raw_name}»?\n\nКому из коммунаров принадлежит это имя?"
-    return Screen(text, tuple(rows))
+    ranked = list(rank_candidates(req.raw_name, members))
+    view = render_whois(req.id, req.raw_name, ranked, max(0, int(page)), encode=encode_request)
+    rows = tuple(tuple(Btn(b.text, b.data) for b in row) for row in view.rows)
+    return Screen(view.text, rows)
 
 
 def whois_username_screen(rid: int) -> Screen:

@@ -1273,7 +1273,7 @@ async def test_g4r4_cancelled_main_callback_clears_comment_arm(tmp_path):
                 "id": "legacy-cb",
                 "from": {"id": U1},
                 "data": "q1:1:st:d",
-                "message": {"message_id": 5, "chat": {"id": U1, "type": "private"}},
+                "message": {"message_id": mid, "chat": {"id": U1, "type": "private"}},
             },
             event_at=msk(2026, 12, 22, 12, 7),
             update_id=102,

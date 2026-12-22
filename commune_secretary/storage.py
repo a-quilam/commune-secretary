@@ -385,6 +385,49 @@ CREATE TABLE IF NOT EXISTS yougile_ui_screens (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (cycle_date, version, tg_user_id)
 );
+-- 0.2.2: единственный канонический владелец интерактивного экрана в личке.
+CREATE TABLE IF NOT EXISTS ui_ownership (
+    user_id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER,
+    kind TEXT NOT NULL DEFAULT 'legacy:main',
+    generation INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+-- 0.2.2: компактное коллективное распознавание имён для контура YouGile.
+CREATE TABLE IF NOT EXISTS yougile_whois_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cycle_date TEXT NOT NULL,
+    norm_name TEXT NOT NULL,
+    raw_name TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open',
+    resolution_user_id INTEGER,
+    resolved_by INTEGER,
+    source_version INTEGER,
+    reconcile_state TEXT NOT NULL DEFAULT '',
+    reconcile_version INTEGER,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    UNIQUE (cycle_date, norm_name)
+);
+CREATE TABLE IF NOT EXISTS yougile_whois_recipients (
+    request_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'waiting',
+    snapshot_json TEXT NOT NULL DEFAULT '[]',
+    page INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'list',
+    suggested_username TEXT,
+    message_id INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (request_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS member_decisions (
+    target_user_id INTEGER PRIMARY KEY,
+    decision TEXT NOT NULL,
+    decided_by INTEGER,
+    decided_at TEXT NOT NULL
+);
 """
 
 
@@ -2578,6 +2621,143 @@ class Repo:
                     utcnow_iso(),
                 ),
             )
+
+    # ==== 0.2.2: единый владелец UI ====
+    def get_ui_owner(self, user_id: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM ui_ownership WHERE user_id=?", (int(user_id),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def claim_ui_owner(
+        self, user_id: int, chat_id: int, message_id: int, kind: str = "legacy:main"
+    ) -> int:
+        """Атомарно назначить единственное актуальное интерактивное сообщение.
+
+        Совместимое зеркало ui_state.message_id меняется в той же транзакции.
+        """
+        now = utcnow_iso()
+        with self.tx() as c:
+            old = c.execute(
+                "SELECT message_id, kind, generation FROM ui_ownership WHERE user_id=?",
+                (int(user_id),),
+            ).fetchone()
+            if old is not None and old["message_id"] == int(message_id):
+                generation = int(old["generation"])
+                c.execute(
+                    "UPDATE ui_ownership SET chat_id=?, kind=?, updated_at=? WHERE user_id=?",
+                    (int(chat_id), kind, now, int(user_id)),
+                )
+            else:
+                generation = (int(old["generation"]) if old is not None else 0) + 1
+                c.execute(
+                    "INSERT INTO ui_ownership(user_id, chat_id, message_id, kind, generation, updated_at)"
+                    " VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET"
+                    " chat_id=excluded.chat_id, message_id=excluded.message_id,"
+                    " kind=excluded.kind, generation=excluded.generation, updated_at=excluded.updated_at",
+                    (int(user_id), int(chat_id), int(message_id), kind, generation, now),
+                )
+            exists = c.execute(
+                "SELECT 1 FROM ui_state WHERE user_id=?", (int(user_id),)
+            ).fetchone()
+            if exists:
+                c.execute(
+                    "UPDATE ui_state SET chat_id=?, message_id=?, updated_at=? WHERE user_id=?",
+                    (int(chat_id), int(message_id), now, int(user_id)),
+                )
+        return generation
+
+    def retire_ui_owner(self, user_id: int) -> None:
+        with self.tx() as c:
+            c.execute(
+                "UPDATE ui_ownership SET message_id=NULL, updated_at=? WHERE user_id=?",
+                (utcnow_iso(), int(user_id)),
+            )
+
+    # ==== 0.2.2: отклонение PENDING и восстановление ====
+    def reject_pending_member(self, target_user_id: int, admin_id: int, at: datetime) -> str:
+        """PENDING -> ARCHIVED с записью решения. Идемпотентно, только PENDING."""
+        if target_user_id <= 0 or target_user_id == admin_id:
+            return "invalid"
+        with self.tx() as c:
+            row = c.execute(
+                "SELECT membership_state FROM members WHERE tg_user_id=?",
+                (int(target_user_id),),
+            ).fetchone()
+            if row is None:
+                return "missing"
+            state = row["membership_state"]
+            if state == MembershipState.PENDING.value:
+                c.execute(
+                    "UPDATE members SET membership_state=?, updated_at=? WHERE tg_user_id=?"
+                    " AND membership_state=?",
+                    (
+                        MembershipState.ARCHIVED.value,
+                        iso(at),
+                        int(target_user_id),
+                        MembershipState.PENDING.value,
+                    ),
+                )
+                c.execute(
+                    "INSERT INTO member_decisions(target_user_id, decision, decided_by, decided_at)"
+                    " VALUES(?,?,?,?) ON CONFLICT(target_user_id) DO UPDATE SET"
+                    " decision=excluded.decision, decided_by=excluded.decided_by, decided_at=excluded.decided_at",
+                    (int(target_user_id), "rejected_pending", int(admin_id), iso(at)),
+                )
+                return "rejected"
+            decision = c.execute(
+                "SELECT decision FROM member_decisions WHERE target_user_id=?",
+                (int(target_user_id),),
+            ).fetchone()
+            if state == MembershipState.ARCHIVED.value and decision and decision["decision"] == "rejected_pending":
+                return "already_rejected"
+            if state == MembershipState.ACTIVE.value:
+                return "active"
+            if decision and decision["decision"] == "rejected_pending":
+                return "already_rejected"
+            return "not_pending"
+
+    def restore_rejected_member(self, target_user_id: int, admin_id: int, at: datetime) -> bool:
+        """Восстановление отклонённой PENDING-заявки ровно в PENDING (не ACTIVE)."""
+        with self.tx() as c:
+            row = c.execute(
+                "SELECT membership_state FROM members WHERE tg_user_id=?",
+                (int(target_user_id),),
+            ).fetchone()
+            decision = c.execute(
+                "SELECT decision FROM member_decisions WHERE target_user_id=?",
+                (int(target_user_id),),
+            ).fetchone()
+            if (
+                row is None
+                or row["membership_state"] != MembershipState.ARCHIVED.value
+                or decision is None
+                or decision["decision"] != "rejected_pending"
+            ):
+                return False
+            c.execute(
+                "UPDATE members SET membership_state=?, updated_at=? WHERE tg_user_id=?"
+                " AND membership_state=?",
+                (
+                    MembershipState.PENDING.value,
+                    iso(at),
+                    int(target_user_id),
+                    MembershipState.ARCHIVED.value,
+                ),
+            )
+            c.execute(
+                "UPDATE member_decisions SET decision='restored_pending', decided_by=?, decided_at=?"
+                " WHERE target_user_id=?",
+                (int(admin_id), iso(at), int(target_user_id)),
+            )
+            return True
+
+    def get_member_decision(self, target_user_id: int) -> str | None:
+        row = self.conn.execute(
+            "SELECT decision FROM member_decisions WHERE target_user_id=?",
+            (int(target_user_id),),
+        ).fetchone()
+        return str(row["decision"]) if row else None
 
     def bump_screen_version(self, user_id: int) -> int:
         """Версия экрана: прочитать screen JSON, увеличить поле 'v' (или 1) и

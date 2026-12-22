@@ -1664,7 +1664,7 @@ class YougilePilot:
             mid = poll["active_message_id"] or poll["message_id"]
             if cf is not None:
                 kind, idx = "comment", int(cf)
-            return {
+            fields = {
                 "kind": kind,
                 "index": idx,
                 "revision": rev,
@@ -1673,6 +1673,10 @@ class YougilePilot:
                 "message_id": mid,
                 "poll": poll,
             }
+            own = self.repo.get_ui_owner(tg_id)
+            if own and str(own.get("kind") or "").startswith("yougile:") and own.get("message_id"):
+                fields["message_id"] = int(own["message_id"])
+            return fields
         row = self._ui_screen_row(tg_id, version)
         if row is None:
             return {
@@ -1689,15 +1693,19 @@ class YougilePilot:
         cf = row["comment_focus"]
         if cf is not None:
             kind, idx = "comment", int(cf)
-        return {
+        own = self.repo.get_ui_owner(tg_id)
+        if own and str(own.get("kind") or "").startswith("yougile:") and own.get("message_id"):
+            mid = int(own["message_id"])
+        fields = {
             "kind": kind,
             "index": idx,
             "revision": bool(row["edit_revision"]),
             "comment_focus": None if cf is None else int(cf),
             "ctx": row["comment_context_update_id"],
-            "message_id": row["message_id"],
+            "message_id": mid,
             "poll": None,
         }
+        return fields
 
     def _ui_set_state(
         self,
@@ -1753,6 +1761,11 @@ class YougilePilot:
                     ),
                 )
             self.repo.conn.commit()
+            if message_id:
+                from .ui_owner import claim as _claim_ui
+
+                _claim_ui(self.repo, tg_id, int(message_id), "yougile:screen")
+                self.repo.conn.commit()
             return
         row = self._ui_screen_row(tg_id, version)
         eff_ctx = (
@@ -1784,6 +1797,16 @@ class YougilePilot:
             ),
         )
         self.repo.conn.commit()
+        if message_id:
+            from .ui_owner import claim as _claim_ui
+
+            _claim_ui(self.repo, tg_id, int(message_id), "yougile:screen")
+            self.repo.conn.execute(
+                "UPDATE yougile_polls SET active_message_id=?"
+                " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                (int(message_id), self.cycle_date_str(), tg_id, version),
+            )
+            self.repo.conn.commit()
 
     def _ui_screen_for_state(
         self,
@@ -1847,6 +1870,15 @@ class YougilePilot:
                 for row in rows if isinstance(row, list) for btn in row
             ):
                 rows.append([{"text": "⚙ Администрирование", "callback_data": "am"}])
+        # 0.2.2: при наличии ожидающих запросов распознавания — вход из меню.
+        if kind == "menu":
+            from . import yougile_whois
+
+            btn = yougile_whois.menu_button(self.repo, self.cycle_date_str(), int(tg_id))
+            if btn is not None:
+                rows = screen.reply_markup.get("inline_keyboard")
+                if isinstance(rows, list):
+                    rows.append([btn])
         return screen
 
     def _ui_plan_for(self, tg_id: int) -> tuple[dict | None, int, list, str | None, str | None]:
@@ -1906,6 +1938,10 @@ class YougilePilot:
                     (self.cycle_date_str(), int(tg_id), int(version)),
                 )
                 self.repo.conn.commit()
+                from .ui_owner import claim as _claim_ui
+
+                _claim_ui(self.repo, tg_id, int(message_id), "yougile:screen")
+                self.repo.conn.commit()
                 return int(message_id)
             except Exception as exc:  # noqa: BLE001
                 if "not modified" in str(exc).lower():
@@ -1919,6 +1955,10 @@ class YougilePilot:
                         " WHERE cycle_date=? AND tg_user_id=? AND version=?",
                         (self.cycle_date_str(), int(tg_id), int(version)),
                     )
+                    self.repo.conn.commit()
+                    from .ui_owner import claim as _claim_ui
+
+                    _claim_ui(self.repo, tg_id, int(message_id), "yougile:screen")
                     self.repo.conn.commit()
                     return int(message_id)
                 log.info("yougile ui edit failed: %s", type(exc).__name__)
@@ -1950,6 +1990,12 @@ class YougilePilot:
                 tg_id, screen.text, screen.reply_markup, **kwargs
             )
             new_id = int(msg["message_id"])
+            old_ids: list[int] = []
+            own_before = self.repo.get_ui_owner(tg_id)
+            if own_before and own_before.get("message_id"):
+                old_ids.append(int(own_before["message_id"]))
+            if message_id and int(message_id) not in old_ids:
+                old_ids.append(int(message_id))
             self._ui_set_state(
                 tg_id,
                 version,
@@ -1971,6 +2017,10 @@ class YougilePilot:
                 (self.cycle_date_str(), int(tg_id), int(version)),
             )
             self.repo.conn.commit()
+            if old_ids:
+                from .ui_owner import retire as _retire_ui
+
+                await _retire_ui(self.api, int(tg_id), old_ids, current=new_id)
             self.repo.log(
                 "yougile_ui_replaced",
                 f"cycle={self.cycle_date_str()} user={tg_id} version={version} msg={new_id}",
@@ -2016,6 +2066,8 @@ class YougilePilot:
         update_id: int | None = None,
         view_kind: str = "menu",
         message_id: int | None = None,
+        force_new: bool = False,
+        preserve_state: bool = False,
     ) -> bool:
         """Главный экран/список/помощь для допущенного участника пилота."""
         if not self.start_screen_enabled(tg_id):
@@ -2027,13 +2079,23 @@ class YougilePilot:
         answers = self._ui_answers(tg_id, version)
         state = self._ui_state(tg_id, version)
         ctx = self._ctx_next(state.get("ctx"), update_id) if update_id is not None else state.get("ctx")
+        if preserve_state:
+            effective_kind = str(state.get("kind") or view_kind)
+            effective_index = int(state.get("index") or 0)
+            effective_revision = bool(state.get("revision"))
+            effective_focus = state.get("comment_focus")
+        else:
+            effective_kind = view_kind
+            effective_index = 0
+            effective_revision = False
+            effective_focus = None
         self._ui_set_state(
             tg_id,
             version,
-            kind=view_kind,
-            index=0,
-            revision=False,
-            comment_focus=None,
+            kind=effective_kind,
+            index=effective_index,
+            revision=effective_revision,
+            comment_focus=effective_focus,
             ctx=ctx,
             now=now,
         )
@@ -2048,7 +2110,7 @@ class YougilePilot:
             plan_present=plan is not None,
             delivery_state=delivery,
         )
-        active = message_id or state.get("message_id")
+        active = None if force_new else (message_id or state.get("message_id"))
         poll = self._ui_poll_row(tg_id, version)
         sent = await self._ui_deliver(
             tg_id,
@@ -2061,10 +2123,19 @@ class YougilePilot:
         )
         if sent is not None and (active is None or poll is None):
             self._ui_set_state(
-                tg_id, version, kind=view_kind, index=0, revision=False,
-                comment_focus=None, ctx=ctx, message_id=sent, now=now,
+                tg_id, version, kind=effective_kind, index=effective_index,
+                revision=effective_revision, comment_focus=effective_focus,
+                ctx=ctx, message_id=sent, now=now,
             )
         return sent is not None
+
+    async def restore_current(
+        self, tg_id: int, now: datetime, *, message_id: int | None = None
+    ) -> bool:
+        """Перерисовать текущий контекст (menu/task/help/admin/whois) без сброса."""
+        return await self.show_start(
+            tg_id, now, message_id=message_id, preserve_state=True
+        )
 
     def _poll_screen(
         self, items: list[dict], idx: int, answers: dict[str, dict], version: int = 1
@@ -2278,6 +2349,17 @@ class YougilePilot:
                         active_version,
                     ),
                 )
+            new_mid = int(msg["message_id"])
+            from .ui_owner import claim as _claim_ui
+            from .ui_owner import known_message_ids
+            from .ui_owner import retire as _retire_ui
+
+            old_ids = [
+                m for m in known_message_ids(self.repo, tid, exclude=new_mid) if m != new_mid
+            ]
+            _claim_ui(self.repo, tid, new_mid, "yougile:screen")
+            if old_ids:
+                await _retire_ui(self.api, int(tid), old_ids, current=new_mid)
             sent.append(tid)
         return sent
 
@@ -2382,10 +2464,27 @@ class YougilePilot:
                 self._retry_or_fail(akey, now, exc, self.bounds["deadline"])
                 continue
             self._finish_action(akey, now, state="delivered", message_id=int(msg["message_id"]))
+            rem_mid = int(msg["message_id"])
+            from .ui_owner import claim as _claim_ui
+            from .ui_owner import known_message_ids
+            from .ui_owner import retire as _retire_ui
+
+            rem_old = [
+                m for m in known_message_ids(self.repo, tid, exclude=rem_mid) if m != rem_mid
+            ]
+            _claim_ui(self.repo, tid, rem_mid, "yougile:screen")
+            self.repo.conn.execute(
+                "UPDATE yougile_polls SET active_message_id=?, updated_at=?"
+                " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                (rem_mid, _py_iso(now), self.cycle_date_str(), tid, int(poll["version"])),
+            )
+            self.repo.conn.commit()
+            if rem_old:
+                await _retire_ui(self.api, int(tid), rem_old, current=rem_mid)
 
     # ==== входящие ответы ====
     def is_own_callback(self, data: str) -> bool:
-        return isinstance(data, str) and data.startswith("yg:")
+        return isinstance(data, str) and (data.startswith("yg:") or data.startswith("wy:"))
 
     def _parse_cb(self, data: str) -> tuple[str, int, int, str | None] | None:
         parts = data.split(":")
@@ -2630,10 +2729,13 @@ class YougilePilot:
     def _ui_owns_message(self, user_id: int, ver: int, message_id: int | None) -> bool:
         if message_id is None:
             return False
+        own = self.repo.get_ui_owner(user_id)
+        if own and own.get("message_id"):
+            return int(own["message_id"]) == int(message_id)
         poll = self._ui_poll_row(user_id, ver)
         if poll is not None:
-            # После замены/перехода активен только current screen; старые
-            # кнопки инвалидируются (повторный клик получит «устарело»).
+            # До появления канонического владельца — совместимый bootstrap по
+            # известному активному экрану опроса.
             active = poll["active_message_id"] or poll["message_id"]
             if active is not None and int(message_id) == int(active):
                 return True
@@ -2670,6 +2772,30 @@ class YougilePilot:
         self.sync_cycle(self._fresh_now(now))
         if not self.b_enabled:
             return
+        if isinstance(data, str) and data.startswith("wy:"):
+            from . import yougile_whois
+
+            if self.mode in ("legacy", "shadow"):
+                await self._answer(cq_id, "Кнопка недоступна")
+                return
+            await yougile_whois.handle_callback(
+                self, cq_id, user_id, chat_id, message_id, data, now
+            )
+            return
+        if (
+            isinstance(data, str)
+            and data.startswith("yg:")
+            and user_id is not None
+            and message_id is not None
+            and self._cycle_row() is not None
+        ):
+            from . import yougile_whois
+
+            if yougile_whois.active_for_message(
+                self.repo, self.cycle_date_str(), int(user_id), int(message_id)
+            ):
+                await self._answer(cq_id, "Сейчас открыт вопрос о имени")
+                return
         parsed = self._parse_cb(data)
         if parsed is None:
             await self._answer(cq_id, "Неизвестная кнопка")
@@ -3345,6 +3471,11 @@ class YougilePilot:
             return False
         state = self._ui_state(int(user_id), ver)
         focus = state.get("comment_focus")
+        if focus is None:
+            from . import yougile_whois
+
+            if await yougile_whois.handle_text_input(self, int(user_id), text, now):
+                return True
         if focus is None:
             # Обычный текст без фокуса не ответ и не комментарий. Двигаем
             # только барьер контекста, чтобы восстановленный поздний callback
@@ -4266,6 +4397,10 @@ class YougilePilot:
             return
         self.sync_cycle(now)
         if not self.in_window(now):
+            if self.mode == "pilot" and self.b_enabled and self._cycle_row() is not None:
+                from . import yougile_whois
+
+                await yougile_whois.reconcile_pending(self, now)
             local = now.astimezone(MSK)
             if local > self.bounds["protocol_retry_until"]:
                 # G14: закрытое окно протокола всё равно сверяем с ledger
@@ -4285,6 +4420,12 @@ class YougilePilot:
             return
         if self.b_enabled and self.mode == "pilot":
             just_sent: set[int] = set()
+            from . import yougile_whois
+
+            await yougile_whois.tick(self, now)
+            from . import yougile_reissue
+
+            await yougile_reissue.resume_pending(self, now)
             await self._refresh_pending_screens(now)
             if self.bounds["survey"] <= now < self.bounds["deadline"]:
                 just_sent = set(await self._send_polls(now))

@@ -126,6 +126,8 @@ async def test_021_start_and_legacy_buttons_use_pilot_source_of_truth(tmp_path):
 
     # прежняя кнопка «Мои вопросы» (legacy qs) ведёт в новый список
     p.repo.set_ui_state(U1, U1, 456, {"s": "main"})
+    # 0.2.2: 456 — действительно актуальный legacy-экран после миграции.
+    p.repo.claim_ui_owner(U1, U1, 456, "legacy:main")
     legacy = make_callback_update("qs", U1, U1, 456, update_id=151)
     await app.handle_update(legacy)
     texts = [

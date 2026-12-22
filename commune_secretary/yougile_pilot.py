@@ -1235,6 +1235,12 @@ class YougilePilot:
                 continue
             mid = int(poll["active_message_id"] or poll["message_id"])
             akey = act["action_key"]
+            if not self._may_send(tid):
+                self._finish_action(
+                    akey, now, state="not_delivered", error="not_admitted",
+                    from_states=("prepared", "sending"),
+                )
+                continue
             if not self._claim_action(akey, now):
                 continue
             now = self._fresh_now(now)
@@ -4193,7 +4199,7 @@ class YougilePilot:
         for poll in rows:
             tid = int(poll["tg_user_id"])
             mid = poll["active_message_id"] or poll["message_id"]
-            if not mid:
+            if not mid or not self._may_send(tid):
                 continue
             await self._ui_refresh_clicked(tid, ver, now, int(mid))
         screens = self.repo.conn.execute(
@@ -4202,9 +4208,10 @@ class YougilePilot:
             (self.cycle_date_str(), ver),
         ).fetchall()
         for row in screens:
-            await self._ui_refresh_clicked(
-                int(row["tg_user_id"]), ver, now, int(row["message_id"])
-            )
+            tid = int(row["tg_user_id"])
+            if not self._may_send(tid):
+                continue
+            await self._ui_refresh_clicked(tid, ver, now, int(row["message_id"]))
 
     async def tick(self, now: datetime | None = None) -> None:
         now = now or self.clock.now()

@@ -4229,11 +4229,13 @@ class YougilePilot:
             " AND refresh_pending=1 ORDER BY tg_user_id",
             (self.cycle_date_str(), ver),
         ).fetchall()
+        seen: set[int] = set()
         for poll in rows:
             tid = int(poll["tg_user_id"])
             mid = poll["active_message_id"] or poll["message_id"]
-            if not mid or not self._may_send(tid):
+            if tid in seen or not mid or not self._may_send(tid):
                 continue
+            seen.add(tid)
             await self._ui_refresh_clicked(tid, ver, now, int(mid))
         screens = self.repo.conn.execute(
             "SELECT * FROM yougile_ui_screens WHERE cycle_date=? AND version=?"
@@ -4242,8 +4244,9 @@ class YougilePilot:
         ).fetchall()
         for row in screens:
             tid = int(row["tg_user_id"])
-            if not self._may_send(tid):
+            if tid in seen or not self._may_send(tid):
                 continue
+            seen.add(tid)
             await self._ui_refresh_clicked(tid, ver, now, int(row["message_id"]))
 
     async def tick(self, now: datetime | None = None) -> None:

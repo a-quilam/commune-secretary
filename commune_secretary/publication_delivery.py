@@ -351,33 +351,49 @@ def _split_oversized_block(block: dict, max_blocks: int, max_chars: int) -> list
         data_rows = rows[1:] if header is not None else rows
         groups: list[list] = []
         cur: list = [header] if header is not None else []
-        for row in data_rows:
-            candidate = [*cur, row]
-            if _fits([table_block(candidate, block)], max_blocks, max_chars):
-                cur = candidate
-                continue
-            if cur and (header is None or len(cur) > 1):
+        header_len = len(visible_text({"cells": [header]})) if header is not None else 0
+
+        def fits_rows(candidate: list) -> bool:
+            return _fits([table_block(candidate, block)], max_blocks, max_chars)
+
+        def emit_current() -> None:
+            nonlocal cur
+            if cur:
                 groups.append(cur)
-                cur = [header] if header is not None else []
-            if _fits([table_block([*cur, row], block)], max_blocks, max_chars):
-                cur = [*cur, row]
+                cur = []
+
+        for row in data_rows:
+            if cur and fits_rows([*cur, row]):
+                cur.append(row)
                 continue
-            # A single row with extremely long cells: split cell text into
-            # continuation rows, reserving capacity for a repeated header and
-            # preserving canonical row order.
-            header_len = len(visible_text({"cells": [header]})) if header is not None else 0
+            if cur:
+                keep_header_pending = len(cur) == 1 and header is not None and cur[0] is header
+                # Flush data rows; keep a lone header pending only while the
+                # oversized row is being split so it can attach to its first
+                # piece instead of being dropped.
+                if not keep_header_pending:
+                    emit_current()
+            if header is not None and fits_rows([header, row]):
+                cur = [header, row]
+                continue
+            if fits_rows([row]):
+                if cur:
+                    emit_current()
+                cur = [row]
+                continue
+            # The row itself is too large; split cells into ordered pieces.
             row_limit = max(120, max_chars - header_len - 300)
             pending = _split_table_row(row, row_limit)
             while pending:
                 sr = pending.pop(0)
-                if _fits([table_block([*cur, sr], block)], max_blocks, max_chars):
-                    cur = [*cur, sr]
+                if cur and fits_rows([*cur, sr]):
+                    cur.append(sr)
                     continue
-                if cur and (header is None or len(cur) > 1):
-                    groups.append(cur)
-                    cur = [header] if header is not None else []
-                if _fits([table_block([*cur, sr], block)], max_blocks, max_chars):
-                    cur = [*cur, sr]
+                if fits_rows([sr]):
+                    emit_current()
+                    cur = [sr]
+                    if header is not None and fits_rows([header, sr]):
+                        cur = [header, sr]
                     continue
                 size = len(visible_text({"cells": [sr]}))
                 if size > 120:
@@ -385,15 +401,11 @@ def _split_oversized_block(block: dict, max_blocks: int, max_chars: int) -> list
                     if len(pieces) > 1:
                         pending = pieces + pending
                         continue
-                if header is not None and _fits([table_block([sr], block)], max_blocks, max_chars):
-                    if cur and len(cur) > 1:
-                        groups.append(cur)
-                    groups.append([sr])
-                    cur = [header]
-                    continue
-                cur = [header, sr] if header is not None else [sr]
-        if cur and (header is None or len(cur) > 1):
-            groups.append(cur)
+                # Pathological single-row overflow: keep it as a table piece;
+                # the caller's validation will still see if it cannot fit.
+                emit_current()
+                cur = [sr]
+        emit_current()
         if not groups and header is not None:
             groups.append([header])
         return [table_block(g, block) for g in groups]

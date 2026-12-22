@@ -33,7 +33,7 @@ async def _run(settings: Settings, args: argparse.Namespace) -> dict:
                 now=SystemClock().now(),
                 reconcile=not args.no_reconcile,
             )
-            return {"backup": before, "result": result}
+            return {"backup": str(before) if before is not None else None, "result": result}
         raise SystemExit("unknown command")
     finally:
         await api.aclose()
@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     settings = Settings.from_env()
     result = asyncio.run(_run(settings, args))
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=False, default=str))
 
 
 if __name__ == "__main__":  # pragma: no cover

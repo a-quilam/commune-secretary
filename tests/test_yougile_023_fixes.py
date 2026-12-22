@@ -686,3 +686,23 @@ async def test_023_revoke_preexisting_alias_clears_live_assignment(tmp_path):
         assert all(a.get("tg_user_id") != 5102 for a in r62["assignments"])
         assert not [a for a in r62["assignments"] if a.get("delivery_eligible")]
         assert all(int(r["tg_user_id"]) != 5102 for r in plan.get("ready_recipients", []))
+
+
+def test_023_maintenance_cli_serializes_backup_path(tmp_path, monkeypatch, capsys):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from commune_secretary import yougile_maintenance as maint
+
+    async def fake_run(settings, args):
+        return {"backup": Path(tmp_path / "secretary.db.backup-x.db"), "result": {"status": "revoked"}}
+
+    monkeypatch.setattr(maint.Settings, "from_env", classmethod(lambda cls: SimpleNamespace()))
+    monkeypatch.setattr(maint, "_run", fake_run)
+    maint.main(
+        ["revoke-whois", "--request-id", "1", "--expected-chosen-id", "2", "--reason", "r"]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["backup"] == str(tmp_path / "secretary.db.backup-x.db")
+    assert out["result"]["status"] == "revoked"

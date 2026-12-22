@@ -1909,6 +1909,17 @@ class YougilePilot:
                 return int(message_id)
             except Exception as exc:  # noqa: BLE001
                 if "not modified" in str(exc).lower():
+                    self.repo.conn.execute(
+                        "UPDATE yougile_polls SET refresh_pending=0"
+                        " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                        (self.cycle_date_str(), int(tg_id), int(version)),
+                    )
+                    self.repo.conn.execute(
+                        "UPDATE yougile_ui_screens SET refresh_pending=0"
+                        " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                        (self.cycle_date_str(), int(tg_id), int(version)),
+                    )
+                    self.repo.conn.commit()
                     return int(message_id)
                 log.info("yougile ui edit failed: %s", type(exc).__name__)
                 # Заменяющий экран — только при доказанно окончательном 400

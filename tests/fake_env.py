@@ -277,40 +277,79 @@ class FakeApi:
     async def send_rich_message(
         self, chat_id: int, rich_message: dict, message_thread_id: int | None = None, **extra
     ) -> dict:
-        """sendRichMessage: rich_message ОБЯЗАТЕЛЕН (blocks|html|markdown).
-
-        Блоки собираются в плоский текст (walker по blocks/items/text),
-        лимит 32768 UTF-8 символов проверяется. Вызовы пишутся в журнал.
-        """
+        """sendRichMessage: native contract (blocks/items/cells/depth/columns)."""
         self._maybe_fail("sendRichMessage")
-        blocks = (rich_message or {}).get("blocks")
-        if blocks is None:
+        if not isinstance(rich_message, dict):
             raise TelegramError(400, "Bad Request: rich_message is required")
-        if not isinstance(blocks, list):
-            raise TelegramError(400, "Bad Request: blocks must be a list")
+        present = [k for k in ("blocks", "html", "markdown") if rich_message.get(k) is not None]
+        if len(present) != 1:
+            raise TelegramError(400, "Bad Request: exactly one of blocks/html/markdown is required")
+        blocks = rich_message.get("blocks")
+        if present[0] != "blocks":
+            joined_text = str(rich_message.get(present[0]) or "")
+        else:
+            if not isinstance(blocks, list):
+                raise TelegramError(400, "Bad Request: blocks must be a list")
+            count = 0
+            max_depth = 0
+            max_cols = 0
+            joined: list[str] = []
 
-        def walk(obj: Any, joined: list[str]) -> None:
-            if isinstance(obj, str):
-                joined.append(obj)
-                return
-            if isinstance(obj, list):
-                for x in obj:
-                    walk(x, joined)
-                return
-            if isinstance(obj, dict):
-                t = obj.get("text")
-                if isinstance(t, str):
-                    joined.append(t)
-                elif isinstance(t, list):
-                    walk(t, joined)
-                for key in ("blocks", "items"):
-                    for sub in obj.get(key) or []:
-                        walk(sub, joined)
+            def walk_text(obj: Any) -> None:
+                if isinstance(obj, str):
+                    joined.append(obj)
+                elif isinstance(obj, list):
+                    for x in obj:
+                        walk_text(x)
+                elif isinstance(obj, dict):
+                    t = obj.get("text")
+                    if isinstance(t, str):
+                        joined.append(t)
+                    elif isinstance(t, list):
+                        walk_text(t)
+                    if "summary" in obj:
+                        walk_text(obj.get("summary"))
+                    for row in obj.get("cells") or []:
+                        for cell in row:
+                            walk_text(cell.get("text", "") if isinstance(cell, dict) else cell)
 
-        joined: list[str] = []
-        for b in blocks:
-            walk(b, joined)
-        if len("\n".join(joined)) > 32768:
+            def walk_blocks(items: list, depth: int) -> None:
+                nonlocal count, max_depth, max_cols
+                for b in items:
+                    if not isinstance(b, dict):
+                        raise TelegramError(400, "Bad Request: invalid block")
+                    count += 1
+                    max_depth = max(max_depth, depth)
+                    walk_text(b)
+                    for key in ("blocks", "items"):
+                        for sub in b.get(key) or []:
+                            if key == "items":
+                                count += 1
+                                max_depth = max(max_depth, depth + 1)
+                                if not isinstance(sub, dict) or not isinstance(sub.get("blocks"), list):
+                                    raise TelegramError(400, "Bad Request: invalid list item")
+                                walk_blocks(sub["blocks"], depth + 2)
+                            else:
+                                walk_blocks(sub if isinstance(sub, list) else [], depth + 1)
+                    cells = b.get("cells")
+                    if cells is not None:
+                        if not isinstance(cells, list) or not cells:
+                            raise TelegramError(400, "Bad Request: invalid table")
+                        for row in cells:
+                            count += 1
+                            if not isinstance(row, list):
+                                raise TelegramError(400, "Bad Request: invalid table row")
+                            max_cols = max(max_cols, len(row))
+
+            walk_blocks(blocks, 1)
+            if count > 500:
+                raise TelegramError(400, "Bad Request: RICH_MESSAGE_TOO_MANY_BLOCKS")
+            if max_depth > 16:
+                raise TelegramError(400, "Bad Request: RICH_MESSAGE_TOO_DEEP")
+            if max_cols > 20:
+                raise TelegramError(400, "Bad Request: RICH_TABLE_TOO_MANY_COLUMNS")
+            joined_text = "\n".join(joined)
+        if len(joined_text) > 32768:
             raise TelegramError(400, "Bad Request: RICH_MESSAGE_TOO_LONG")
         mid = self._alloc_id(chat_id)
         return self._record(

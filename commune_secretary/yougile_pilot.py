@@ -866,6 +866,15 @@ class YougilePilot:
                 )
                 if same_name and same_member:
                     removed_here = True
+                    # Keep the original name evidence in newer plan versions;
+                    # only the revoked Telegram mapping is stripped, so a
+                    # future summary can say "known name, not polled" instead
+                    # of inventing a person or calling the card unassigned.
+                    evidence = dict(p)
+                    evidence["member_tg_id"] = None
+                    evidence["member_display_name"] = None
+                    evidence["status"] = "unknown_person"
+                    kept_refs.append(evidence)
                 else:
                     kept_refs.append(p)
             if not removed_here:
@@ -1546,6 +1555,17 @@ class YougilePilot:
         self._reconcile_unknown(now)
         self._sync_protocol_state_from_ledger(now)
 
+    @staticmethod
+    def _protocol_item_keys(payload: dict, base: str, *, attachment: bool) -> list[str]:
+        parts = payload.get("parts") if isinstance(payload, dict) else None
+        if isinstance(parts, list) and parts:
+            keys = [f"{base}:part:{i + 1}:{len(parts)}" for i in range(len(parts))]
+        else:
+            keys = [base]
+        if attachment:
+            keys.append(f"{base}:attachment")
+        return keys
+
     def _sync_protocol_state_from_ledger(self, now: datetime) -> None:
         row = self._cycle_row()
         if row is None:
@@ -1554,24 +1574,57 @@ class YougilePilot:
         if chat_id is None:
             return
         thread_id = getattr(self.settings, "target_thread_id", None)
-        akey = action_key("protocol", self.pilot_date, f"{chat_id}:{thread_id}")
-        lrow = self.repo.conn.execute(
-            "SELECT state FROM yougile_delivery WHERE action_key=?", (akey,)
-        ).fetchone()
-        if lrow is None or lrow["state"] not in (
-            "delivered",
-            "delivery_unknown",
-            "not_delivered",
-            "rich_rejected",
-        ):
+        base = action_key("protocol", self.pilot_date, f"{chat_id}:{thread_id}")
+        current = row["protocol_state"] or ""
+        if current not in ("ready", "sending", "retry", "not_delivered"):
             return
-        if (row["protocol_state"] or "") in (
-            "ready",
-            "sending",
-            "retry",
-            "not_delivered",
-        ) and (row["protocol_state"] or "") != lrow["state"]:
-            self._update_cycle(now, protocol_state=lrow["state"])
+        # A used old-renderer fallback is itself the authoritative delivery.
+        fb = self.repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (base + ":fallback",)
+        ).fetchone()
+        if fb is not None:
+            if fb["state"] == "delivered":
+                if current != "delivered":
+                    self._update_cycle(now, protocol_state="delivered")
+                return
+            if fb["state"] == "delivery_unknown":
+                if current != "delivery_unknown":
+                    self._update_cycle(now, protocol_state="delivery_unknown")
+                return
+            if fb["state"] in ("prepared", "retry", "sending"):
+                return
+        try:
+            payload = json.loads(row["protocol_rich_json"] or "{}")
+            meta = json.loads(row["protocol_meta"] or "{}")
+        except (TypeError, ValueError):
+            payload, meta = {}, {}
+        info = meta.get("info") if isinstance(meta, dict) else None
+        attachment = bool(info.get("requires_attachment")) if isinstance(info, dict) else False
+        keys = self._protocol_item_keys(payload, base, attachment=attachment)
+        rows = {
+            r["action_key"]: r["state"]
+            for r in self.repo.conn.execute(
+                "SELECT action_key, state FROM yougile_delivery WHERE action_key IN ("
+                + ",".join("?" for _ in keys)
+                + ")",
+                tuple(keys),
+            )
+        }
+        if not rows:
+            return
+        states = [rows.get(k) for k in keys]
+        if all(s == "delivered" for s in states):
+            target = "delivered"
+        elif any(s == "delivery_unknown" for s in states):
+            target = "delivery_unknown"
+        elif any(s == "rich_rejected" for s in states):
+            target = "rich_rejected"
+        elif any(s == "not_delivered" for s in states):
+            target = "not_delivered"
+        else:
+            return
+        if current != target:
+            self._update_cycle(now, protocol_state=target)
 
     def _reconcile_unknown(self, now: datetime, *, stale_seconds: int | None = None) -> None:
         """Падение в состоянии sending = неоднозначный исход, не повтор.
@@ -4102,342 +4155,35 @@ class YougilePilot:
         return out
 
     def _build_summary(self, now: datetime, plan_payload: dict) -> dict:
-        """Замороженный снимок сводки по нормативным статусам Q6."""
-        from .surveys.models import AnswerState, SurveySummary
+        from .surveys.publication import build_snapshot
 
-        deliveries = self._delivery_states()
-        # План уже сопоставлен с опросами. Не перечитываем изменяемые копии.
-        allowed_pairs = {
-            (rec["tg_user_id"], item["task_uuid"])
-            for rec in plan_payload["ready_recipients"]
-            for item in rec["items"]
-        }
         ver = int(plan_payload.get("plan_version") or 1)
-        answers_rows = self.repo.conn.execute(
-            "SELECT * FROM yougile_answers WHERE cycle_date=? AND plan_version=?",
-            (self.cycle_date_str(), ver),
-        ).fetchall()
-        answers = {(int(r["tg_user_id"]), r["task_uuid"]): r for r in answers_rows}
-        comment_rows = self.repo.conn.execute(
-            "SELECT task_uuid, tg_user_id, comment FROM yougile_task_comments"
-            " WHERE cycle_date=? AND plan_version=?",
-            (self.cycle_date_str(), ver),
-        ).fetchall()
-        comments_only = {
-            (int(r["tg_user_id"]), r["task_uuid"]): str(r["comment"] or "") for r in comment_rows
+        answers = {
+            (int(r["tg_user_id"]), str(r["task_uuid"])): dict(r)
+            for r in self.repo.conn.execute(
+                "SELECT * FROM yougile_answers WHERE cycle_date=? AND plan_version=?",
+                (self.cycle_date_str(), ver),
+            )
         }
-        rows: list[dict] = []
-        recipients: dict[int, dict] = {}
-        seen_recipients: set[int] = set()
-        tasks_public = []
-        seen_tasks: set[str] = set()
-        no_address_seen: set[str] = set()
-        processed_pairs: set[tuple[int, str]] = set()
-        pairs_by_task: dict[str, set[int]] = {}
-        for item0 in plan_payload["items"]:
-            tuuid0 = str(item0["task_uuid"])
-            for a0 in item0["assignments"]:
-                if (
-                    a0.get("delivery_eligible")
-                    and a0.get("tg_user_id") is not None
-                    and (int(a0["tg_user_id"]), tuuid0) in allowed_pairs
-                ):
-                    pairs_by_task.setdefault(tuuid0, set()).add(int(a0["tg_user_id"]))
-        no_address = 0
-        for item in plan_payload["items"]:
-            tuuid = str(item["task_uuid"])
-            eligible = [
-                a
-                for a in item["assignments"]
-                if a["delivery_eligible"]
-                and a.get("tg_user_id") is not None
-                and (int(a["tg_user_id"]), tuuid) in allowed_pairs
-            ]
-            pid = item.get("public_id") or tuuid
-            if tuuid not in seen_tasks:
-                seen_tasks.add(tuuid)
-                tasks_public.append(pid)
-            if not eligible:
-                if tuuid in pairs_by_task:
-                    continue  # у задачи есть разрешённая пара в другом дубле
-                if tuuid in no_address_seen:
-                    continue
-                no_address_seen.add(tuuid)
-                no_address += 1
-                rows.append(
-                    {
-                        "task_uuid": item["task_uuid"],
-                        "public_id": item.get("public_id"),
-                        "title": item["title"],
-                        "assignee": "не определён (опрос не отправлялся)",
-                        "person_key": None,
-                        "delivery": "prepared",
-                        "state": None,
-                        "status_code": "not_polled",
-                        "comment": None,
-                        "status_label": None,
-                        "url": item.get("url"),
-                    }
-                )
-                continue
-            for a in eligible:
-                tid = int(a["tg_user_id"])
-                if (tid, tuuid) in processed_pairs:
-                    continue  # одна разрешённая пара не потребляется дважды
-                processed_pairs.add((tid, tuuid))
-                seen_recipients.add(tid)
-                delivery = deliveries.get(tid, "prepared")
-                ans = answers.get((tid, item["task_uuid"]))
-                if delivery == "delivery_unknown":
-                    row_state = None
-                    status_code = "delivery_unknown"
-                elif delivery == "not_delivered":
-                    row_state = None
-                    status_code = "not_delivered"
-                elif delivery != "delivered":
-                    row_state = None
-                    status_code = "not_polled"
-                elif ans is None:
-                    row_state = AnswerState.NO_RESPONSE.value
-                    status_code = "no_response"
-                elif ans["status"] == "done":
-                    row_state = AnswerState.ANSWERED.value
-                    status_code = "answered"
-                else:
-                    row_state = AnswerState.PARTIALLY_ANSWERED.value
-                    status_code = "partially_answered"
-                # имя получателя только для текста сводки; в логах не используется
-                name = (
-                    next(
-                        (
-                            p.get("member_display_name")
-                            for p in item["assignees"]
-                            if p.get("member_tg_id") == tid
-                        ),
-                        None,
-                    )
-                    or f"участник {len(seen_recipients)}"
-                )
-                row = {
-                    "task_uuid": item["task_uuid"],
-                    "public_id": item.get("public_id"),
-                    "title": item["title"],
-                    "assignee": name,
-                    "person_key": f"tg:{tid}",
-                    "delivery": delivery
-                    if delivery in ("delivered", "not_delivered", "delivery_unknown")
-                    else "prepared",
-                    "state": row_state,
-                    "status_code": status_code,
-                    "comment": (
-                        (ans["comment"] if ans else None)
-                        or comments_only.get((tid, item["task_uuid"]))
-                    ),
-                    "comment_only": ans is None
-                    and bool(comments_only.get((tid, item["task_uuid"]))),
-                    "status_label": (
-                        STATUS_LABELS.get(ans["status"], ans["status"]) if ans else None
-                    ),
-                    "url": item.get("url"),
-                }
-                rows.append(row)
-                rec = recipients.setdefault(
-                    int(tid),
-                    {
-                        "name": name,
-                        "delivery": delivery,
-                        "answered": 0,
-                        "total": 0,
-                        "partial": 0,
-                    },
-                )
-                rec["total"] += 1
-                if ans is not None:
-                    if ans["status"] == "done":
-                        rec["answered"] += 1
-                    else:
-                        rec["partial"] += 1
-        # агрегат по получателю (частичный ответ отдельно от полного)
-        for rec in recipients.values():
-            if rec["delivery"] == "delivery_unknown":
-                rec["status"] = "delivery_unknown"
-            elif rec["delivery"] == "not_delivered":
-                rec["status"] = "not_delivered"
-            elif rec["delivery"] != "delivered":
-                rec["status"] = "not_polled"
-            elif rec["answered"] + rec["partial"] == 0:
-                rec["status"] = "no_response"
-            elif rec["answered"] == rec["total"]:
-                rec["status"] = "answered"
-            else:
-                rec["status"] = "partially_answered"
-        # используем существующую модель/рендерер там, где семантика совпадает
-        summary = SurveySummary(
-            cycle_id=f"c-{self.cycle_date_str()}",
-            meeting_date=self.cycle_date_str(),
-        )
-        for r in rows:
-            summary.rows.append(r)
-        summary.answered = list(
-            dict.fromkeys(
-                r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "answered"
+        comments = {
+            (int(r["tg_user_id"]), str(r["task_uuid"])): str(r["comment"] or "")
+            for r in self.repo.conn.execute(
+                "SELECT task_uuid, tg_user_id, comment FROM yougile_task_comments"
+                " WHERE cycle_date=? AND plan_version=?",
+                (self.cycle_date_str(), ver),
             )
-        )
-        summary.partially = list(
-            dict.fromkeys(
-                r["public_id"] or r["task_uuid"]
-                for r in rows
-                if r["status_code"] == "partially_answered"
-            )
-        )
-        summary.no_response = list(
-            dict.fromkeys(
-                r["public_id"] or r["task_uuid"] for r in rows if r["status_code"] == "no_response"
-            )
-        )
-        summary.not_polled = list(
-            dict.fromkeys(
-                r["public_id"] or r["task_uuid"]
-                for r in rows
-                if r["status_code"] in ("not_polled", "not_delivered", "delivery_unknown")
-            )
-        )
-        counters = {
-            "tasks": len(tasks_public),
-            "assignments": sum(1 for r in rows if r["person_key"] is not None),
-            "tasks_without_address": no_address,
-            "recipients": len(recipients),
-            "recipients_by_status": {
-                k: sum(1 for r in recipients.values() if r["status"] == k)
-                for k in (
-                    "answered",
-                    "partially_answered",
-                    "no_response",
-                    "not_polled",
-                    "not_delivered",
-                    "delivery_unknown",
-                )
-            },
-            "rows_by_status": {
-                k: sum(1 for r in rows if r["status_code"] == k)
-                for k in (
-                    "answered",
-                    "partially_answered",
-                    "no_response",
-                    "not_polled",
-                    "not_delivered",
-                    "delivery_unknown",
-                )
-            },
         }
-        return {
-            "cycle_date": self.cycle_date_str(),
-            "frozen_at": _py_iso(now),
-            "frozen_at_msk": _msk_iso(now),
-            "plan_checksum": plan_payload.get("checksum"),
-            "counters": counters,
-            "rows": rows,
-            "recipients_private": [
-                {"tg_user_id": tid, **{k: v for k, v in rec.items()}}
-                for tid, rec in sorted(recipients.items())
-            ],
-        }
+        return build_snapshot(
+            plan_payload, self._delivery_states(ver), answers, comments,
+            cycle_date=self.cycle_date_str(), frozen_at=_py_iso(now), frozen_at_msk=_msk_iso(now),
+            team_base=getattr(self.config, "team_base", None),
+        )
 
     @staticmethod
     def _render_summary(snapshot: dict) -> str:
-        from datetime import date as _date
+        from .surveys.publication import render_summary_plain
 
-        cycle = str(snapshot.get("cycle_date") or "")
-        try:
-            date_human = _date.fromisoformat(cycle).strftime("%d.%m.%Y")
-        except ValueError:
-            date_human = cycle or "—"
-        lines = [
-            f"Сводка по поручениям к собранию {date_human}",
-            "",
-        ]
-        c = snapshot["counters"]
-        labels = {
-            "answered": "ответили полностью",
-            "partially_answered": "ответили частично",
-            "no_response": "доставлено, без ответа",
-            "not_polled": "не опрошены",
-            "not_delivered": "не доставлено",
-            "delivery_unknown": "исход доставки неизвестен",
-        }
-        lines.append("Получатели:")
-        for key, label in labels.items():
-            n = c["recipients_by_status"].get(key, 0)
-            if n:
-                lines.append(f"— {label}: {n}")
-        if not c["recipients"]:
-            lines.append("— доставляемых получателей не было")
-        lines.append("")
-        header_text = "\n".join(lines)
-
-        seen: set[tuple] = set()
-        blocks: list[list[str]] = []
-        for row in snapshot["rows"]:
-            # два разных получателя с одинаковым именем не сливаются
-            key = (row["task_uuid"], row.get("person_key") or row.get("assignee"))
-            if key in seen:
-                continue
-            seen.add(key)
-            pid = row.get("public_id") or row["task_uuid"]
-            title = str(row.get("title") or "")
-            if len(title) > 300:
-                title = title[:297] + "…"
-            block = [f"{pid}: {title}", f"Ответственный: {row['assignee']}"]
-            if row["status_code"] == "delivery_unknown":
-                block.append("Доставка: исход неизвестен")
-            elif row["status_code"] == "not_delivered":
-                block.append("Доставка: не доставлено")
-            elif row["status_code"] == "not_polled":
-                block.append("Доставка: не опрашивался")
-            elif row["status_code"] == "no_response":
-                if row.get("comment_only"):
-                    block.append("Ответ: комментарий без статуса (ответ не выбран)")
-                else:
-                    block.append("Ответ: нет ответа")
-            else:
-                block.append(f"Ответ: {row['status_label']}")
-            if row.get("comment"):
-                comment = str(row["comment"])
-                if len(comment) > 800:
-                    comment = comment[:797] + "…"
-                block.append(f"Комментарий: {comment}")
-            block.append("")
-            blocks.append(block)
-
-        footer = [
-            "Итог: это предварительная сводка по ответам, полученным строго до 21:30 МСК; "
-            "часть данных могла не войти из-за ограничений источника."
-        ]
-        # Telegram sendMessage limit — 4096 символов; держим сводку в одном
-        # сообщении, не теряя счётчики и честно помечая сокращение строк.
-        limit = 3900
-        out = list(lines)
-        total = len(header_text)
-        shown = 0
-        reserve = len("\n".join(footer)) + 120
-        for block in blocks:
-            block_text = "\n".join(block)
-            if total + len(block_text) + 1 > limit - reserve:
-                break
-            out.extend(block)
-            total += len(block_text) + 1
-            shown += 1
-        remaining = len(blocks) - shown
-        if remaining > 0:
-            out.append(
-                f"… Показаны не все строки: ещё {remaining}. Полный снимок сохранён в summary.json."
-            )
-            out.append("")
-        out.extend(footer)
-        text = "\n".join(out).strip() + "\n"
-        if len(text) > 4096:
-            text = text[:4050] + "\n… (сводка сокращена)\n"
-        return text
+        return render_summary_plain(snapshot)
 
     def _report_corrupt_plan(self, now: datetime, reason: str) -> None:
         """G09: повреждённый plan_json — безопасный отказ без публикации."""
@@ -4476,7 +4222,20 @@ class YougilePilot:
         # pending, старая версия и prepared/sending не барьер.
         if self._has_pending_timely_poll_update():
             return
+        from .surveys.publication import render_summary_messages
+
         snapshot = self._build_summary(now, plan_payload)
+        parts = render_summary_messages(snapshot)
+        if len(parts) == 1:
+            snapshot["rich_message"] = parts[0]
+            rich_artifact = parts[0]
+        else:
+            # Preserve both the exact first payload and every part; delivery
+            # reads the frozen list and never recomputes from current data.
+            snapshot["rich_message"] = parts[0]
+            snapshot["rich_messages"] = parts
+            rich_artifact = {"parts": parts}
+        _write_private(self._art_dir() / "summary.rich.json", json.dumps(rich_artifact, ensure_ascii=False, allow_nan=False))
         text = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
         _write_private(self._art_dir() / "summary.json", text)
         render = self._render_summary(snapshot)
@@ -4507,51 +4266,85 @@ class YougilePilot:
         if now >= self.bounds["summary_until"]:
             # запоздалая сводка после полуночи не публикуется автоматически
             return
+        from .publication_delivery import measure_message
+        from .surveys.publication import render_summary_messages, render_summary_rich
+
+        snapshot = json.loads(row["summary_snapshot"])
+        parts = snapshot.get("rich_messages")
+        if not isinstance(parts, list) or not parts:
+            if snapshot.get("rich_message"):
+                parts = [snapshot["rich_message"]]
+            else:
+                parts = render_summary_messages(snapshot) if snapshot.get("rows") else [render_summary_rich(snapshot)]
+        for part in parts:
+            errors = measure_message(part)["errors"]
+            if errors:
+                # A frozen payload that cannot be sent is never silently
+                # truncated: leave it in the ledger and record the refusal.
+                flag = f"summary_rich_limit:{self.cycle_date_str()}"
+                if self.repo.meta_get(flag) != "1":
+                    self.repo.log("yougile_summary_rich_limit", f"cycle={self.cycle_date_str()}")
+                    self.repo.meta_set(flag, "1")
+                return
+        multi = len(parts) > 1
+        keys = (
+            [f"{akey}:part:{i + 1}:{len(parts)}" for i in range(len(parts))]
+            if multi else [akey]
+        )
+        # Prepare every part once, so restart/retry can deliver only the
+        # missing pieces and never resends a part with an unknown outcome.
         with self.repo.tx() as c:
-            c.execute(
-                "INSERT OR IGNORE INTO yougile_delivery"
-                "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
-                " VALUES(?,?,?,?,?,?,?)",
-                (
-                    akey,
-                    self.cycle_date_str(),
-                    "summary",
-                    "prepared",
-                    _sha256_text(row["summary_snapshot"]),
-                    _py_iso(now),
-                    _py_iso(now),
-                ),
-            )
-        if not self._claim_action(akey, now):
-            return
-        now = self._fresh_now(now)
-        if now >= self.bounds["summary_until"]:
-            self._finish_action(akey, now, state="not_delivered", error="after_midnight")
-            return
-        text = self._render_summary(json.loads(row["summary_snapshot"]))
-        now = self._fresh_now(now)
-        if now >= self.bounds["summary_until"]:
-            self._finish_action(akey, now, state="not_delivered", error="after_midnight")
-            return
-        try:
-            msg = await self.api.send_message(int(chat_id), text, message_thread_id=thread_id)
-        except asyncio.CancelledError:
-            self._finish_action(
-                akey, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send"
-            )
-            raise
-        except Exception as exc:
-            self._retry_or_fail(akey, now, exc, self.bounds["summary_until"])
-            return
-        self._finish_action(akey, now, state="delivered", message_id=int(msg["message_id"]))
+            for key, part in zip(keys, parts, strict=True):
+                digest = _sha256_text(json.dumps(part, ensure_ascii=False, sort_keys=True)) if multi else _sha256_text(row["summary_snapshot"])
+                c.execute(
+                    "INSERT OR IGNORE INTO yougile_delivery"
+                    "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (key, self.cycle_date_str(), "summary", "prepared", digest, _py_iso(now), _py_iso(now)),
+                )
+        for key, part in zip(keys, parts, strict=True):
+            lrow = self.repo.conn.execute(
+                "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
+            ).fetchone()
+            state = lrow["state"] if lrow else "prepared"
+            if state == "delivered":
+                continue
+            if state not in ("prepared", "retry"):
+                return
+            now = self._fresh_now(now)
+            if now >= self.bounds["summary_until"]:
+                return
+            if not self._claim_action(key, now):
+                return
+            now = self._fresh_now(now)
+            if now >= self.bounds["summary_until"]:
+                self._finish_action(key, now, state="not_delivered", error="after_midnight")
+                return
+            try:
+                msg = await self.api.send_rich_message(int(chat_id), part, message_thread_id=thread_id)
+            except asyncio.CancelledError:
+                self._finish_action(
+                    key, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send"
+                )
+                raise
+            except Exception as exc:
+                self._retry_or_fail(key, now, exc, self.bounds["summary_until"])
+                return
+            self._finish_action(key, now, state="delivered", message_id=int(msg["message_id"]))
+        self.repo.log("yougile_summary_delivered", f"cycle={self.cycle_date_str()} parts={len(parts)}")
 
     # ==== протокол ====
     async def _build_protocol(self, now: datetime) -> tuple[str, dict, dict] | None:
         """Снимок и протокол из read-only источника. None — ошибка/не найден."""
+        from .meeting.compact_publication import (
+            build_compact_rich_parts,
+            requires_protocol_attachment,
+        )
         from .meeting.models import Completeness
         from .meeting.protocol import BuildInput, MeetingBuilder
         from .meeting.rendering import build_rich_message, render_strict_text
         from .meeting.timeline import find_meeting_page
+        from .publication_delivery import measure_message
 
         src = self._open_source()
         pages_res = src.list_meeting_pages()
@@ -4631,26 +4424,42 @@ class YougilePilot:
         if out.completeness is Completeness.FAILED:
             return None, {"code": "RECONSTRUCTION_FAILED"}, snap_payload
         text = render_strict_text(out.doc)
-        rb = build_rich_message(out.doc)
+        team_base = getattr(self.config, "team_base", None)
+        parts = build_compact_rich_parts(out.doc, team_base=team_base)
+        measures = [measure_message(p) for p in parts]
+        rich_exceeds = any(m["errors"] for m in measures)
+        payload = parts[0] if len(parts) == 1 else {"parts": parts}
+        # Keep the old renderer as a proven, private fallback for a definitive
+        # API rejection of the new compact format.  It is used only when it
+        # fits the whole document and no part has been delivered yet.
+        old_rb = build_rich_message(out.doc)
+        _write_private(
+            self._art_dir() / "protocol.fallback.rich.json",
+            json.dumps(old_rb.rich_message, ensure_ascii=False, allow_nan=False),
+        )
+        attachment_required = requires_protocol_attachment(out.doc)
         meta = {
             "completeness": out.completeness.value,
             "source_complete": bool(out.model.source_complete),
             "historical_version": out.model.historical_version,
-            "blocks": rb.blocks_count,
-            "chars": rb.chars,
-            "rich_exceeds_limits": rb.exceeds_limits,
+            "blocks": sum(m["blocks"] for m in measures),
+            "chars": sum(m["chars"] for m in measures),
+            "parts": len(parts),
+            "rich_exceeds_limits": rich_exceeds,
+            "requires_attachment": attachment_required,
+            "fallback_available": not old_rb.exceeds_limits,
             "diagnostics": [e.get("code") for e in out.diagnostics.entries][:20],
         }
         _write_private(self._art_dir() / "protocol.txt", text)
         _write_private(
             self._art_dir() / "protocol.rich.json",
-            json.dumps(rb.rich_message, ensure_ascii=False, allow_nan=False),
+            json.dumps(payload, ensure_ascii=False, allow_nan=False),
         )
         _write_private(
             self._art_dir() / "diagnostics.json",
             json.dumps(meta, ensure_ascii=False, allow_nan=False),
         )
-        return text, meta, rb.rich_message
+        return text, meta, payload
 
     async def _run_protocol(self, now: datetime) -> None:
         now = self._fresh_now(now)
@@ -4730,6 +4539,62 @@ class YougilePilot:
         if self.mode == "pilot":
             await self._send_protocol(now)
 
+    async def _attempt_protocol_fallback(
+        self, now: datetime, chat_id: int, thread_id: int | None, base: str
+    ) -> str:
+        """Definitive 4xx rejection of the new format: try the old Rich renderer."""
+        from .publication_delivery import measure_message
+
+        row = self._cycle_row()
+        meta = {}
+        with contextlib.suppress(Exception):
+            meta = json.loads(row["protocol_meta"] or "{}")
+        info = meta.get("info") if isinstance(meta, dict) else {}
+        if not isinstance(info, dict) or not info.get("fallback_available"):
+            return "unavailable"
+        path = self._art_dir() / "protocol.fallback.rich.json"
+        try:
+            fallback = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "unavailable"
+        if isinstance(fallback, dict) and fallback.get("blocks") is not None:
+            fallback.setdefault("skip_entity_detection", True)
+        if measure_message(fallback)["errors"]:
+            return "unavailable"
+        key = base + ":fallback"
+        payload_hash = _sha256_text(json.dumps(fallback, ensure_ascii=False, sort_keys=True))
+        with self.repo.tx() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO yougile_delivery"
+                "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (key, self.cycle_date_str(), "protocol", "prepared", payload_hash, _py_iso(now), _py_iso(now)),
+            )
+        lrow = self.repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
+        ).fetchone()
+        state = lrow["state"] if lrow else "prepared"
+        if state == "delivered":
+            return "delivered"
+        if state not in ("prepared", "retry"):
+            return "delivery_unknown" if state in ("delivery_unknown", "sending") else "not_delivered"
+        now = self._fresh_now(now)
+        if now > self.bounds["protocol_retry_until"]:
+            self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+            return "not_delivered"
+        if not self._claim_action(key, now):
+            return "delivery_unknown"
+        try:
+            msg = await self.api.send_rich_message(int(chat_id), fallback, message_thread_id=thread_id)
+        except asyncio.CancelledError:
+            self._finish_action(key, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send")
+            raise
+        except Exception as exc:
+            return self._retry_or_fail(key, now, exc, self.bounds["protocol_retry_until"])
+        self._finish_action(key, now, state="delivered", message_id=int(msg["message_id"]))
+        self.repo.log("yougile_protocol_fallback_delivered", f"cycle={self.cycle_date_str()}")
+        return "delivered"
+
     async def _send_protocol(self, now: datetime) -> None:
         if self.mode != "pilot":
             return  # shadow/hold никогда не публикуют внешний протокол
@@ -4744,58 +4609,150 @@ class YougilePilot:
         if chat_id is None:
             return
         target = f"{chat_id}:{thread_id}"
-        akey = action_key("protocol", self.pilot_date, target)
-        with self.repo.tx() as c:
-            c.execute(
-                "INSERT OR IGNORE INTO yougile_delivery"
-                "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
-                " VALUES(?,?,?,?,?,?,?)",
-                (
-                    akey,
-                    self.cycle_date_str(),
-                    "protocol",
-                    "prepared",
-                    _sha256_text(row["protocol_rich_json"]),
-                    _py_iso(now),
-                    _py_iso(now),
-                ),
-            )
-        if not self._claim_action(akey, now):
-            return
-        now = self._fresh_now(now)
-        if now > self.bounds["protocol_retry_until"]:
-            self._finish_action(akey, now, state="not_delivered", error="protocol_window_closed")
-            self._update_cycle(now, protocol_state="not_delivered")
-            return
-        rich = json.loads(row["protocol_rich_json"])
-        now = self._fresh_now(now)
-        if now > self.bounds["protocol_retry_until"]:
-            self._finish_action(akey, now, state="not_delivered", error="protocol_window_closed")
-            self._update_cycle(now, protocol_state="not_delivered")
-            return
-        try:
-            msg = await self.api.send_rich_message(int(chat_id), rich, message_thread_id=thread_id)
-        except asyncio.CancelledError:
-            self._finish_action(
-                akey, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send"
-            )
-            raise
-        except Exception as exc:
-            outcome = self._retry_or_fail(akey, now, exc, self.bounds["protocol_retry_until"])
-            if outcome == "retry":
-                self._update_cycle(now, protocol_state="ready")
+        base = action_key("protocol", self.pilot_date, target)
+        # Resume an already-started old-renderer fallback (e.g. after a 429).
+        fb = self.repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (base + ":fallback",)
+        ).fetchone()
+        if fb is not None and fb["state"] in ("prepared", "retry", "delivered"):
+            outcome = await self._attempt_protocol_fallback(now, int(chat_id), thread_id, base)
+            if outcome == "delivered":
+                self._update_cycle(now, protocol_state="delivered")
             elif outcome == "delivery_unknown":
                 self._update_cycle(now, protocol_state="delivery_unknown")
+            elif outcome == "retry":
+                self._update_cycle(now, protocol_state="ready")
             else:
-                status = int(getattr(exc, "status", 0) or 0)
-                state = (
-                    "rich_rejected" if 400 <= status < 500 and status != 429 else "not_delivered"
-                )
-                self._update_cycle(now, protocol_state=state)
+                self._update_cycle(now, protocol_state="not_delivered")
             return
-        self._finish_action(akey, now, state="delivered", message_id=int(msg["message_id"]))
+        try:
+            payload = json.loads(row["protocol_rich_json"])
+            meta = json.loads(row["protocol_meta"] or "{}")
+        except (TypeError, ValueError):
+            payload, meta = {}, {}
+        info = meta.get("info") if isinstance(meta, dict) else {}
+        attachment = bool(info.get("requires_attachment")) if isinstance(info, dict) else False
+        parts = payload.get("parts") if isinstance(payload, dict) else None
+        if not isinstance(parts, list) or not parts:
+            parts = [payload]
+        multi = len(parts) > 1
+        items: list[dict] = []
+        for i, part in enumerate(parts):
+            key = f"{base}:part:{i + 1}:{len(parts)}" if multi else base
+            items.append({"key": key, "kind": "message", "part": part, "index": i})
+        if attachment:
+            items.append({"key": base + ":attachment", "kind": "attachment", "index": len(parts)})
+        # Insert all pieces once; only prepared/retry pieces are ever claimed.
+        with self.repo.tx() as c:
+            for item in items:
+                if item["kind"] == "message":
+                    digest = (
+                        _sha256_text(json.dumps(item["part"], ensure_ascii=False, sort_keys=True))
+                        if multi else _sha256_text(row["protocol_rich_json"])
+                    )
+                else:
+                    digest = _sha256_text(row["protocol_text"] or "")
+                c.execute(
+                    "INSERT OR IGNORE INTO yougile_delivery"
+                    "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (item["key"], self.cycle_date_str(), "protocol", "prepared", digest, _py_iso(now), _py_iso(now)),
+                )
+        states = {
+            r["action_key"]: r["state"]
+            for r in self.repo.conn.execute(
+                "SELECT action_key, state FROM yougile_delivery WHERE action_key IN ("
+                + ",".join("?" for _ in items)
+                + ")",
+                tuple(i["key"] for i in items),
+            )
+        }
+        delivered_messages = sum(
+            1 for it in items if it["kind"] == "message" and states.get(it["key"]) == "delivered"
+        )
+        for item in items:
+            key = item["key"]
+            lrow = self.repo.conn.execute(
+                "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
+            ).fetchone()
+            state = lrow["state"] if lrow else "prepared"
+            if state == "delivered":
+                continue
+            if state in ("sending", "delivery_unknown"):
+                self._update_cycle(now, protocol_state="delivery_unknown")
+                return
+            if state not in ("prepared", "retry"):
+                self._update_cycle(now, protocol_state="not_delivered")
+                return
+            now = self._fresh_now(now)
+            if now > self.bounds["protocol_retry_until"]:
+                self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+                self._update_cycle(now, protocol_state="not_delivered")
+                return
+            if not self._claim_action(key, now):
+                return
+            try:
+                if item["kind"] == "message":
+                    msg = await self.api.send_rich_message(
+                        int(chat_id), item["part"], message_thread_id=thread_id
+                    )
+                else:
+                    msg = await self.api.send_document(
+                        int(chat_id),
+                        (row["protocol_text"] or "").encode("utf-8"),
+                        filename=f"protocol-{self.cycle_date_str()}.txt",
+                        caption="Полный текст протокола",
+                        message_thread_id=thread_id,
+                    )
+            except asyncio.CancelledError:
+                self._finish_action(
+                    key, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send"
+                )
+                self._update_cycle(now, protocol_state="delivery_unknown")
+                raise
+            except Exception as exc:
+                status = int(getattr(exc, "status", 0) or 0)
+                can_fallback = (
+                    item["kind"] == "message"
+                    and item["index"] == 0
+                    and delivered_messages == 0
+                    and 400 <= status < 500
+                    and status != 429
+                )
+                outcome = self._retry_or_fail(key, now, exc, self.bounds["protocol_retry_until"])
+                if can_fallback:
+                    fb_outcome = await self._attempt_protocol_fallback(
+                        now, int(chat_id), thread_id, base
+                    )
+                    if fb_outcome == "delivered":
+                        self._update_cycle(now, protocol_state="delivered")
+                    elif fb_outcome == "delivery_unknown":
+                        self._update_cycle(now, protocol_state="delivery_unknown")
+                    elif fb_outcome == "retry":
+                        self._update_cycle(now, protocol_state="ready")
+                    else:
+                        self._update_cycle(now, protocol_state="rich_rejected")
+                    return
+                if outcome == "retry":
+                    self._update_cycle(now, protocol_state="ready")
+                elif outcome == "delivery_unknown":
+                    self._update_cycle(now, protocol_state="delivery_unknown")
+                else:
+                    rejected = 400 <= status < 500 and status != 429
+                    self._update_cycle(
+                        now,
+                        protocol_state=(
+                            "rich_rejected"
+                            if rejected and item["kind"] == "message"
+                            else "not_delivered"
+                        ),
+                    )
+                return
+            self._finish_action(key, now, state="delivered", message_id=int(msg["message_id"]))
+            if item["kind"] == "message":
+                delivered_messages += 1
         self._update_cycle(now, protocol_state="delivered")
-        self.repo.log("yougile_protocol_delivered", f"cycle={self.cycle_date_str()}")
+        self.repo.log("yougile_protocol_delivered", f"cycle={self.cycle_date_str()} parts={len(parts)}")
 
     # ==== главный тик ====
     async def _refresh_pending_screens(self, now: datetime) -> None:

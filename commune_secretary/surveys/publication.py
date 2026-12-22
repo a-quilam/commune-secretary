@@ -1,0 +1,374 @@
+"""0.2.4 summary: frozen-plan facts, one card, independent answer/delivery axes."""
+
+from __future__ import annotations
+
+import unicodedata
+from collections import Counter, OrderedDict
+from datetime import date
+
+from ..publication_blocks import bold, divider, heading, para, quote, rich, title_link, visible_text
+
+LABELS = {
+    "done": "Готово",
+    "in_progress": "В работе",
+    "postponed": "Отложено",
+    "blocked": "Есть препятствие",
+}
+MONTHS = [
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+]
+REC_STATES = (
+    "answered",
+    "partially_answered",
+    "no_response",
+    "not_polled",
+    "not_delivered",
+    "delivery_unknown",
+)
+
+
+def _uid(v):
+    return v if type(v) is int and v > 0 else None
+
+
+def _norm(s):
+    return " ".join(
+        unicodedata.normalize("NFKC", str(s or "")).casefold().replace("ё", "е").split()
+    )
+
+
+def _name(value):
+    s = str(value or "").strip()
+    return s.capitalize() if s.isupper() else s
+
+
+def _plural(n, one, few, many):
+    if 11 <= n % 100 <= 14:
+        return many
+    return one if n % 10 == 1 else few if 2 <= n % 10 <= 4 else many
+
+
+def _day(s):
+    try:
+        d = date.fromisoformat(s)
+        return f"{d.day} {MONTHS[d.month - 1]} {d.year}"
+    except (ValueError, TypeError):
+        return str(s or "Дата не указана")
+
+
+def build_snapshot(
+    plan, deliveries, answers, comments, *, cycle_date, frozen_at, frozen_at_msk, team_base=None
+):
+    """Pure adapter. answers/comments keyed by (TG ID, task UUID), from active version only.
+
+    No live YouGile lookup, no matching by display name, no write. The existing
+    ready_recipients gate remains authoritative; raw names are display evidence.
+    """
+    from ..yougile.links import task_url
+
+    allowed = {
+        (r["tg_user_id"], str(i["task_uuid"])) for r in plan["ready_recipients"] for i in r["items"]
+    }
+    grouped = OrderedDict()
+    for item in plan["items"]:
+        uid = str(item["task_uuid"])
+        grouped.setdefault(uid, []).append(item)
+    rows = []
+    recipients = {}
+    no_address = 0
+    for uuid, copies in grouped.items():
+        item = copies[0]
+        refs = [p for i in copies for p in (i.get("assignees") or [])]
+        assignments = [a for i in copies for a in (i.get("assignments") or [])]
+        eligible = {
+            a["tg_user_id"]
+            for a in assignments
+            if a.get("delivery_eligible") is True
+            and _uid(a.get("tg_user_id"))
+            and (a["tg_user_id"], uuid) in allowed
+        }
+        known = OrderedDict()
+        for p in refs:
+            tid = _uid(p.get("member_tg_id"))
+            name = _name(p.get("raw_name") or p.get("member_display_name"))
+            # Never render technical IDs as people. Unknown native refs without
+            # a name are evidence, not automatically a separate human.
+            if name.startswith(("yougile:", "yougile_user:")):
+                name = ""
+            if not tid and not name:
+                continue
+            key = f"tg:{tid}" if tid else "name:" + _norm(name)
+            known.setdefault(key, (tid, name or "Имя не установлено"))
+        for a in assignments:
+            tid = _uid(a.get("tg_user_id"))
+            if tid:
+                known.setdefault(f"tg:{tid}", (tid, "Имя не установлено"))
+        url = task_url(team_base, item.get("public_id")) if team_base else None
+        base = {
+            "task_uuid": uuid,
+            "public_id": item.get("public_id"),
+            "title": item.get("title") or "",
+            "url": url or item.get("url"),
+            "merge_code": item.get("merge_code"),
+        }
+        if not eligible:
+            no_address += 1
+        for key, (tid, name) in known.items():
+            ready = tid in eligible
+            delivery = deliveries.get(tid, "prepared") if ready else "prepared"
+            ans = answers.get((tid, uuid)) if ready else None
+            status = ans.get("status") if ans else None
+            valid = status in LABELS
+            comment = (ans.get("comment") if ans else None) or (
+                comments.get((tid, uuid)) if ready else None
+            )
+            if delivery == "delivered":
+                code = "answered" if valid else "partially_answered" if comment else "no_response"
+            elif delivery == "delivery_unknown":
+                code = "delivery_unknown"
+            elif delivery == "not_delivered":
+                code = "not_delivered"
+            else:
+                code = "not_polled"
+            row = {
+                **base,
+                "assignee": name,
+                "person_key": key,
+                "delivery": delivery,
+                "status_code": code,
+                "status_label": LABELS.get(status),
+                "answer_status": status if valid else None,
+                "comment": comment,
+                "comment_only": bool(comment and not valid),
+                "state": code if delivery == "delivered" else None,
+                "eligible": ready,
+            }
+            rows.append(row)
+            if ready:
+                rec = recipients.setdefault(
+                    tid,
+                    {"name": name, "delivery": delivery, "total": 0, "answered": 0, "partial": 0},
+                )
+                rec["total"] += 1
+                rec["answered"] += int(delivery == "delivered" and valid)
+                rec["partial"] += int(delivery == "delivered" and not valid and bool(comment))
+        if not known:
+            # Only explicit UNASSIGNED with no evidence proves no assignee.
+            # Revoked/unavailable/conflicting evidence must not become unassigned.
+            unassigned = all(i.get("merge_code") == "UNASSIGNED" for i in copies) and not refs
+            rows.append(
+                {
+                    **base,
+                    "assignee": "" if unassigned else "Имя ответственного не установлено",
+                    "person_key": None,
+                    "delivery": "prepared",
+                    "state": None,
+                    "status_code": "unassigned" if unassigned else "not_polled",
+                    "status_label": None,
+                    "answer_status": None,
+                    "comment": None,
+                    "eligible": False,
+                }
+            )
+    for rec in recipients.values():
+        d = rec["delivery"]
+        rec["status"] = (
+            "delivery_unknown"
+            if d == "delivery_unknown"
+            else "not_delivered"
+            if d == "not_delivered"
+            else "not_polled"
+            if d != "delivered"
+            else "answered"
+            if rec["answered"] == rec["total"]
+            else "partially_answered"
+            if rec["answered"] or rec["partial"]
+            else "no_response"
+        )
+    counts = Counter(r["status_code"] for r in rows)
+    rcounts = Counter(r["status"] for r in recipients.values())
+    counters = {
+        "tasks": len(grouped),
+        "assignments": sum(r["eligible"] for r in rows),
+        "tasks_without_address": no_address,
+        "recipients": len(recipients),
+        "delivered_recipients": sum(r["delivery"] == "delivered" for r in recipients.values()),
+        "delivered_assignments": sum(r["eligible"] and r["delivery"] == "delivered" for r in rows),
+        "answered_assignments": counts["answered"],
+        "recipients_by_status": {k: rcounts[k] for k in REC_STATES},
+        "rows_by_status": {k: counts[k] for k in (*REC_STATES, "unassigned")},
+    }
+    return {
+        "schema_version": 2,
+        "cycle_date": cycle_date,
+        "frozen_at": frozen_at,
+        "frozen_at_msk": frozen_at_msk,
+        "plan_checksum": plan.get("checksum"),
+        "counters": counters,
+        "rows": rows,
+        "recipients_private": [{"tg_user_id": tid, **r} for tid, r in sorted(recipients.items())],
+    }
+
+
+def _is_delivered(row):
+    """Old frozen snapshots may omit delivery; status still proves a response."""
+    d = row.get("delivery")
+    if d is None:
+        return row.get("status_code") in ("answered", "partially_answered", "no_response")
+    return d == "delivered"
+
+
+def _section(rows):
+    if any(
+        _is_delivered(r)
+        and (
+            r.get("status_code") in ("answered", "partially_answered")
+            or r.get("status_label")
+            or r.get("comment")
+        )
+        for r in rows
+    ):
+        return "Ответы получены"
+    if any(_is_delivered(r) for r in rows):
+        return "Без ответа"
+    if all(r.get("status_code") == "unassigned" for r in rows):
+        return "Без ответственного"
+    return "Не удалось опросить"
+
+
+def _line(r):
+    code = r.get("status_code")
+    status = r.get("status_label")
+    if code == "unassigned":
+        return None
+    if code == "answered":
+        label = status or "Ответ получен"
+    elif code == "no_response":
+        label = "опрос доставлен, ответа нет"
+    elif code == "partially_answered" and not status:
+        label = "комментарий без статуса"
+    elif code == "partially_answered":  # old frozen snapshot: preserve actual status
+        label = status
+    elif code == "delivery_unknown":
+        label = "доставка не подтверждена"
+    elif code == "not_delivered":
+        label = "опрос не доставлен"
+    else:
+        label = "опрос не отправлен"
+    if status and code not in ("answered", "partially_answered"):
+        label = f"{status} · {label}"
+    return [str(r.get("assignee") or "Имя ответственного не установлено"), " — ", bold(label)]
+
+
+def _summary_units(snapshot):
+    grouped = OrderedDict()
+    for r in snapshot["rows"]:
+        rs = grouped.setdefault(r["task_uuid"], [])
+        if not any(x.get("person_key") == r.get("person_key") for x in rs):
+            rs.append(r)
+    date_line = f"{_day(snapshot.get('cycle_date'))} · ответы до 21:30 МСК"
+    header = [heading("Поручения к собранию", 1), para(date_line)]
+    delivered = [r for rs in grouped.values() for r in rs if _is_delivered(r)]
+    answered = sum(bool(r.get("status_label")) for r in delivered)
+    n_recipients = len({r.get("person_key") for r in delivered if r.get("person_key")})
+    tasks_word = _plural(len(grouped), "поручение", "поручения", "поручений")
+    people_word = _plural(
+        n_recipients, "участник опрошен", "участника опрошены", "участников опрошено"
+    )
+    answer_word = _plural(answered, "ответ", "ответа", "ответов")
+    header += [
+        para(bold(f"{len(grouped)} {tasks_word} · {n_recipients} {people_word}")),
+        para(f"{answered} {answer_word} из {len(delivered)} доставленных назначений"),
+        divider(),
+    ]
+    units = []
+    buckets = {
+        s: []
+        for s in ("Ответы получены", "Без ответа", "Не удалось опросить", "Без ответственного")
+    }
+    for rs in grouped.values():
+        buckets[_section(rs)].append(rs)
+    buckets["Ответы получены"].sort(
+        key=lambda rs: not any(r.get("status_label") == "Есть препятствие" for r in rs)
+    )
+    for section, cards in buckets.items():
+        if not cards:
+            continue
+        head_blocks = [heading(section)]
+        shared_unsent = section == "Не удалось опросить" and all(
+            row.get("status_code") == "not_polled"
+            and row.get("assignee") not in (None, "", "Имя ответственного не установлено")
+            and not row.get("comment")
+            and not row.get("status_label")
+            for rs in cards
+            for row in rs
+        )
+        if shared_unsent:
+            head_blocks.append(para("Имя известно из YouGile, опрос не отправлен:"))
+        units.append({"blocks": head_blocks, "section": section, "opens_section": True})
+        for rs in cards:
+            first = rs[0]
+            title = title_link(first.get("title"), first.get("url"), first.get("public_id"))
+            card: list[dict] = []
+            if section == "Без ответственного":
+                card.append(para(title))
+            elif shared_unsent:
+                card.append(para([title, " — ", ", ".join(str(r["assignee"]) for r in rs)]))
+            elif section == "Не удалось опросить" and len(rs) == 1 and not first.get("comment"):
+                card.append(para([title, " — ", *_line(first)]))
+            else:
+                card.append(para(title))
+                for r in rs:
+                    line = _line(r)
+                    if line:
+                        card.append(para(line))
+                    if r.get("comment"):
+                        card.append(quote(r["comment"]))
+            units.append({"blocks": card, "section": section, "repeat": card[0]})
+    footer = [
+        divider(),
+        para(
+            "Сводка ответов, а не итог собрания. Статусы участников не изменяют карточки YouGile."
+        ),
+    ]
+    return header, units, footer, date_line
+
+
+def render_summary_rich(snapshot):
+    header, units, footer, _date_line = _summary_units(snapshot)
+    blocks = list(header)
+    for unit in units:
+        blocks += list(unit["blocks"])
+    blocks += footer
+    return rich(blocks)
+
+
+def render_summary_messages(snapshot):
+    """Return one message normally; split deterministically when over limits."""
+    from ..publication_delivery import pack_units
+
+    header, units, footer, date_line = _summary_units(snapshot)
+    return pack_units(
+        header,
+        units,
+        footer,
+        continuation_factory=lambda tag: [
+            heading(f"Поручения к собранию — продолжение {tag}", 1),
+            para(date_line),
+        ],
+    )
+
+
+def render_summary_plain(snapshot):
+    return visible_text(render_summary_rich(snapshot)) + "\n"

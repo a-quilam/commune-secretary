@@ -220,9 +220,13 @@ async def test_g4_09_summary_only_counts_frozen_poll_pairs(tmp_path):
     snap = p._build_summary(msk(2026, 12, 22, 21, 30), plan)
     dup_rows = [r for r in snap["rows"] if r["task_uuid"] == "dup-1"]
     assert len(dup_rows) == 1
-    assert dup_rows[0]["person_key"] is None
+    # Known raw evidence stays visible, but the pair is outside the frozen
+    # ready_recipients gate, so it is not eligible/answered/delivered.
+    assert dup_rows[0]["person_key"] == f"tg:{U1}"
     assert dup_rows[0]["status_code"] == "not_polled"
+    assert dup_rows[0]["delivery"] == "prepared"
     assert snap["counters"]["tasks_without_address"] == 1
+    assert not any(r["eligible"] and r["delivery"] == "delivered" for r in dup_rows)
 
 
 # G4-10: комментарий только по явному «✏️ Комментарий», одноразово; /start и ошибка edit его снимают
@@ -445,7 +449,9 @@ def test_g4_16_same_display_name_not_collapsed():
         ],
     }
     text = p_render(snap)
-    assert text.count("Ответственный: Аня") == 2
+    # Two different TG IDs remain two lines under one card title.
+    assert text.count("Задача") == 1
+    assert text.count("Аня — Готово") == 2
 
 
 def p_render(snap):
@@ -493,10 +499,19 @@ def test_g4_18_24_summary_bounded_and_date_from_cycle():
         },
         "rows": rows,
     }
+    from commune_secretary.publication_delivery import measure_message
+    from commune_secretary.surveys.publication import render_summary_messages
+
     text = p_render(snap)
-    assert len(text) <= 4096
-    assert "29.12.2026" in text
-    assert "Показаны не все строки" in text
+    # 0.2.4: no truncation at 4096; normal Rich content goes to 32768 and
+    # real overflow is split into several valid messages without data loss.
+    assert len(text) > 4096
+    assert "29 декабря 2026" in text
+    assert "Показаны не все строки" not in text
+    assert text.count("длинный комментарий") == 200 * 100
+    parts = render_summary_messages(snap)
+    assert len(parts) > 1
+    assert all(not measure_message(p)["errors"] for p in parts)
 
 
 # G4-19: угловые скобки в обычном тексте не стирают содержимое
@@ -687,16 +702,17 @@ async def test_g4r2_summary_render_cross_midnight_not_sent(tmp_path):
     await p._freeze_summary(msk(2026, 12, 22, 21, 30))
     assert p._cycle_row()["summary_snapshot"]
     clock.set(msk(2026, 12, 22, 23, 59, 59))
-    orig = p._render_summary
+    orig_claim = p._claim_action
 
-    def slow(snap):
-        text = orig(snap)
-        clock.set(msk(2026, 12, 23, 0, 0, 1))
-        return text
+    def claim_then_cross(key, now):
+        ok = orig_claim(key, now)
+        if ok:
+            clock.set(msk(2026, 12, 23, 0, 0, 1))
+        return ok
 
-    p._render_summary = slow
+    p._claim_action = claim_then_cross
     await p._publish_summary(msk(2026, 12, 22, 23, 59, 59))
-    assert api.messages(-100500, "sendMessage") == []
+    assert api.messages(-100500, "sendRichMessage") == []
     row = repo.conn.execute("SELECT state FROM yougile_delivery WHERE kind='summary'").fetchone()
     assert row["state"] == "not_delivered"
 
@@ -1061,8 +1077,11 @@ async def test_g4r3_mixed_duplicate_allowed_pair_no_false_no_address(tmp_path):
     plan["items"] = [item, dup]
     snap = p._build_summary(msk(2026, 12, 22, 21, 30), plan)
     assert snap["counters"]["tasks_without_address"] == 0
-    assert len([r for r in snap["rows"] if r["task_uuid"] == item["task_uuid"]]) == 1
-    assert snap["rows"][0]["person_key"] == f"tg:{U1}"
+    rows = [r for r in snap["rows"] if r["task_uuid"] == item["task_uuid"]]
+    assert len(rows) == 2  # оба соисполнителя видны, один не опрошен
+    assert rows[0]["person_key"] == f"tg:{U1}" and rows[0]["eligible"] is True
+    assert rows[1]["person_key"] == f"tg:{U2}" and rows[1]["eligible"] is False
+    assert rows[1]["status_code"] == "not_polled"
 
 
 def test_g4r3_comment_button_encodes_actual_version():
@@ -2192,7 +2211,7 @@ async def test_g4r7_stranger_private_text_not_pilot(tmp_path):
         ]
         == "pending"
     )
-    sent = api.messages(s.target_chat_id, "sendMessage")
+    sent = api.messages(s.target_chat_id, "sendRichMessage")
     assert sent, "готовая сводка должна быть опубликована в 23:59:59"
 
 

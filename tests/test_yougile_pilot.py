@@ -17,6 +17,7 @@ import pytest
 from commune_secretary.clock import FakeClock
 from commune_secretary.config import ConfigError, Settings
 from commune_secretary.domain import MembershipState
+from commune_secretary.publication_blocks import visible_text
 from commune_secretary.storage import Repo, connect
 from commune_secretary.yougile.config import YouGileConfig
 from commune_secretary.yougile.models import MeetingPage, Task
@@ -352,8 +353,13 @@ async def test_t08_deadline_and_frozen_summary(tmp_path):
     await p.tick(msk(2026, 12, 22, 21, 31))
     assert p._cycle_row()["summary_snapshot"] == snap
     # сводка опубликована один раз в штатный чат/топик
-    summ = [c for c in api.calls if c.method == "sendMessage" and c.payload.get("chat_id") == CHAT]
+    summ = [c for c in api.calls if c.method == "sendRichMessage" and c.payload.get("chat_id") == CHAT]
     assert len(summ) == 1 and summ[0].payload.get("message_thread_id") == THREAD
+    from commune_secretary.publication_blocks import visible_text
+    from commune_secretary.publication_delivery import valid_message
+
+    assert valid_message(summ[0].payload["rich_message"])
+    assert "Задача T-1" in visible_text(summ[0].payload["rich_message"])
 
 
 # T09: различия prepared/not_delivered/unknown/no_response/partial/full
@@ -383,7 +389,9 @@ async def test_t09_summary_status_distinguishes_delivery_and_response(tmp_path):
     await p.tick(msk(2026, 12, 22, 21, 30))
     summary = json.loads(p._cycle_row()["summary_snapshot"])
     rs = summary["counters"]["rows_by_status"]
-    assert rs["partially_answered"] == 1
+    # «В работе» — полноценный ответ на опрос, как и все четыре статуса.
+    assert rs["answered"] == 1
+    assert rs["partially_answered"] == 0
     assert rs["not_delivered"] == 1
     assert rs["delivery_unknown"] == 1
     assert summary["counters"]["tasks"] == 3
@@ -517,13 +525,19 @@ async def test_t14_no_page_no_false_protocol(tmp_path):
     assert not [c for c in api2.calls if c.method == "sendRichMessage"]
 
 
-# T18: Rich 400 -> честный отказ, без txt-подмены; timeout -> unknown без повтора
+# T18: Rich 400 -> сохранённый старый Rich-renderer как fallback (без txt-дубля);
+# timeout -> unknown без повтора
 @pytest.mark.asyncio
 async def test_t18_rich_rejected_and_unknown_no_fallback(tmp_path):
     p, repo, api, *_ = make_pilot(tmp_path)
     api.fail("sendRichMessage", TelegramError(400, "rich not supported"))
     await p.tick(msk(2026, 12, 23, 6, 0))
-    assert p._cycle_row()["protocol_state"] == "rich_rejected"
+    # Новый компактный формат отвергнут 400: безопасно используется
+    # сохранённый предыдущий Rich-рендерер, текстового дубля нет.
+    assert p._cycle_row()["protocol_state"] == "delivered"
+    rich = [c for c in api.calls if c.method == "sendRichMessage"]
+    assert len(rich) == 1
+    assert "СОБРАНИЕ КОММУНЫ" in visible_text(rich[0].payload["rich_message"])
     assert not [c for c in api.calls if c.method == "sendMessage"]
     p2, repo2, api2, *_ = make_pilot(tmp_path / "unknown")
     api2.fail("sendRichMessage", TelegramError(0, "timeout"))
@@ -619,9 +633,13 @@ async def test_t22_full_replay_with_restarts(tmp_path):
     p = YougilePilot(repo, api, s, clock, source_factory=lambda: src, config=YouGileConfig())
     await p.tick(msk(2026, 12, 23, 6, 0))
     assert p._cycle_row()["protocol_state"] == "delivered"
-    assert len([c for c in api.calls if c.method == "sendRichMessage"]) == 1
-    sends = [c for c in api.calls if c.method in ("sendMessage", "sendRichMessage")]
-    assert len(sends) == 5  # 2 опроса + 1 напоминание + 1 сводка + 1 протокол
+    rich = [c for c in api.calls if c.method == "sendRichMessage"]
+    assert len(rich) == 2  # 1 сводка + 1 протокол
+    plain = [c for c in api.calls if c.method == "sendMessage"]
+    assert len(plain) == 3  # 2 опроса + 1 напоминание
+    assert action_key("protocol", PILOT_DATE, f"{CHAT}:{THREAD}") in {
+        r["action_key"] for r in repo.conn.execute("SELECT action_key FROM yougile_delivery WHERE kind='protocol'")
+    }
 
 
 def test_cycle_bounds_and_key_stability():

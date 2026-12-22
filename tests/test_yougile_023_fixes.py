@@ -242,6 +242,10 @@ async def test_023_whois_wrong_self_alias_revoked_answers_and_history_kept(tmp_p
     assert not [a for a in r62["assignments"] if a.get("delivery_eligible")]
     assert all(a.get("tg_user_id") != 5102 for a in r62["assignments"])
     assert [a["tg_user_id"] for a in r141["assignments"] if a.get("delivery_eligible")] == [5102]
+    # 0.2.4: отозванная привязка не стирает исходное имя из будущей версии плана.
+    r62_names = [p for p in r62.get("assignees", []) if p.get("raw_name")]
+    assert r62_names and all(p.get("member_tg_id") is None for p in r62_names)
+    assert any(p.get("raw_name") for p in r62_names)
     copied = repo.conn.execute(
         "SELECT task_uuid,status FROM yougile_answers WHERE cycle_date=? AND plan_version=?"
         " AND tg_user_id=5102 ORDER BY task_uuid",

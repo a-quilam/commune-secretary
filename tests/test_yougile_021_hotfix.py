@@ -430,3 +430,35 @@ async def test_021_reconcile_new_recipient_fallback_and_rollback(tmp_path):
     plan, err = p._read_frozen_plan(p._cycle_row())
     assert plan is not None and err is None, err
     assert plan["plan_version"] == 1
+
+
+@pytest.mark.asyncio
+async def test_021_transient_edit_failure_keeps_answer_without_blind_replacement(tmp_path):
+    from tests.fake_env import TelegramError
+
+    p, repo, api, *_ = make_pilot(tmp_path)
+    await p.tick(NOON)
+    tag = p._cycle_tag()
+    mid = _poll(p)["message_id"]
+    real_edit = api.edit_message_text
+
+    async def timeout_edit(tid, *a, **kw):
+        raise TelegramError(0, "timed out")
+
+    api.edit_message_text = timeout_edit
+    try:
+        await p.handle_callback(
+            "s1", U1, U1, mid, f"yg:s:{tag}:0:1:d", NOON, update_id=101
+        )
+    finally:
+        api.edit_message_text = real_edit
+    assert repo.conn.execute("SELECT status FROM yougile_answers WHERE tg_user_id=?", (U1,)).fetchone()["status"] == "done"
+    assert len(api.messages(U1, "sendMessage")) == 1  # слепого дубля экрана нет
+    poll = _poll(p)
+    assert poll["active_message_id"] in (None, mid)
+    assert poll["refresh_pending"] == 1
+    # следующий тик доставляет актуальный экран в тот же message_id
+    await p.tick(msk(2026, 12, 22, 12, 1))
+    assert len(api.messages(U1, "editMessageText")) >= 1
+    assert len(api.messages(U1, "sendMessage")) == 1
+    assert _poll(p)["refresh_pending"] == 0

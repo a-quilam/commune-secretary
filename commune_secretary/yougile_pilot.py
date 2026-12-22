@@ -1895,6 +1895,17 @@ class YougilePilot:
                 await self.api.edit_message_text(
                     tg_id, int(message_id), screen.text, screen.reply_markup, **kwargs
                 )
+                self.repo.conn.execute(
+                    "UPDATE yougile_polls SET refresh_pending=0"
+                    " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                    (self.cycle_date_str(), int(tg_id), int(version)),
+                )
+                self.repo.conn.execute(
+                    "UPDATE yougile_ui_screens SET refresh_pending=0"
+                    " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                    (self.cycle_date_str(), int(tg_id), int(version)),
+                )
+                self.repo.conn.commit()
                 return int(message_id)
             except Exception as exc:  # noqa: BLE001
                 if "not modified" in str(exc).lower():
@@ -1938,6 +1949,17 @@ class YougilePilot:
                 message_id=new_id,
                 now=now,
             )
+            self.repo.conn.execute(
+                "UPDATE yougile_polls SET refresh_pending=0"
+                " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                (self.cycle_date_str(), int(tg_id), int(version)),
+            )
+            self.repo.conn.execute(
+                "UPDATE yougile_ui_screens SET refresh_pending=0"
+                " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                (self.cycle_date_str(), int(tg_id), int(version)),
+            )
+            self.repo.conn.commit()
             self.repo.log(
                 "yougile_ui_replaced",
                 f"cycle={self.cycle_date_str()} user={tg_id} version={version} msg={new_id}",
@@ -2577,6 +2599,17 @@ class YougilePilot:
                 comment_focus=cur.get("comment_focus"),
                 message_id=new_mid, now=now,
             )
+            self.repo.conn.execute(
+                "UPDATE yougile_polls SET refresh_pending=0"
+                " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                (self.cycle_date_str(), int(user_id), int(ver)),
+            )
+            self.repo.conn.execute(
+                "UPDATE yougile_ui_screens SET refresh_pending=0"
+                " WHERE cycle_date=? AND tg_user_id=? AND version=?",
+                (self.cycle_date_str(), int(user_id), int(ver)),
+            )
+            self.repo.conn.commit()
             self.repo.log(
                 "yougile_ui_replaced",
                 f"cycle={self.cycle_date_str()} user={user_id} version={ver} msg={new_mid}",

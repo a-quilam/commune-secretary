@@ -36,7 +36,7 @@ def title_link(title, url, public_id=None, *, strong=True):
     uuid_re = re.compile(
         r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     )
-    tech_re = re.compile(r"^(?:tg|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
+    tech_re = re.compile(r"^(?:tg|telegram|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
 
     def clean(value):
         s = str(value or "").strip()

@@ -4225,6 +4225,13 @@ class YougilePilot:
         ).fetchall():
             if str(r["status"] or "").strip() or str(r["comment"] or "").strip():
                 answered_pairs.add((int(r["tg_user_id"]), str(r["task_uuid"])))
+        for r in self.repo.conn.execute(
+            "SELECT tg_user_id, task_uuid, comment FROM yougile_task_comments"
+            " WHERE cycle_date=? AND plan_version=?",
+            (self.cycle_date_str(), ver),
+        ).fetchall():
+            if str(r["comment"] or "").strip():
+                answered_pairs.add((int(r["tg_user_id"]), str(r["task_uuid"])))
         delivered_pairs: set[tuple[int, str]] = set()
         active_poll: dict[int, str] = {}
         for r in polls:
@@ -4262,9 +4269,21 @@ class YougilePilot:
                     out[(tid, uuid)] = "delivered"
                     continue
                 # The updated screen may have been delivered later through
-                # the UI even after survey_update failed; a recorded answer
-                # for this pair on a delivered poll surface is that proof.
-                if (tid, uuid) in answered_pairs and active_poll.get(tid) == "delivered":
+                # the UI even after survey_update got a definitive 403; a
+                # recorded status/comment for this pair is that proof.  Never
+                # override an ambiguous 5xx/timeout with an inherited old
+                # poll flag: recorded answers there remain caveated facts.
+                upd_early = update_states.get((tid, ver))
+                surface_proof = (
+                    upd_early
+                    if upd_early is not None
+                    else survey_states.get((tid, ver), active_poll.get(tid))
+                )
+                if (
+                    (tid, uuid) in answered_pairs
+                    and active_poll.get(tid) == "delivered"
+                    and surface_proof in ("not_delivered", "failed")
+                ):
                     out[(tid, uuid)] = "delivered"
                     continue
                 upd = update_states.get((tid, ver))

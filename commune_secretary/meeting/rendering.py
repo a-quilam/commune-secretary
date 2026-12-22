@@ -94,7 +94,7 @@ UNAVAILABLE_CARD_LABEL = "Карточка недоступна (идентиф�
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-_TECH_LABEL_RE = re.compile(r"^(?:tg|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
+_TECH_LABEL_RE = re.compile(r"^(?:tg|telegram|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
 
 
 def _public_label(value) -> str:
@@ -122,20 +122,19 @@ def _safe_card_url(card, pid: str) -> str | None:
 
     try:
         u = urlsplit(str(card.url))
+        ok = bool(
+            u.scheme == "https"
+            and u.hostname in {"yougile.com", "ru.yougile.com", "rf.yougile.com"}
+            and not u.username
+            and not u.password
+            and u.port is None
+            and not u.query
+            and re.fullmatch(r"/team/[A-Za-z0-9_-]+/?", u.path)
+            and u.fragment == pid
+        )
     except (TypeError, ValueError):
         return None
-    if (
-        u.scheme == "https"
-        and u.hostname in {"yougile.com", "ru.yougile.com", "rf.yougile.com"}
-        and not u.username
-        and not u.password
-        and u.port is None
-        and not u.query
-        and re.fullmatch(r"/team/[A-Za-z0-9_-]+/?", u.path)
-        and u.fragment == pid
-    ):
-        return str(card.url)
-    return None
+    return str(card.url) if ok else None
 
 
 def _link_or_id(card) -> str:

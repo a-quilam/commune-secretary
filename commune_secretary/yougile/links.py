@@ -23,7 +23,7 @@ PUBLIC_ID_RE = re.compile(r"(?=.*[A-Z])[A-Z0-9][A-Z0-9_-]*-[0-9]+")
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-_TECH_PID_RE = re.compile(r"^(?:tg|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
+_TECH_PID_RE = re.compile(r"^(?:tg|telegram|tg_user|user|uid|id)\s*:\s*\d+$", re.I)
 
 
 def valid_public_id(value: str | None) -> bool:

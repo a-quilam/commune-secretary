@@ -1428,3 +1428,134 @@ def test_024_review4_fallback_sectioned_uncertain_warns_once():
     assert text.count("Спорная") == 1
     assert text.count("Запись в карточке (датировка не подтверждена)") == 1
     assert "Не удалось подтвердить принадлежность" in text
+
+
+@pytest.mark.asyncio
+async def test_024_review5_unknown_update_not_overridden_by_answer(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    u = 5103
+    item1 = {"task_uuid": "t1", "public_id": "T-1", "title": "T1"}
+    item2 = {"task_uuid": "t2", "public_id": "T-2", "title": "T2"}
+    with repo.tx() as c:
+        for version, items in ((1, [item1]), (2, [item1, item2])):
+            c.execute(
+                "INSERT INTO yougile_polls(cycle_date,tg_user_id,version,items_json,state,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (p.cycle_date_str(), u, version, json.dumps(items), "delivered", "x", "x"),
+            )
+        c.execute(
+            "INSERT INTO yougile_delivery(action_key,cycle_date,kind,tg_user_id,state,created_at,updated_at)"
+            " VALUES(?,?, 'survey',?,'delivered','x','x')",
+            (f"yougile:{p.cycle_date_str()}:survey:{u}", p.cycle_date_str(), u),
+        )
+        c.execute(
+            "INSERT INTO yougile_delivery(action_key,cycle_date,kind,tg_user_id,state,created_at,updated_at)"
+            " VALUES(?,?, 'survey_update',?,'delivery_unknown','x','x')",
+            (f"yougile:{p.cycle_date_str()}:survey_update:{u}:v2", p.cycle_date_str(), u),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO yougile_answers(cycle_date,plan_version,tg_user_id,task_uuid,status,"
+            "comment,answered_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (p.cycle_date_str(), 2, u, "t2", "done", None, "x", "x"),
+        )
+    plan = {
+        "ready_recipients": [{"tg_user_id": u, "items": [{"task_uuid": "t1"}, {"task_uuid": "t2"}]}]
+    }
+    states = p._pair_delivery_states(2, plan)
+    assert states[(u, "t1")] == "delivered"
+    assert states[(u, "t2")] == "delivery_unknown"
+
+
+@pytest.mark.asyncio
+async def test_024_review5_comment_after_403_proves_ui_delivery(tmp_path):
+    p, repo, api, *_ = make_pilot(tmp_path)
+    u = 5103
+    item1 = {"task_uuid": "t1", "public_id": "T-1", "title": "T1"}
+    item2 = {"task_uuid": "t2", "public_id": "T-2", "title": "T2"}
+    with repo.tx() as c:
+        for version, items in ((1, [item1]), (2, [item1, item2])):
+            c.execute(
+                "INSERT INTO yougile_polls(cycle_date,tg_user_id,version,items_json,state,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (p.cycle_date_str(), u, version, json.dumps(items), "delivered", "x", "x"),
+            )
+        c.execute(
+            "INSERT INTO yougile_delivery(action_key,cycle_date,kind,tg_user_id,state,created_at,updated_at)"
+            " VALUES(?,?, 'survey',?,'delivered','x','x')",
+            (f"yougile:{p.cycle_date_str()}:survey:{u}", p.cycle_date_str(), u),
+        )
+        c.execute(
+            "INSERT INTO yougile_delivery(action_key,cycle_date,kind,tg_user_id,state,created_at,updated_at)"
+            " VALUES(?,?, 'survey_update',?,'not_delivered','x','x')",
+            (f"yougile:{p.cycle_date_str()}:survey_update:{u}:v2", p.cycle_date_str(), u),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO yougile_task_comments(cycle_date,plan_version,task_uuid,tg_user_id,"
+            "comment,updated_at) VALUES(?,?,?,?,?,?)",
+            (p.cycle_date_str(), 2, "t2", u, "Только комментарий", "x"),
+        )
+    plan = {
+        "ready_recipients": [{"tg_user_id": u, "items": [{"task_uuid": "t1"}, {"task_uuid": "t2"}]}]
+    }
+    states = p._pair_delivery_states(2, plan)
+    assert states[(u, "t2")] == "delivered"
+
+
+def test_024_review5_malformed_url_port_no_crash():
+    from commune_secretary.meeting.models import (
+        MeetingHeader,
+        MeetingModel,
+        Membership,
+        ProtocolDoc,
+        Question,
+        QuestionOrigin,
+        Section,
+        TaskCard,
+        TimeBoundaries,
+    )
+    from commune_secretary.meeting.rendering import (
+        build_rich_message,
+        render_markdown,
+        render_strict_text,
+    )
+
+    m = MeetingModel(
+        page_uuid="p",
+        meeting_date="2026-12-22",
+        header=MeetingHeader(meeting_date="2026-12-22"),
+        duties=[],
+        questions=[
+            Question(
+                card=TaskCard(
+                    task_uuid="a",
+                    public_id="RNDM-100",
+                    title="Карточка",
+                    url="https://yougile.com:bad/team/demo/#RNDM-100",
+                ),
+                section=Section.NEW_QUESTIONS,
+                origin=QuestionOrigin.NEW,
+                membership=Membership.CONFIRMED,
+            )
+        ],
+        boundaries=TimeBoundaries(meeting_date="2026-12-22"),
+    )
+    doc = ProtocolDoc(meeting=m, generated_from_version="test")
+    assert "Ссылка не подтверждена" in render_strict_text(doc)
+    assert "yougile.com:bad" not in render_markdown(doc)
+    assert "yougile.com:bad" not in str(build_rich_message(doc).rich_message)
+
+
+def test_024_review5_telegram_prefix_title_sanitized():
+    from types import SimpleNamespace
+
+    from commune_secretary.meeting.rendering import _card_label, _link_or_id
+    from commune_secretary.publication_blocks import title_link
+
+    card = SimpleNamespace(
+        title="telegram:123456789",
+        public_id="RNDM-100",
+        url="https://ru.yougile.com/team/demo/#RNDM-100",
+    )
+    assert _card_label(card) == "RNDM-100"
+    assert "telegram:123456789" not in _link_or_id(card)
+    assert "telegram:123456789" not in str(title_link(card.title, card.url, card.public_id))

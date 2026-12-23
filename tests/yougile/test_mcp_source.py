@@ -1038,7 +1038,15 @@ def test_y2_get_task_history_exact_arguments():
     s = _src(t)
     s.initialize()
     s.get_task_history("u1")
-    assert _tool_calls(t, "get_task_history") == [{"id": "u1", "cursor": None}]
+    calls = _tool_calls(t, "get_task_history")
+    assert len(calls) == 1
+    a = calls[0]
+    assert set(a) == {"id", "start", "end", "cursor"}
+    assert a["id"] == "u1"
+    assert a["start"] == "2019-01-01T00:00:00+03:00"
+    assert isinstance(a["end"], str) and a["end"]
+    assert datetime.fromisoformat(a["end"]).tzinfo is not None
+    assert a["cursor"] is None
 
 
 def test_y2_get_event_history_arguments_no_board_filter():
@@ -1055,7 +1063,8 @@ def test_y2_get_event_history_arguments_no_board_filter():
     assert set(a) == {"start", "end", "filters", "cursor"}
     assert a["start"] == "2026-12-01T12:00:00+03:00"  # ISO-строка с зоной
     assert a["end"] == "2026-12-15T00:00:00+03:00"
-    assert a["filters"] is None
+    # Мандат 0.2.5: фильтр по доске через filters.located.
+    assert a["filters"] == {"action": None, "createdBy": None, "located": ["board-x"]}
     assert a["cursor"] is None
     for forbidden in ("boardId", "since", "until"):
         assert forbidden not in a
@@ -1068,7 +1077,9 @@ def test_y2_get_event_history_defaults():
     s.get_board_events("board-x")
     a = _tool_calls(t, "get_event_history")[0]
     assert a["start"] == "2019-01-01T00:00:00+03:00"  # подтверждено probe18
-    assert a["end"] is None  # end: None допустим
+    # Мандат 0.2.5: end всегда явно ограничен (не None).
+    assert isinstance(a["end"], str) and a["end"]
+    assert datetime.fromisoformat(a["end"]).tzinfo is not None
 
 
 def test_y2_search_tasks_board_argument():

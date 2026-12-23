@@ -205,7 +205,6 @@ class Classifier:
         carried_before = bool(
             prior_moves_transfer
             or col_before == COL_TRANSFER
-            or any(m.previous_column_id == COL_TRANSFER for m in moves)
         )
         # Размещение в повестке («Новые вопросы»/«Перенос») до собрания — не
         # содержательное действие: поручением вопрос ещё не был.
@@ -217,12 +216,12 @@ class Classifier:
             and start is not None
             and ev.timestamp < start
             and (
-                ev.event_type
-                in (
+                # подготовительная правка назначения/описания в день
+                # собрания (автор, название, запись) — факт обновления,
+                # а не доказательство старого поручения
+                ev.event_type in (
                     EventType.TASK_COMPLETED,
                     EventType.TASK_UNCOMPLETED,
-                    EventType.TASK_ASSIGNEES_CHANGED,
-                    EventType.TASK_DESCRIPTION_CHANGED,
                 )
                 or (
                     ev.event_type is EventType.TASK_MOVED
@@ -244,7 +243,9 @@ class Classifier:
             # содержательной предыстории (False — ТЗ §18.5 п.3: «полная
             # доступная история не показывает…»); при неполной истории
             # отсутствие не доказано (None)
-            prior_disposition = False if self.recon.inp.coverage_complete else None
+            prior_disposition = (
+                False if self.recon.coverage_complete_for(card.task_uuid) else None
+            )
         elif disposition_events:
             prior_disposition = True
         else:
@@ -325,11 +326,20 @@ class Classifier:
             return
 
         if deleted_during and not created_during:
-            cc.membership = Membership.UNCERTAIN
-            cc.membership_reasons.append(
-                "TASK_DELETED_IN_WINDOW: deleted during meeting; discussion not provable"
-            )
-            cc.diagnostics.append("TASK_DELETED")
+            if substantive or (cc.card.description or "").strip():
+                cc.membership = Membership.UNCERTAIN
+                cc.membership_reasons.append(
+                    "TASK_DELETED_IN_WINDOW: deleted during meeting; discussion not provable"
+                )
+                cc.diagnostics.append("TASK_DELETED")
+            else:
+                # окончательно удалённая без содержательной записи не
+                # засоряет документ; ID сохраняется в реестре исключений
+                cc.membership = Membership.EXCLUDED
+                cc.membership_reasons.append(
+                    "TASK_DELETED: deleted during meeting without substantive record"
+                )
+                cc.diagnostics.append("TASK_DELETED")
             return
 
         if substantive:
@@ -380,19 +390,50 @@ class Classifier:
         """Состояние задачи по событиям окна (ТЗ Q2 §4.1); решение ≠ состояние."""
         start = self.recon.interval_start
         during = sorted(timeline.all_events_during, key=BoardEvent.sort_key)
-        for ev in reversed(during):
-            if ev.event_type is EventType.TASK_COMPLETED:
-                return Disposition.COMPLETED, "task marked completed in window", ev
+        # Выполненность (execution) и колонка (column) — разные оси:
+        # колонка «Обсуждено» не означает «Готово», а правка текста/комментарий
+        # не доказывает обсуждение или результат.
+        col_state: Disposition | None = None
+        col_event: BoardEvent | None = None
+        exec_done: bool | None = None
+        exec_event: BoardEvent | None = None
+        content_event: BoardEvent | None = None
+        for ev in during:
             if ev.event_type is EventType.TASK_MOVED and ev.new_column_id in _MOVE_DISPOSITION:
-                d = _MOVE_DISPOSITION[ev.new_column_id]
-                return d, f"moved to column state {d.value} in window", ev
-            if ev.event_type in (
+                col_state = _MOVE_DISPOSITION[ev.new_column_id]
+                col_event = ev
+            elif ev.event_type is EventType.TASK_COMPLETED:
+                # архивирование (TASK_ARCHIVED) сюда не относится
+                exec_done = True
+                exec_event = ev
+            elif ev.event_type is EventType.TASK_UNCOMPLETED:
+                exec_done = False
+                exec_event = ev
+            elif ev.event_type in (
                 EventType.TASK_DESCRIPTION_CHANGED,
                 EventType.TASK_COMMENT_ADDED,
             ):
-                return Disposition.DISCUSSED, "content activity in window", ev
-            if ev.event_type is EventType.TASK_UNCOMPLETED:
-                return Disposition.IN_PROGRESS, "reopened in window", ev
+                content_event = ev
+        if col_state is Disposition.DISCUSSED:
+            # колонка «Обсуждено» приоритетнее флага выполненности
+            return Disposition.DISCUSSED, "moved to column state discussed in window", col_event
+        if exec_done:
+            return Disposition.COMPLETED, "task marked completed in window", exec_event
+        if col_state is not None:
+            return (
+                col_state,
+                f"moved to column state {col_state.value} in window",
+                col_event,
+            )
+        if exec_done is False:
+            return Disposition.IN_PROGRESS, "reopened in window", exec_event
+        if content_event is not None:
+            # факт обновления записи/комментария без результата
+            return (
+                Disposition.UNCHANGED,
+                "content activity in window; outcome not changed",
+                None,
+            )
         if created_during:
             return Disposition.UNKNOWN, "created in window; outcome not recorded", None
         if start is not None and card.created_at is not None and card.created_at < start:
@@ -413,9 +454,25 @@ class Classifier:
             ev.event_type is EventType.TASK_CREATED and self.recon._during_meeting(ev.timestamp)
             for ev in timeline.all_events_during
         )
-        deleted_during = any(
-            ev.event_type is EventType.TASK_DELETED and self.recon._during_meeting(ev.timestamp)
-            for ev in timeline.all_events_during
+        # удаление/restore по порядку: поздний restore снимает deleted
+        lifecycle = [
+            ev
+            for ev in list(timeline.all_events_during) + list(histories.get(card.task_uuid, []))
+            if ev.timestamp is not None
+            and ev.event_type in (EventType.TASK_DELETED, EventType.TASK_RESTORED)
+            and (
+                self.recon.inp.collection_boundary is None
+                or ev.timestamp <= self.recon.inp.collection_boundary
+            )
+        ]
+        lifecycle = sorted(
+            lifecycle,
+            key=lambda e: (e.timestamp, 1 if e.event_type is EventType.TASK_RESTORED else 0),
+        )
+        deleted_during = bool(
+            lifecycle
+            and lifecycle[-1].event_type is EventType.TASK_DELETED
+            and any(self.recon._during_meeting(ev.timestamp) for ev in lifecycle)
         )
         moves = timeline.moves_during_meeting
         moved_to_transfer = any(m.new_column_id == COL_TRANSFER for m in moves)
@@ -478,7 +535,16 @@ class Classifier:
         )
         if cc.membership.value == "excluded":
             cc.section = None
-        cc.change_registered = bool(substantive) or created_during
+        rename_events = [
+            ev
+            for ev in timeline.all_events_during
+            if ev.event_type is EventType.TASK_RENAMED
+        ]
+        cc.change_registered = bool(substantive) or created_during or bool(rename_events)
+        if rename_events and not substantive and not created_during:
+            cc.diagnostics.append(
+                "TASK_RENAMED_REGISTERED: title change recorded; discussion not proven"
+            )
         cc.discussion_unknown = True  # факт обсуждения событиями не доказывается
 
         # --- состояние задачи (Q2 §4.1, независимая ось) ---
@@ -501,8 +567,20 @@ class Classifier:
         # противоречие колонка/выполненность сохраняется с диагностикой (ТЗ §8.5):
         # конфликт — только если «выполнена», но при этом в АКТИВНОЙ колонке
         ACTIVE_COLUMNS = {COL_IN_WORK, COL_WAITING, COL_FREE_TASKS, COL_NEW_QUESTIONS}
-        if card.completed is True and timeline.column_at_end in ACTIVE_COLUMNS:
-            cc.diagnostics.append("TASK_STATE_CONFLICT: completed flag with active column state")
+        col_end = timeline.column_at_end or card.column_id
+        if card.completed is True and col_end in ACTIVE_COLUMNS:
+            cc.diagnostics.append(
+                "TASK_STATE_CONFLICT: completed flag=true with active column state="
+                f"{col_end}"
+            )
+        if card.completed is True and col_end == COL_DISCUSSED:
+            cc.diagnostics.append(
+                "TASK_STATE_CONFLICT: completed flag=true with column state="
+                f"{COL_DISCUSSED} (Обсуждено ≠ Готово)"
+            )
+            cc.classification_reasons.append(
+                "completed flag and column 'Обсуждено' conflict; both recorded"
+            )
 
         # недоступное содержимое — явный пропуск (Q2 §4.4)
         if not card.exists_now and card.description is None:

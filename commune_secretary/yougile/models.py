@@ -73,6 +73,13 @@ class BoardEvent:
     event_key: str | None = None  # стабильный ключ дедупликации (event_dedupe_key)
     # диагностический код разбора времени (Q1 §A): EVENT_TIME_CONFLICT и др.
     diagnostic_code: str | None = None
+    # Мандат 0.2.5: для changeType=message changedObjectId = 'taskUUID:ts';
+    # ID сообщения и timestamp сообщения хранятся отдельно от UUID карточки.
+    message_id: str | None = None
+    message_timestamp_ms: int | None = None
+    # UUID стикера для changeType=text/string (стикер автора не меняет
+    # ответственного: event_type остаётся TASK_STICKER_CHANGED).
+    sticker_uuid: str | None = None
 
     def sort_key(self) -> tuple:
         """Стабильная сортировка: время фиксации, затем event_id, затем тип.
@@ -154,3 +161,48 @@ class StickerDefinition:
     uuid: str
     title: str
     values: tuple[str, ...] = ()
+
+
+@dataclass
+class CardCoverage:
+    """Per-card/per-field покрытие источника (мандат 0.2.5).
+
+    Заменяет глобальный coverage_complete: каждая карточка доказывает
+    полноту собственных полей. errors — стабильные коды (не тексты исключений):
+    card_unavailable, card_response_invalid, card_scope_mismatch, card_id_mismatch,
+    description_unavailable, chat_unavailable, chat_pagination_incomplete,
+    chat_total_invalid, chat_total_mismatch, chat_messages_invalid,
+    chat_messages_missing, chat_cursor_repeated, chat_page_repeated,
+    message_duplicate_conflict, history_unavailable, history_pagination_incomplete,
+    history_empty_response, interval_not_requested, event_time_unverified,
+    event_outside_interval.
+    """
+
+    card_uuid: str = ""
+    card_fetched: bool = False
+    history_fetched: bool = False
+    interval_covered: bool = False
+    description_available: bool = False
+    chat_available: bool = False
+    header_version_available: bool = False
+    errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CardData:
+    """Результат чтения одной карточки с per-field покрытием (мандат 0.2.5).
+
+    messages — сырые сообщения get_task_data в хронологическом порядке
+    (старшие→новые), без дублей; events — нормализованные события истории;
+    raw_card_pages/raw_history_pages/raw_events — сырые ответы и события ДО
+    нормализации (сохраняются отдельно и не перезаписываются).
+    """
+
+    card_uuid: str
+    task: Task | None = None
+    messages: list[dict] = field(default_factory=list)
+    events: list[BoardEvent] = field(default_factory=list)
+    coverage: CardCoverage = field(default_factory=lambda: CardCoverage())
+    raw_card_pages: list[dict] = field(default_factory=list)
+    raw_history_pages: list[dict] = field(default_factory=list)
+    raw_events: list[dict] = field(default_factory=list)

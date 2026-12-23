@@ -19,11 +19,12 @@ from commune_secretary.yougile.config import (
     COL_WAITING,
     YouGileConfig,
 )
-from commune_secretary.yougile.models import BoardEvent, EventType, Task
+from commune_secretary.yougile.models import BoardEvent, CardCoverage, EventType, Task
 from commune_secretary.yougile.source import event_dedupe_key
 
-from .decisions import DATE_LINE_RE, EXPLICIT_DECISION_RE, _resolve_year
+from .decisions import DATE_LINE_RE, EXPLICIT_DECISION_RE, _has_decision_marker, _resolve_year
 from .models import TaskCard, Timeline
+from .readable import html_to_readable
 from .timeline import rewind_field
 
 # Кандидатские колонки перед собранием (ТЗ §17.1 п.1; ТЗ §18.1)
@@ -56,6 +57,9 @@ class ReconstructionInput:
     agenda_at_start_complete: bool | None = None
     captured_at: datetime | None = None  # момент получения снимка
     coverage_complete: bool = True  # страницы/истории получены полностью
+    # Per-card покрытие из контракта YouGile: неполнота конкретной карточки
+    # не делает неполными остальные и не заменяется глобальным флагом.
+    card_coverage: dict[str, CardCoverage] = field(default_factory=dict)
 
 
 class Reconstruction:
@@ -103,6 +107,42 @@ class Reconstruction:
             return False
         return not (self.inp.collection_boundary is None or ts > self.inp.collection_boundary)
 
+    # ==== Per-card coverage (контракт CardCoverage) ====
+
+    def coverage_for(self, task_uuid: str) -> CardCoverage | None:
+        return self.inp.card_coverage.get(task_uuid)
+
+    def coverage_errors(self, task_uuid: str) -> list[str]:
+        cov = self.coverage_for(task_uuid)
+        return list(cov.errors) if cov is not None else []
+
+    def coverage_complete_for(self, task_uuid: str) -> bool:
+        """Полнота истории конкретной карточки.
+
+        Если per-card карта передана — используется только она (глобальный
+        coverage_complete для этой карточки не применяется). Карточка без
+        записи в карте при наличии per-card данных считается непокрытой:
+        пустой ответ не выдаётся за успешную полную выборку.
+        """
+        if self.inp.card_coverage:
+            cov = self.coverage_for(task_uuid)
+            if cov is None:
+                # карточка не попала в per-card карту: не обвиняем её из-за
+                # ошибки другой карточки, используем общий флаг сбора
+                return self.inp.coverage_complete
+            if not cov.card_fetched or not cov.history_fetched or not cov.interval_covered:
+                return False
+            return not cov.errors
+        return self.inp.coverage_complete
+
+    def card_source_unavailable(self, task_uuid: str, *reasons: str) -> bool:
+        cov = self.coverage_for(task_uuid)
+        if cov is None:
+            return False
+        if not cov.card_fetched:
+            return True
+        return any(err in cov.errors for err in reasons)
+
     # ==== История карточки ====
 
     def timeline_for(self, task_uuid: str) -> Timeline:
@@ -141,7 +181,7 @@ class Reconstruction:
                 history_all,
                 self.inp.start,
                 captured_at=captured_at,
-                coverage_complete=self.inp.coverage_complete,
+                coverage_complete=self.coverage_complete_for(task_uuid),
                 value_of=lambda e: e.new_column_id,
             )
             if hv.proven:
@@ -170,11 +210,13 @@ class Reconstruction:
             # неполнота истории — только когда источник неполный; при полном
             # покрытии пустая история есть доказанное отсутствие событий
             # (ТЗ §18.5 п.3), а не дефект источника
-            if not self.inp.coverage_complete:
+            if not self.coverage_complete_for(task_uuid):
                 tl.reconstruction_notes.append("TASK_HISTORY_INCOMPLETE: no events available")
             else:
                 tl.reconstruction_notes.append("TASK_HISTORY_EMPTY: no events in available history")
             tl.reconstruction_possible = False
+        for err in self.coverage_errors(task_uuid):
+            tl.reconstruction_notes.append(f"CARD_COVERAGE: {err}")
         return tl
 
     def _apply_move(self, col: str | None, ev: BoardEvent) -> str | None:
@@ -263,24 +305,31 @@ class Reconstruction:
         если предшествующих перемещений нет — обратное воспроизведение от
         первого известного последующего перемещения (ТЗ §16.4).
         """
-        prior = [
-            e
-            for e in full_history
-            if e.timestamp is not None and e.timestamp < start and e.new_column_id
-        ]
-        if prior:
-            # порядок при равных временах — по цепочке, не по входу
-            return self.resolve_same_ts(prior)[-1].new_column_id
-        # без предшествующих перемещений: обратное воспроизведение от первого
-        # последующего перемещения (previous_column_id = колонка до собрания)
-        later = [
-            e
-            for e in full_history
-            if e.timestamp is not None and e.timestamp >= start and e.previous_column_id
-        ]
-        if later:
-            return self.resolve_same_ts(later)[0].previous_column_id
-        return None
+        col, _reason = self._column_before_state(start, task_uuid, full_history)
+        return col
+
+    def _column_before_state(
+        self, start: datetime | None, task_uuid: str, full_history: list[BoardEvent]
+    ) -> tuple[str | None, str | None]:
+        if start is None:
+            return None, None
+        # rewind по настоящим move-переходам; если предшествующих move нет,
+        # при достаточном покрытии истории текущая колонка и есть состояние
+        # на начало (rewind_field вернёт её как доказанную).
+        current_col = (
+            self.inp.tasks[task_uuid].column_id if task_uuid in self.inp.tasks else None
+        )
+        hv = rewind_field(
+            current_col,
+            full_history,
+            start,
+            captured_at=self.inp.captured_at or self.inp.collection_boundary,
+            coverage_complete=self.coverage_complete_for(task_uuid),
+            value_of=lambda e: e.new_column_id,
+        )
+        if hv.proven and hv.reason != "OBJECT_NOT_EXISTING_AT_CUT":
+            return (hv.value if isinstance(hv.value, str) else None), hv.reason
+        return None, hv.reason
 
     # ==== Множество кандидатов (ТЗ §17.1) ====
 
@@ -297,9 +346,17 @@ class Reconstruction:
 
         # 1) карточки в релевантных колонках перед собранием (из историй)
         for uid, history in self.inp.task_histories.items():
-            col = self._column_before(self.inp.start, uid, history) if self.inp.start else None
+            col, col_reason = (
+                self._column_before_state(self.inp.start, uid, history)
+                if self.inp.start
+                else (None, None)
+            )
             if col in CANDIDATE_COLUMNS_BEFORE:
                 add(uid, "was_in_candidate_column_before_meeting")
+            elif col_reason in ("HISTORY_CHAIN_CONFLICT", "HISTORY_COVERAGE_UNKNOWN"):
+                # неопределённость не выкидывает карточку: она попадёт в блок
+                # «Не удалось отнести к разделу», а не исчезнет из документа
+                add(uid, "history_state_uncertain_before_meeting")
 
         # 2) действующие задачи предыдущих собраний — покрыты п.1 через истории
         #    (истории запрошены с предыдущего собрания; отдельного реестра нет)
@@ -338,6 +395,12 @@ class Reconstruction:
         for uid in self.inp.agenda_mentions:
             add(uid, "mentioned_in_meeting_materials")
 
+        # 9b) карточки с per-card ошибками покрытия всё равно попадают в
+        # диагностику/карточки, но не блокируют остальные (контракт Coverage)
+        for uid, cov in self.inp.card_coverage.items():
+            if cov.errors or not cov.card_fetched or not cov.history_fetched:
+                add(uid, "card_coverage_issue")
+
         # 9) карточки в повестке/активных колонках на момент сбора (Q2 §4.2):
         # «Новые вопросы», «Перенос», открытые старые поручения — кандидаты
         # на проверку, не автоматически обсуждённые
@@ -373,7 +436,7 @@ class Reconstruction:
             desc = t.description or ""
             if not desc.strip():
                 continue
-            if EXPLICIT_DECISION_RE.search(desc):
+            if EXPLICIT_DECISION_RE.search(desc) or _has_decision_marker(desc):
                 add(uid, "explicit_decision_record_in_description")
                 continue
             if self._desc_dates_this_meeting(desc):
@@ -387,7 +450,9 @@ class Reconstruction:
             return False
         y, m, d = (int(x) for x in self.inp.meeting_date.split("-"))
         meeting_day = date(y, m, d)
-        for line in desc.splitlines():
+        text = html_to_readable(desc) if "<" in desc else desc
+        end_day = self.inp.end.date() if self.inp.end is not None else None
+        for line in text.splitlines():
             m2 = DATE_LINE_RE.match(line.strip())
             if not m2:
                 continue
@@ -396,7 +461,21 @@ class Reconstruction:
             if not (1 <= day <= 31 and 1 <= month <= 12):
                 continue
             resolved = _resolve_year(day, month, year_raw, meeting_day)
-            if resolved is not None and date(resolved, month, day) == meeting_day:
+            if resolved is None:
+                continue
+            try:
+                rec_day = date(resolved, month, day)
+            except ValueError:
+                continue
+            if rec_day == meeting_day:
+                return True
+            # запись после полуночи до окончания собрания может относиться
+            # к собранию предыдущего дня
+            if (
+                end_day is not None
+                and end_day > meeting_day
+                and rec_day == end_day
+            ):
                 return True
         return False
 

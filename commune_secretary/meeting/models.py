@@ -179,10 +179,18 @@ class MeetingHeader:
     present: list[str] = field(default_factory=list)  # дословные имена
     late: list[str] = field(default_factory=list)
     absent: list[str] = field(default_factory=list)
-    start_time: str | None = None  # HH:MM как записано
+    start_time: str | None = None  # нормализованное время HH:MM/HH.MM (для вывода/границ)
     end_time: str | None = None
-    start_time_raw: str | None = None  # исходное непустое значение (для показа)
+    start_time_raw: str | None = None  # исходное непустое значение дословно (для показа)
     end_time_raw: str | None = None
+    # Текстовый хвост после времени («и ремонт») хранится дословно и не
+    # истолковывается (не утверждение, что ремонт окончен).
+    start_time_note: str | None = None
+    end_time_note: str | None = None
+    # Состояние поля времени: ok | note | ambiguous | impossible | missing |
+    # contradiction. Разные причины не сливаются в одну ошибку формата.
+    start_time_state: str = "missing"
+    end_time_state: str = "missing"
     present_field_present: bool = False
     late_field_present: bool = False  # различие: поле отсутствует / пустое
     absent_field_present: bool = False

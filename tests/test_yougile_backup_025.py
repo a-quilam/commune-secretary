@@ -174,6 +174,22 @@ class BackupTests(unittest.TestCase):
 
         self.assertEqual(get_page(f, D, P, K)["content"], "abcdef")
 
+    def test_page_single_chunk_no_cursor(self):
+        """Реальная форма сервера: {page, structuredContent} без nextCursor.
+
+        Живая проба 23.12.2026: kb_get_page не пагинируется, страница
+        приходит одним куском; только пагинированная интерпретация давала
+        invalid_response на всех 49 страницах.
+        """
+
+        def f(k, a):
+            assert k == "kb_get_page" and a["cursor"] is None
+            return {"page": doc(content="Целиком."), "structuredContent": {}}
+
+        got = get_page(f, D, P, K)
+        self.assertEqual(got["content"], "Целиком.")
+        self.assertEqual(got["id"], D)
+
     def test_page_change(self):
         def f(k, a):
             return {

@@ -389,7 +389,7 @@ def test_normalize_event_change_type_mapping():
 
 
 def test_normalize_event_foreign_entities_unknown_no_public_id():
-    for change_type in ("users", "add-user-to-project", "string"):
+    for change_type in ("users", "add-user-to-project"):
         ev = normalize_event(_real_event(changeType=change_type), "mcp")
         assert ev.event_type == EventType.UNKNOWN, change_type
         # чужое значение в task_public_id не присваивается
@@ -398,10 +398,11 @@ def test_normalize_event_foreign_entities_unknown_no_public_id():
         assert ev.task_uuid is None, change_type
 
 
-def test_normalize_event_text_not_description():
-    # text не классифицируется как описание/решение карточки без явного признака
-    ev = normalize_event(_real_event(changeType="text"), "mcp")
-    assert ev.event_type == EventType.UNKNOWN
+def test_normalize_event_text_and_string_are_stickers():
+    # Мандат 0.2.5: text/string — стикеры, а не описание/решение карточки.
+    for change_type in ("text", "string"):
+        ev = normalize_event(_real_event(changeType=change_type), "mcp")
+        assert ev.event_type == EventType.TASK_STICKER_CHANGED, change_type
     assert ev.task_uuid == "uuid-task"  # событие карточки: связка сохраняется
     assert ev.task_public_id == "RNDM-149"
 

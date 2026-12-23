@@ -69,3 +69,20 @@ def test_garbage_time_still_diagnosed_as_unparseable():
     start, conflicts = _header_start("Начало собрания: около десяти\n")
     assert start is None
     assert any("unparseable start" in c for c in conflicts)
+
+
+def test_dot_end_with_note_keeps_note_and_midnight_rollover():
+    """Точка-разделитель + примечание: 22.00 -> 02.35 и ремонт (следующий день)."""
+    text = "Начало собрания: 22.00\nКонец собрания: 02.35 и ремонт\n"
+    h, _ = parse_header(text)
+    assert h.start_time == "22.00"
+    assert h.end_time == "02.35"
+    assert h.end_time_raw == "02.35 и ремонт"
+    assert h.end_time_note == "и ремонт"
+    assert h.start_time_state == "ok"
+    assert h.end_time_state == "note"
+    assert h.conflicts == []
+    bounds = local_meeting_bounds(_dt.date(2026, 11, 24), h.start_time, h.end_time)
+    assert bounds.start == _dt.datetime(2026, 11, 24, 22, 0, tzinfo=bounds.start.tzinfo)
+    assert bounds.end == _dt.datetime(2026, 11, 25, 2, 35, tzinfo=bounds.end.tzinfo)
+    assert bounds.anomalies == []

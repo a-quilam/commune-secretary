@@ -11,6 +11,7 @@ import html as html_mod
 import re
 from datetime import datetime, time
 
+from ..protocol_core import annotated_clock
 from .models import MeetingHeader
 
 # Известные поля шапки (ТЗ §14): названия закреплены за РанДомом, матчим
@@ -36,6 +37,10 @@ PAGE_DATE_RE = re.compile(r"\s*Собрание\s+(\d{1,2})\.(\d{1,2})\.(\d{4})\
 # Локальное время шапки (ТЗ Q1 §D): «21:52», «22.00», «1:27»; разделитель
 # может быть точкой (как пишут люди), секунды не записываются.
 CLOCK_RE = re.compile(r"\s*(\d{1,2})[:.](\d{2})\s*")
+
+# Начальное время поля с допустимым хвостом-примечанием («02:35 и ремонт»):
+# тот же контракт, что у protocol_core.annotated_clock.
+_CLOCK_PREFIX_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})(?!\d)")
 
 
 def page_date(title: str | None) -> str | None:
@@ -72,6 +77,71 @@ def parse_clock(text: str | None) -> time | None:
         return time(int(m.group(1)), int(m.group(2)))
     except ValueError:
         return None
+
+
+def parse_time_field(value: str | None) -> tuple[time | None, str, str]:
+    """Разбор поля времени шапки: (time | None, примечание, состояние).
+
+    Единственное ведущее время HH:MM/HH.MM (включая 1:27 и точку) с
+    однозначным текстовым хвостом даёт время + дословное примечание
+    (состояние ok/note). Несколько разных часов -> ambiguous (не выбираем),
+    невозможное/нечитаемое время -> impossible, пустое поле -> missing.
+    Хвост-примечание не истолковывается и не превращается в конфликт.
+    """
+    cv = annotated_clock(value)
+    if cv.issue == "missing":
+        return None, "", "missing"
+    if cv.issue in {"unrecognized", "invalid"}:
+        return None, cv.note, "impossible"
+    if cv.issue == "ambiguous":
+        return None, cv.note, "ambiguous"
+    return cv.value, cv.note, ("note" if cv.note else "ok")
+
+
+def _clock_prefix(value: str) -> str:
+    """Выделенное ведущее время без хвоста-примечания (как записано)."""
+    m = _CLOCK_PREFIX_RE.match(value.strip())
+    return m.group(0).strip() if m else value.strip()
+
+
+def _apply_time_field(header: MeetingHeader, kind: str, value: str) -> None:
+    """Заполнить поля времени шапки, сохранив исходное значение дословно."""
+    raw = value.strip()
+    prefix = "start" if kind == "start" else "end"
+    time_attr = f"{prefix}_time"
+    raw_attr = f"{prefix}_time_raw"
+    note_attr = f"{prefix}_time_note"
+    state_attr = f"{prefix}_time_state"
+
+    if raw:
+        setattr(header, raw_attr, raw)
+    if not raw:
+        setattr(header, time_attr, None)
+        setattr(header, state_attr, "missing")
+        return
+
+    parsed, note, state = parse_time_field(raw)
+    setattr(header, state_attr, state)
+    if state in {"ok", "note"}:
+        # без примечания сохраняем прежний вид значения («22.00», «1:27»);
+        # с примечанием — только выделенное время
+        if not note and parse_clock(raw) is not None:
+            setattr(header, time_attr, raw)
+        else:
+            setattr(header, time_attr, _clock_prefix(raw))
+        if note:
+            setattr(header, note_attr, note)
+        return
+
+    setattr(header, time_attr, None)
+    if note:
+        setattr(header, note_attr, note)
+    if state == "impossible":
+        header.conflicts.append(
+            f"MEETING_HEADER_CONFLICT: unparseable {prefix} time {raw!r}"
+        )
+    elif state == "ambiguous":
+        header.conflicts.append(f"MEETING_HEADER_CONFLICT: ambiguous {prefix} time {raw!r}")
 
 
 # метка с двоеточием, обрамлённая в Markdown целиком: «**Ведущий собрания:**»
@@ -167,23 +237,9 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
                     header.absent_field_present = True
                     header.absent = _split_names(value)
                 elif name == "start":
-                    ok = parse_clock(value) is not None
-                    header.start_time = value if ok else None
-                    if value:
-                        header.start_time_raw = value
-                    if value and not ok:
-                        header.conflicts.append(
-                            f"MEETING_HEADER_CONFLICT: unparseable start time {value!r}"
-                        )
+                    _apply_time_field(header, "start", value)
                 elif name == "end":
-                    ok = parse_clock(value) is not None
-                    header.end_time = value if ok else None
-                    if value:
-                        header.end_time_raw = value
-                    if value and not ok:
-                        header.conflicts.append(
-                            f"MEETING_HEADER_CONFLICT: unparseable end time {value!r}"
-                        )
+                    _apply_time_field(header, "end", value)
                 continue
         # дата из заголовка страницы «Собрание 15.12.2026»
         m = DATE_RE.search(line)
@@ -192,6 +248,20 @@ def parse_header(markdown: str) -> tuple[MeetingHeader, str]:
             header.title = line
             continue
         unknown.append({"line": line})
+
+    # действительное противоречие: начало и конец совпадают по часам
+    # (нулевая длительность не является 24-часовым собранием; значения не
+    # переписываются, только диагностируются)
+    if header.start_time_state in {"ok", "note"} and header.end_time_state in {"ok", "note"}:
+        st = parse_clock(header.start_time)
+        en = parse_clock(header.end_time)
+        if st is not None and en is not None and st == en:
+            header.start_time_state = "contradiction"
+            header.end_time_state = "contradiction"
+            header.conflicts.append(
+                "MEETING_HEADER_CONFLICT: start and end times contradict each other "
+                f"({header.start_time} == {header.end_time})"
+            )
 
     # противоречие: ведущий среди отсутствующих (ТЗ §14.1 — сохраняем, диагностируем)
     if header.host:

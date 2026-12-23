@@ -12,7 +12,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from commune_secretary.yougile.config import SourceDiagnostics, YouGileConfig
-from commune_secretary.yougile.models import BoardEvent, EventType, MeetingPage, Task
+from commune_secretary.yougile.models import (
+    BoardEvent,
+    CardCoverage,
+    EventType,
+    MeetingPage,
+    Task,
+)
 
 from .classification import SUBSTANTIVE_EVENT_TYPES, ClassifiedCard, Classifier
 from .diagnostics import AcceptanceFacts, historical_version_of, reconstruction_completeness
@@ -20,7 +26,9 @@ from .duties import parse_duty_blocks
 from .header import parse_header
 from .models import (
     Completeness,
+    DecisionKind,
     MeetingModel,
+    Membership,
     ProtocolDoc,
     Question,
     TimeBoundaries,
@@ -65,6 +73,9 @@ class BuildInput:
     agenda_at_start_complete: bool | None = None
     captured_at: datetime | None = None
     coverage_complete: bool = True  # истории/страницы получены полностью
+    # Per-card покрытие из контракта CardCoverage (ошибки карточки не
+    # превращаются в глобальный флаг неполноты документа)
+    card_coverage: dict[str, CardCoverage] = field(default_factory=dict)
     source_complete: bool = True  # страницы/истории/метаданные получены
     snapshot_valid: bool = True  # снимок прошёл проверку целостности
     page_updated_at: datetime | None = None  # для historical_version шапки
@@ -190,6 +201,9 @@ class MeetingBuilder:
             agenda_at_start_complete=inp.agenda_at_start_complete,
             captured_at=inp.captured_at,
             coverage_complete=inp.coverage_complete,
+            card_coverage={
+                k: v for k, v in inp.card_coverage.items() if k not in non_task_uuids
+            },
             source_complete=inp.source_complete,
             snapshot_valid=inp.snapshot_valid,
             page_updated_at=inp.page_updated_at,
@@ -230,6 +244,7 @@ class MeetingBuilder:
                 agenda_at_start_complete=inp.agenda_at_start_complete,
                 captured_at=inp.captured_at,
                 coverage_complete=inp.coverage_complete,
+                card_coverage=inp.card_coverage,
             ),
             self.config,
         )
@@ -241,6 +256,7 @@ class MeetingBuilder:
         questions: list[Question] = []
         classified_all: list[ClassifiedCard] = []
         excluded: list[dict] = []
+        meeting_end_date = boundaries.end.date() if boundaries.end is not None else None
 
         for uid, reasons in candidates.items():
             card = recon.card_for(uid)
@@ -248,6 +264,12 @@ class MeetingBuilder:
                 continue
             tl = recon.timeline_for(uid)
             cc = classifier.classify(card, tl, reasons, inp.task_histories)
+            # per-card покрытие: ошибка конкретной карточки диагностируется
+            # у неё и не блокирует остальные карточки
+            for err in recon.coverage_errors(uid):
+                if err not in cc.diagnostics:
+                    cc.diagnostics.append(err)
+                diags.add(err, f"{uid}: per-card coverage error {err}", entity="task", entity_id=uid)
             classified_all.append(cc)
             for note in tl.reconstruction_notes:
                 note_code = note.split(":")[0].strip()
@@ -297,7 +319,25 @@ class MeetingBuilder:
                 created_during,
                 hist_available,
                 changed_in_window,
+                meeting_end_date,
+                related_to_meeting=cc.membership is Membership.CONFIRMED,
             )
+            if card.description is None and recon.card_source_unavailable(
+                uid,
+                "description_unavailable",
+                "card_unavailable",
+                "card_response_invalid",
+                "card_scope_mismatch",
+                "card_id_mismatch",
+            ):
+                dec.kind = DecisionKind.SOURCE_UNAVAILABLE
+                cc.diagnostics.append("DECISION_SOURCE_UNAVAILABLE")
+                diags.add(
+                    "DECISION_SOURCE_UNAVAILABLE",
+                    f"{uid}: description/source unavailable for card",
+                    entity="task",
+                    entity_id=uid,
+                )
             for code in dec.diagnostics:
                 diags.add(code.split(":")[0], code, entity="task", entity_id=uid)
 
@@ -374,15 +414,13 @@ def _to_date(s: str) -> date:
 
 
 def _history_version_signal(history: list[BoardEvent]) -> bool | None:
-    """Доступна ли историческая версия описания (ТЗ §19.5): по событиям.
+    """Доступна ли историческая версия описания на cutoff (ТЗ §19.5).
 
-    Если история содержит изменения описания — версии наблюдались; если
-    история карточки отсутствует вовсе — None; иначе False (историю версий
-    событий описания не получено).
+    Наличие события правки (history) НЕ доказывает конкретный текст версии
+    на границе сбора: источник не отдаёт снимок версии. Возвращаем None,
+    чтобы не утверждать «current_version»/«историческая версия доказана».
     """
-    if not history:
-        return None
-    return any(e.event_type is EventType.TASK_DESCRIPTION_CHANGED for e in history)
+    return None
 
 
 def _extract_decisions(
@@ -393,6 +431,8 @@ def _extract_decisions(
     created_during: bool,
     hist_available: bool | None,
     changed_in_window: bool = False,
+    meeting_end_date: date | None = None,
+    related_to_meeting: bool = False,
 ):
     from .decisions import extract_from_description
 
@@ -404,6 +444,8 @@ def _extract_decisions(
         created_during_meeting=created_during,
         historical_version_available=hist_available,
         changed_in_window=changed_in_window,
+        meeting_end_date=meeting_end_date,
+        related_to_meeting=related_to_meeting,
     )
 
 
@@ -456,12 +498,31 @@ def _assess_completeness(
     """
     hist_version = historical_version_of(inp.page_updated_at, boundaries.collection_boundary)
     codes = set(diags.codes())
-    coverage = (
-        inp.source_complete
-        and inp.coverage_complete
-        and inp.agenda_at_start_complete is not False
-        and not (codes & COVERAGE_BREAKING_CODES)
-    )
+    if inp.card_coverage:
+        # Неполнота — по per-card покрытию из контракта CardCoverage, а не
+        # глобальным флагом. Ошибка одной карточки не обнуляет данные других,
+        # но честно делает документ неполным по этой карточке.
+        per_card_ok = all(
+            cov.card_fetched
+            and cov.history_fetched
+            and cov.interval_covered
+            and not cov.errors
+            for cov in inp.card_coverage.values()
+        )
+        if not inp.card_coverage:
+            per_card_ok = False
+        coverage = (
+            inp.source_complete
+            and inp.agenda_at_start_complete is not False
+            and per_card_ok
+        )
+    else:
+        coverage = (
+            inp.source_complete
+            and inp.coverage_complete
+            and inp.agenda_at_start_complete is not False
+            and not (codes & COVERAGE_BREAKING_CODES)
+        )
     facts = AcceptanceFacts(
         valid_snapshot=inp.snapshot_valid,
         unique_page=True,  # сборщик получает ровно одну страницу собрания

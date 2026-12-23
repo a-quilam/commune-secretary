@@ -236,23 +236,96 @@ def rewind_field(
 
     if not coverage_complete or cut is None:
         return HistoricalValue(None, False, "HISTORY_COVERAGE_UNKNOWN")
-    timed = [t for t in transitions if t.timestamp is not None]
+
+    from commune_secretary.yougile.models import EventType
+
+    # rewind идёт только по перемещениям колонки: rename/done/стикеры/прочие
+    # события не являются переходами поля и не должны портить восстановление.
+    timed = [
+        t
+        for t in transitions
+        if t.timestamp is not None and t.event_type is EventType.TASK_MOVED
+    ]
+    created_after = sorted(
+        [
+            t
+            for t in transitions
+            if t.timestamp is not None
+            and t.event_type is EventType.TASK_CREATED
+            and t.timestamp >= cut
+            and (captured_at is None or t.timestamp <= captured_at)
+        ],
+        key=event_chain_key,
+    )
     ordered = sorted(timed, key=event_chain_key)
-    # конфликт: неразличимые по времени переходы без порядкового id
+
+    def _value_key(ev):
+        val = value_of(ev)
+        return val
+
+    def _chain_order(same: list) -> list | None:
+        """Упорядочить переходы с одной меткой по цепочке from→to.
+
+        Возвращает None, если цепочка неоднозначна/разорвана либо у событий
+        нет подтверждённого порядкового id (одинаковая метка без id —
+        неразличимые переходы, технический ключ не доказывает порядок).
+        """
+        if len(same) > 1 and any(e.event_id is None for e in same):
+            return None
+        remain = sorted(same, key=event_chain_key)
+        out: list = []
+        while remain:
+            if not out:
+                to_vals = {_value_key(e) for e in remain if _value_key(e) is not None}
+                heads = [
+                    e
+                    for e in remain
+                    if e.previous_column_id is None
+                    or e.previous_column_id not in to_vals
+                ]
+                nxt = heads[0] if heads else remain[0]
+            else:
+                current = out[-1].new_column_id
+                nxt = next(
+                    (e for e in remain if e.previous_column_id == current),
+                    None,
+                )
+                if nxt is None:
+                    return None
+            out.append(nxt)
+            remain.remove(nxt)
+        for prev_ev, ev in zip(out, out[1:], strict=False):
+            if (
+                ev.previous_column_id is not None
+                and prev_ev.new_column_id is not None
+                and ev.previous_column_id != prev_ev.new_column_id
+            ):
+                return None
+        return out
+
     by_ts: dict[float, list] = {}
     for ev in ordered:
         by_ts.setdefault(ev.timestamp.timestamp(), []).append(ev)
-    for same in by_ts.values():
-        if len(same) > 1 and any(not e.event_id for e in same):
-            values = {value_of(e) for e in same}
-            # неразличимые переходы одного поля (оба задают значение);
-            # переходы без значения (например создание) порядок не задают
-            if len(values - {None}) > 1 or (len(values) > 1 and None not in values):
-                return HistoricalValue(None, False, "HISTORY_CHAIN_CONFLICT")
+    reordered: list = []
+    for ts_key in sorted(by_ts):
+        same = by_ts[ts_key]
+        if len(same) == 1:
+            reordered.extend(same)
+            continue
+        chain = _chain_order(same)
+        if chain is not None:
+            reordered.extend(chain)
+            continue
+        values = {_value_key(e) for e in same}
+        has_ids = all(e.event_id for e in same)
+        if not has_ids and (len(values - {None}) > 1 or (len(values) > 1 and None not in values)):
+            return HistoricalValue(None, False, "HISTORY_CHAIN_CONFLICT")
+        reordered.extend(same)  # детерминированный порядок по event_chain_key
+    ordered = reordered
 
-    before = [ev for ev in ordered if ev.timestamp < cut and value_of(ev) is not None]
+    before = [ev for ev in ordered if ev.timestamp < cut and _value_key(ev) is not None]
     if before:
-        return HistoricalValue(value_of(before[-1]), True, "REWIND_VERIFIED")
+        return HistoricalValue(_value_key(before[-1]), True, "REWIND_VERIFIED")
 
     after = [
         ev
@@ -264,13 +337,9 @@ def rewind_field(
         prev = first.previous_column_id or first.previous_value
         if prev is not None:
             return HistoricalValue(prev, True, "REWIND_VERIFIED")
-        from commune_secretary.yougile.models import EventType
-
-        if first.event_type is EventType.TASK_CREATED:
-            # доказанный add после cut: объект ещё не существовал
-            return HistoricalValue(None, True, "OBJECT_NOT_EXISTING_AT_CUT")
-        # переход после cut без известного прежнего значения:
-        # значение на cut недоказуемо (неполнота цепочки, не догадка)
         return HistoricalValue(None, False, "HISTORY_COVERAGE_UNKNOWN")
+    if created_after:
+        # доказанный add после cut: объект ещё не существовал
+        return HistoricalValue(None, True, "OBJECT_NOT_EXISTING_AT_CUT")
     # между cut и captured_at переходов нет: при полном охвате значение = текущее
     return HistoricalValue(current, True, "REWIND_VERIFIED")

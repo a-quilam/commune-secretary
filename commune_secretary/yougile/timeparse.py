@@ -30,6 +30,26 @@ TIME_ALGORITHM_VERSION = "q1-1"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
+# Зона naive-метаданных страниц/шапки собрания YouGile (мандат 0.2.5):
+# YouGile отдаёт ISO с offset; если штамп всё же naive — это Europe/Moscow,
+# НЕ UTC. Единый парсер используется list_meeting_pages и get_meeting_page.
+MEETING_TIMEZONE = "Europe/Moscow"
+MEETING_DATETIME_INVALID = "meeting_datetime_invalid"
+
+
+def parse_meeting_datetime(raw: Any) -> tuple[datetime | None, str | None]:
+    """Единый верифицированный разбор createdAt/updatedAt страниц собрания.
+
+    Naive-штамп интерпретируется как Europe/Moscow (fold=0 с проверкой
+    DST/round-trip); aware-штамп сохраняет момент времени (приводится к UTC).
+    Возвращает (tz-aware datetime | None, диагностический код | None).
+    """
+    dt, code = parse_api_datetime(raw, verified_tz=MEETING_TIMEZONE)
+    if dt is None and code is None and raw is not None and str(raw).strip():
+        code = MEETING_DATETIME_INVALID
+    return dt, code
+
+
 def _from_iso(value: str) -> tuple[datetime | None, bool]:
     """ISO-строка -> (datetime | None, is_naive). Некорректная -> (None, False)."""
     try:

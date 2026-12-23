@@ -105,22 +105,59 @@ def get_task(call: Call, uid: str, project: str, board: str) -> dict:
 
 
 def get_page(call: Call, uid: str, project: str, board: str) -> dict:
+    """Читает страницу KB; поддерживает обе формы ответа сервера.
+
+    Реальный MCP-сервер отвечает {page, structuredContent} без nextCursor
+    (страница одним куском); пагинированная форма ({page, nextCursor})
+    тоже валидна. Живая проба 23.12.2026 показала: только пагинированная
+    форма давала invalid_response на всех 49 страницах.
+    """
     first = None
     chunks = []
-    for response in pages(call, "kb_get_page", {"id": uid}):
+    response = call("kb_get_page", {"id": uid, "cursor": None})
+    if not isinstance(response, dict):
+        raise BackupError("invalid_response")
+    if "nextCursor" not in response:
+        # одночастная форма: сервер вернул страницу целиком
         p = response.get("page")
         if not isinstance(p, dict) or p.get("id") != uid or not isinstance(p.get("content"), str):
             raise BackupError("wrong_page")
         require_scope(p, project, board)
-        if first is None:
-            first = dict(p)
-        elif any(p.get(k) != first.get(k) for k in ("updatedAt", "title", "parentId")):
-            raise BackupError("page_changed_during_read")
+        first = dict(p)
         chunks.append(p["content"])
+    else:
+        # пагинированная форма (как в фикстурах и в ЧЗ)
+        for response in _iter_page_chunks(call, uid, response):
+            p = response.get("page")
+            if not isinstance(p, dict) or p.get("id") != uid or not isinstance(p.get("content"), str):
+                raise BackupError("wrong_page")
+            require_scope(p, project, board)
+            if first is None:
+                first = dict(p)
+            elif any(p.get(k) != first.get(k) for k in ("updatedAt", "title", "parentId")):
+                raise BackupError("page_changed_during_read")
+            chunks.append(p["content"])
     if first is None:
         raise BackupError("empty_page")
     first["content"] = "".join(chunks)
     return first
+
+
+def _iter_page_chunks(call: Call, uid: str, first_response: dict) -> Iterator[dict]:
+    """Итератор пагинированных chunk-ответов kb_get_page (ЧЗ-форма)."""
+    cursor = first_response.get("nextCursor")
+    yield first_response
+    seen: set[str] = set()
+    while cursor is not None:
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise BackupError("invalid_or_repeated_cursor")
+        seen.add(cursor)
+        obj = call("kb_get_page", {"id": uid, "cursor": cursor})
+        if not isinstance(obj, dict) or obj.get("isError") or "nextCursor" not in obj or "page" not in obj:
+            raise BackupError("invalid_response")
+        yield obj
+        cursor = obj["nextCursor"]
+
 
 
 def search_args(project: str, board: str, archived: bool) -> dict:

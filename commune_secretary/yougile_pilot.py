@@ -4541,17 +4541,120 @@ class YougilePilot:
             )
 
     # ==== протокол ====
+    def _digest_llm_client(self) -> Any | None:
+        """LLM-адаптер проекта для digest; при недоступности — None (fallback)."""
+        override = getattr(self, "_digest_llm_override", None)
+        if override is not None:
+            from .meeting.digest import DigestLLMAdapter
+
+            if callable(getattr(override, "complete_json", None)) or callable(override):
+                return override
+            return DigestLLMAdapter(override)
+        if getattr(self, "_digest_llm_resolved", False):
+            return getattr(self, "_digest_llm_value", None)
+        llm: Any | None = None
+        try:
+            settings = getattr(self, "settings", None)
+            mode = getattr(settings, "llm_mode", "mock")
+            wants = getattr(settings, "llm_wants_real", None)
+            if wants is None:
+                wants = mode == "real" or (mode == "auto" and bool(getattr(settings, "llm_api_key", None)))
+            if wants:
+                from .app import create_llm
+
+                raw = create_llm(settings)
+                if callable(getattr(raw, "complete_json", None)):
+                    llm = raw
+                else:
+                    from .meeting.digest import DigestLLMAdapter
+
+                    llm = DigestLLMAdapter(raw)
+        except Exception:  # noqa: BLE001 - LLM недоступен: детерминированный fallback
+            llm = None
+        self._digest_llm_resolved = True
+        self._digest_llm_value = llm
+        return llm
+
+    async def _build_protocol_digests(
+        self, doc: Any, now: datetime
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Digests по question_evidence с кэшем и детерминированным fallback."""
+        from .meeting import digest as digest_mod
+        from .meeting import rendering as r
+        from .meeting import rich_protocol as rp
+
+        questions = list(getattr(doc.meeting, "questions", None) or [])
+        if not questions:
+            return {}, {"enabled": False, "count": 0, "sources": {}, "diagnostics": []}
+        settings = getattr(self, "settings", None)
+        raw_timeout = getattr(settings, "llm_timeout", 20.0) if settings is not None else 20.0
+        try:
+            if raw_timeout is None:
+                raw_timeout = 20.0
+            timeout = max(0.0, min(float(raw_timeout), 15.0))
+        except (TypeError, ValueError):
+            timeout = 15.0
+        cache_dir = getattr(self, "_digest_cache_dir", None) or getattr(
+            settings, "digest_cache_dir", None
+        )
+        try:
+            cache = digest_mod.DigestCache(cache_dir)
+        except Exception:  # noqa: BLE001 - кэш не должен ломать протокол
+            cache = digest_mod.DigestCache(memory_only=True)
+        llm = self._digest_llm_client()
+
+        async def one(question: Any) -> tuple[str, Any]:
+            evidence = rp.question_evidence(question)
+            title = r._card_label(question.card)
+            result = await digest_mod.build_digest(
+                evidence,
+                title=title,
+                llm=llm,
+                cache=cache,
+                timeout=timeout,
+                max_chars=digest_mod.MAX_SUMMARY_CHARS,
+            )
+            return rp.question_digest_key(question), result
+
+        results: list[Any] = []
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*(one(q) for q in questions), return_exceptions=True),
+                timeout=timeout + 2.0,
+            )
+        except Exception:  # noqa: BLE001 - общий таймаут: ниже детерминированный рендер
+            results = []
+        digests: dict[str, Any] = {}
+        sources: dict[str, int] = {}
+        diagnostics: list[str] = []
+        for item in results:
+            if isinstance(item, BaseException):
+                diagnostics.append(type(item).__name__)
+                continue
+            key, result = item
+            digests[key] = result.digest
+            sources[result.source] = sources.get(result.source, 0) + 1
+            if getattr(result, "diagnostic", None):
+                diagnostics.append(str(result.diagnostic))
+        meta = {
+            "enabled": llm is not None,
+            "count": len(digests),
+            "sources": sources,
+            "diagnostics": diagnostics[:20],
+            "generated_at": _py_iso(now),
+        }
+        return digests, meta
+
     async def _build_protocol(self, now: datetime) -> tuple[str, dict, dict] | None:
         """Снимок и протокол из read-only источника. None — ошибка/не найден."""
-        from .meeting.compact_publication import (
-            build_compact_rich_parts,
-            requires_protocol_attachment,
-        )
+        from .meeting import rich_protocol as rp
+        from .meeting.compact_publication import requires_protocol_attachment
         from .meeting.models import Completeness
         from .meeting.protocol import BuildInput, MeetingBuilder
-        from .meeting.rendering import build_rich_message, render_strict_text
+        from .meeting.rendering import build_rich_message
         from .meeting.timeline import find_meeting_page
         from .publication_delivery import measure_message
+        from .yougile.links import task_url
 
         src = self._open_source()
         pages_res = src.list_meeting_pages()
@@ -4563,13 +4666,51 @@ class YougilePilot:
         events = list(board.items)
         tasks: dict[str, Any] = {}
         histories: dict[str, list] = {}
+        coverage: dict[str, Any] = {}
         seen: list[str] = []
         for ev in events:
             if ev.task_uuid and ev.task_uuid not in seen:
                 seen.append(ev.task_uuid)
         tasks_failed = 0
         histories_failed = 0
+        read_card = getattr(src, "read_card", None)
+        # Явно запрошенный интервал обязан покрывать все события, которые
+        # использованы как доказательство (иначе warning не врёт).
+        req_since = self.bounds["day_start"]
+        req_until = max(now, self.bounds["protocol"])
+        for ev in events:
+            ts = getattr(ev, "timestamp", None)
+            if isinstance(ts, datetime):
+                if ts.tzinfo is None:
+                    continue
+                req_since = min(req_since, ts)
+                req_until = max(req_until, ts)
         for uid in seen:
+            data = None
+            if callable(read_card):
+                try:
+                    data = read_card(
+                        uid,
+                        since=req_since,
+                        until=req_until,
+                        board_uuid=getattr(self.config, "tasks_board_uuid", None),
+                        project_uuid=getattr(self.config, "project_uuid", None),
+                    )
+                except Exception:  # noqa: BLE001
+                    data = None
+            if data is not None:
+                cov = getattr(data, "coverage", None)
+                task = getattr(data, "task", None)
+                if task is not None:
+                    tasks[uid] = task
+                else:
+                    tasks_failed += 1
+                histories[uid] = list(getattr(data, "events", None) or [])
+                if cov is not None:
+                    coverage[uid] = cov
+                if cov is None or not getattr(cov, "history_fetched", False):
+                    histories_failed += 1
+                continue
             try:
                 tasks[uid] = src.get_task(uid)
             except Exception:  # noqa: BLE001
@@ -4608,6 +4749,7 @@ class YougilePilot:
                 agenda_at_start={},
                 agenda_at_start_complete=False,
                 captured_at=None,
+                card_coverage=coverage,
                 coverage_complete=bool(
                     board.complete and pages_res.complete and not histories_failed
                 ),
@@ -4630,9 +4772,32 @@ class YougilePilot:
             return None, {"code": "PROTOCOL_BUILD_FAILED", "diagnostics": codes}, snap_payload
         if out.completeness is Completeness.FAILED:
             return None, {"code": "RECONSTRUCTION_FAILED"}, snap_payload
-        text = render_strict_text(out.doc)
-        team_base = getattr(self.config, "team_base", None)
-        parts = build_compact_rich_parts(out.doc, team_base=team_base)
+        raw_team_base = getattr(self.config, "team_base", None)
+        # Кликабельные ссылки — только при валидном официальном префиксе.
+        team_base = (
+            str(raw_team_base).rstrip("/")
+            if raw_team_base and task_url(str(raw_team_base).rstrip("/"), "X-1")
+            else None
+        )
+        coverage_arg = coverage or None
+        digests, digest_meta = await self._build_protocol_digests(out.doc, now)
+        from .meeting import rendering as r
+
+        # Legacy plain text (совместимость вложений/старых путей 0.2.4).
+        text = r.render_strict_text(out.doc)
+        strict_text = rp.render_digest_strict_text(
+            out.doc, digests=digests, coverage=coverage_arg, team_base=team_base
+        )
+        try:
+            parts = rp.build_rich_protocol(
+                out.doc, digests=digests, coverage=coverage_arg, team_base=team_base
+            )
+        except Exception:  # noqa: BLE001 - Rich-рендер недоступен: legacy-сборка ниже
+            parts = []
+        if not parts:
+            from .meeting.compact_publication import build_compact_rich_parts
+
+            parts = build_compact_rich_parts(out.doc, team_base=team_base)
         measures = [measure_message(p) for p in parts]
         rich_exceeds = any(m["errors"] for m in measures)
         payload = parts[0] if len(parts) == 1 else {"parts": parts}
@@ -4645,15 +4810,24 @@ class YougilePilot:
             json.dumps(old_rb.rich_message, ensure_ascii=False, allow_nan=False),
         )
         attachment_required = requires_protocol_attachment(out.doc)
+        source_complete = bool(board.complete and pages_res.complete and not histories_failed)
+        card_coverage_arg = coverage or None
+        coverage_warning = rp.coverage_warning(
+            card_coverage_arg, source_incomplete=not source_complete
+        )
         meta = {
             "completeness": out.completeness.value,
             "source_complete": bool(out.model.source_complete),
             "historical_version": out.model.historical_version,
+            "coverage_warning": coverage_warning,
             "blocks": sum(m["blocks"] for m in measures),
             "chars": sum(m["chars"] for m in measures),
             "parts": len(parts),
             "rich_exceeds_limits": rich_exceeds,
             "requires_attachment": attachment_required,
+            "strict_text_chars": len(strict_text),
+            "team_base_links": team_base is not None,
+            "digests": digest_meta,
             "fallback_available": not old_rb.exceeds_limits,
             # Freeze the exact old-renderer payload in cycle metadata.  A
             # retry must not accept replacement artifact content.
@@ -4669,7 +4843,22 @@ class YougilePilot:
             self._art_dir() / "diagnostics.json",
             json.dumps(meta, ensure_ascii=False, allow_nan=False),
         )
+        payload["strict_text"] = strict_text
         return text, meta, payload
+
+    def _schedule_weekly_backup(self, now: datetime) -> None:
+        """Fire-and-forget weekly backup after protocol delivery; never raises."""
+        if self.mode != "pilot":
+            return
+        try:
+            row = self._cycle_row()
+            if row is None or row["protocol_state"] != "delivered":
+                return
+            from .backup_weekly import schedule_from_pilot
+
+            schedule_from_pilot(self, now)
+        except Exception as exc:  # noqa: BLE001 - бэкап не блокирует протокол
+            log.warning("weekly backup schedule failed: %s", type(exc).__name__)
 
     async def _run_protocol(self, now: datetime) -> None:
         now = self._fresh_now(now)
@@ -4835,6 +5024,88 @@ class YougilePilot:
         self.repo.log("yougile_protocol_fallback_delivered", f"cycle={self.cycle_date_str()}")
         return "delivered"
 
+    async def _attempt_protocol_strict_text(
+        self, now: datetime, chat_id: int, thread_id: int | None, base: str
+    ) -> str:
+        """Last-resort strict text when the Rich format is unavailable."""
+        row = self._cycle_row()
+        if row is None:
+            return "unavailable"
+        text = row["protocol_text"] or ""
+        with contextlib.suppress(Exception):
+            rich_payload = json.loads(row["protocol_rich_json"] or "{}")
+            if isinstance(rich_payload, dict) and rich_payload.get("strict_text"):
+                text = str(rich_payload["strict_text"])
+        if not text.strip():
+            return "unavailable"
+        key = base + ":strict_text"
+        payload_hash = _sha256_text(text)
+        with self.repo.tx() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO yougile_delivery"
+                "(action_key, cycle_date, kind, state, payload_hash, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (
+                    key,
+                    self.cycle_date_str(),
+                    "protocol",
+                    "prepared",
+                    payload_hash,
+                    _py_iso(now),
+                    _py_iso(now),
+                ),
+            )
+        lrow = self.repo.conn.execute(
+            "SELECT state, payload_hash FROM yougile_delivery WHERE action_key=?", (key,)
+        ).fetchone()
+        state = lrow["state"] if lrow else "prepared"
+        if state == "delivered":
+            return "delivered"
+        if state not in ("prepared", "retry"):
+            return (
+                "delivery_unknown" if state in ("delivery_unknown", "sending") else "not_delivered"
+            )
+        if lrow is not None and lrow["payload_hash"] and lrow["payload_hash"] != payload_hash:
+            return "unavailable"
+        now = self._fresh_now(now)
+        if now > self.bounds["protocol_retry_until"]:
+            self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+            return "not_delivered"
+        if not self._claim_action(key, now):
+            lrow = self.repo.conn.execute(
+                "SELECT state FROM yougile_delivery WHERE action_key=?", (key,)
+            ).fetchone()
+            if lrow is not None and lrow["state"] in ("prepared", "retry"):
+                return "retry"
+            return "delivery_unknown"
+        now = self._fresh_now(now)
+        if now > self.bounds["protocol_retry_until"]:
+            self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+            return "not_delivered"
+        try:
+            if len(text) <= 4000:
+                msg = await self.api.send_message(
+                    int(chat_id), text, None, message_thread_id=thread_id
+                )
+            else:
+                msg = await self.api.send_document(
+                    int(chat_id),
+                    text.encode("utf-8"),
+                    filename=f"protocol-{self.cycle_date_str()}.txt",
+                    caption="Полный текст протокола",
+                    message_thread_id=thread_id,
+                )
+        except asyncio.CancelledError:
+            self._finish_action(
+                key, self._fresh_now(now), state="delivery_unknown", error="cancelled_in_send"
+            )
+            raise
+        except Exception as exc:
+            return self._retry_or_fail(key, now, exc, self.bounds["protocol_retry_until"])
+        self._finish_action(key, now, state="delivered", message_id=int(msg["message_id"]))
+        self.repo.log("yougile_protocol_strict_text_delivered", f"cycle={self.cycle_date_str()}")
+        return "delivered"
+
     async def _send_protocol_attachment(
         self, now: datetime, chat_id: int, thread_id: int | None, base: str
     ) -> str:
@@ -4925,9 +5196,9 @@ class YougilePilot:
         info = meta.get("info") if isinstance(meta, dict) else {}
         attachment = bool(info.get("requires_attachment")) if isinstance(info, dict) else False
 
-        async def finish_after_fallback(outcome: str) -> None:
+        async def finish_after_fallback(outcome: str, *, include_attachment: bool = True) -> None:
             if outcome == "delivered":
-                if attachment:
+                if attachment and include_attachment:
                     att = await self._send_protocol_attachment(now, int(chat_id), thread_id, base)
                     if att == "delivered":
                         self._update_cycle(now, protocol_state="delivered")
@@ -4952,7 +5223,25 @@ class YougilePilot:
         ).fetchone()
         if fb is not None and fb["state"] in ("prepared", "retry", "delivered"):
             outcome = await self._attempt_protocol_fallback(now, int(chat_id), thread_id, base)
-            await finish_after_fallback(outcome)
+            if outcome in ("delivered", "delivery_unknown"):
+                await finish_after_fallback(outcome)
+                return
+            if outcome == "retry":
+                await finish_after_fallback("retry")
+                return
+            # Старый Rich-рендер недоступен — strict text как последний резерв.
+            outcome = await self._attempt_protocol_strict_text(now, int(chat_id), thread_id, base)
+            if outcome in ("delivered", "delivery_unknown", "retry"):
+                await finish_after_fallback(outcome, include_attachment=False)
+            else:
+                await finish_after_fallback(outcome)
+            return
+        strict = self.repo.conn.execute(
+            "SELECT state FROM yougile_delivery WHERE action_key=?", (base + ":strict_text",)
+        ).fetchone()
+        if strict is not None and strict["state"] in ("prepared", "retry", "delivered"):
+            outcome = await self._attempt_protocol_strict_text(now, int(chat_id), thread_id, base)
+            await finish_after_fallback(outcome, include_attachment=False)
             return
         parts = payload.get("parts") if isinstance(payload, dict) else None
         if not isinstance(parts, list) or not parts:
@@ -5062,7 +5351,15 @@ class YougilePilot:
                     if fb_outcome in ("delivered", "delivery_unknown", "retry"):
                         await finish_after_fallback(fb_outcome)
                     else:
-                        self._update_cycle(now, protocol_state="rich_rejected")
+                        text_outcome = await self._attempt_protocol_strict_text(
+                            now, int(chat_id), thread_id, base
+                        )
+                        if text_outcome in ("delivered", "delivery_unknown", "retry"):
+                            await finish_after_fallback(
+                                text_outcome, include_attachment=False
+                            )
+                        else:
+                            self._update_cycle(now, protocol_state="rich_rejected")
                     return
                 if outcome == "retry":
                     self._update_cycle(now, protocol_state="ready")
@@ -5136,6 +5433,8 @@ class YougilePilot:
                 # (смена часов после claim или ручной not_delivered в журнале).
                 self._reconcile_unknown(now, stale_seconds=120)
                 self._sync_protocol_state_from_ledger(now)
+            if self.mode == "pilot" and now >= self.bounds["protocol"]:
+                self._schedule_weekly_backup(now)
             return
         # Параллельный/повторный тик не должен обрывать свежую отправку:
         # только строки старше 120 секунд считаются упавшим процессом.
@@ -5223,6 +5522,11 @@ class YougilePilot:
         # 3. протокол (контур A) — не раньше среды 06:00, bounded retries до 12:00
         if self.a_enabled and self.bounds["protocol"] <= now <= self.bounds["protocol_retry_until"]:
             await self._run_protocol(now)
+            self._schedule_weekly_backup(now)
+        elif self.mode == "pilot" and now >= self.bounds["protocol"]:
+            # Повторные тики после доставки: schedule_from_pilot вернёт тот же
+            # pending task либо дотолкает durable-бэкап, не блокируя протокол.
+            self._schedule_weekly_backup(now)
 
     # ==== наблюдаемость ====
     def status(self) -> dict:

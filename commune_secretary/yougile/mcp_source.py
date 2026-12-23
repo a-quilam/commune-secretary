@@ -21,19 +21,22 @@ MCP_FEASIBILITY_REPORT.md):
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
 import uuid as uuid_mod
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
+from ..clock import Clock, SystemClock
 from .config import SourceDiagnostics, YouGileConfig
 from .errors import (
     AuthRequiredError,
     ItemUnavailableError,
+    PaginationIncompleteError,
     PermissionDeniedError,
     RateLimitedError,
     SchemaMismatchError,
@@ -43,7 +46,14 @@ from .errors import (
     TotalDeclarationMismatchError,
 )
 from .links import make_url_builder
-from .models import MeetingPage, StickerDefinition, Task
+from .models import (
+    BoardEvent,
+    CardCoverage,
+    CardData,
+    MeetingPage,
+    StickerDefinition,
+    Task,
+)
 from .source import (
     BaseSource,
     Result,
@@ -54,6 +64,7 @@ from .source import (
     normalize_event,
     normalize_task,
 )
+from .timeparse import parse_meeting_datetime
 
 MCP_ENDPOINT_DEFAULT = "https://yougile.com/data/ai/mcp"
 PROTOCOL_VERSION = "2025-06-18"
@@ -270,11 +281,13 @@ class MCPSource(BaseSource):
         timeout: float = 30.0,
         transport: Any = None,
         retry: RetryPolicy | None = None,
+        clock: Clock | None = None,
     ):
         # §24 (M1): без явного retry — ограниченный повтор преходящих ошибок,
         # а не no-op: production-путь CLI использует from_env без retry.
         super().__init__(retry if retry is not None else _CLI_DEFAULT_RETRY)
         self._token_provider = token_provider
+        self.clock = clock or SystemClock()
         self.endpoint = endpoint
         self.config = config or YouGileConfig()
         self.timeout = timeout
@@ -621,7 +634,6 @@ class MCPSource(BaseSource):
         PaginationIncompleteError через Result.errors.
         """
         from .errors import PaginationIncompleteError
-        from .source import MAX_PAGES
 
         items: list = []
         raw_pages: list[dict] = []
@@ -629,12 +641,15 @@ class MCPSource(BaseSource):
         seen_raw: dict[str, Any] = {}
         conflict_ids: set[str] = set()
         seen_cursors: set[str] = set()
+        seen_page_sigs: set[str] = set()
         cursor: str | None = None
         complete = True
         page_errors: list = []
         total: int | None = None  # Q5 §B: заявленный источником totalItems
 
-        for _ in range(MAX_PAGES):
+        # Мандат 0.2.5: без молчаливого лимита MAX_PAGES — идём до null
+        # nextCursor; защита от зацикливания — повтор cursor/страницы.
+        while True:
             call_args = dict(args)
             if cursor is not None:
                 call_args["cursor"] = cursor
@@ -758,6 +773,18 @@ class MCPSource(BaseSource):
                     )
                 )
                 return Result(items=items, complete=False, errors=page_errors, raw_pages=raw_pages)
+            # Мандат 0.2.5: сервер не должен бесконечно отдавать одну и ту же
+            # страницу под разными cursor — это неоднозначность границы.
+            try:
+                page_sig = hashlib.sha256(
+                    json.dumps(page, sort_keys=True, ensure_ascii=False).encode()
+                ).hexdigest()
+            except TypeError:
+                page_sig = repr(page)
+            if page_sig in seen_page_sigs:
+                complete = False
+                break
+            seen_page_sigs.add(page_sig)
             for raw in page:
                 if dedupe_key is not None and isinstance(raw, dict):
                     eid = dedupe_key(raw)
@@ -821,8 +848,6 @@ class MCPSource(BaseSource):
                 break
             seen_cursors.add(str(nxt))
             cursor = str(nxt)
-        else:
-            complete = False
         if not complete:
             page_errors.append(
                 PaginationIncompleteError(
@@ -851,12 +876,14 @@ class MCPSource(BaseSource):
         )
         pages = []
         for raw in res.items:
+            created, _c1 = parse_meeting_datetime(raw.get("createdAt"))
+            updated, _c2 = parse_meeting_datetime(raw.get("updatedAt"))
             pages.append(
                 MeetingPage(
                     page_uuid=str(raw.get("id") or ""),
                     title=raw.get("title"),
-                    created_at=_parse_ts(raw.get("createdAt")),
-                    updated_at=_parse_ts(raw.get("updatedAt")),
+                    created_at=created,
+                    updated_at=updated,
                     raw=raw,
                 )
             )
@@ -869,38 +896,87 @@ class MCPSource(BaseSource):
     _TRANSIT_ERRORS = (SourceTimeoutError, SourceUnavailableError, RateLimitedError)
 
     def get_meeting_page(self, page_uuid: str) -> MeetingPage:
-        try:
-            # Y2 (probe15): kb_get_page принимает {id, cursor}, не pageId/boardId.
-            data = self.call_tool("kb_get_page", {"id": page_uuid, "cursor": None})
-        except self._TRANSIT_ERRORS:
-            raise  # тайм-аут/недоступность/лимит — не «страница отсутствует» (M3)
-        except SourceError as e:
-            raise ItemUnavailableError(
-                f"meeting page {page_uuid} unavailable", item_id=page_uuid
-            ) from e
-        raw = data.get("page")
-        if not isinstance(raw, dict):
-            raise SchemaMismatchError("kb_get_page: response has no 'page' object")
+        raw_pages: list[dict] = []
+        base_raw: dict | None = None
+        chunks: list[str] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        seen_chunk_sigs: set[str] = set()
+        complete = True
+        while True:
+            try:
+                # Y2 (probe15): kb_get_page принимает {id, cursor}, не pageId/boardId.
+                data = self.call_tool("kb_get_page", {"id": page_uuid, "cursor": cursor})
+            except self._TRANSIT_ERRORS:
+                raise  # тайм-аут/недоступность/лимит — не «страница отсутствует» (M3)
+            except PaginationIncompleteError:
+                raise
+            except SourceError as e:
+                raise ItemUnavailableError(
+                    f"meeting page {page_uuid} unavailable", item_id=page_uuid
+                ) from e
+            raw_pages.append(data)
+            page_obj = data.get("page") if isinstance(data, dict) else None
+            if not isinstance(page_obj, dict):
+                if base_raw is None:
+                    raise SchemaMismatchError("kb_get_page: response has no 'page' object")
+                page_obj = {}
+            if base_raw is None:
+                base_raw = dict(page_obj)
+            # Чанки: content может лежать в page.content или (в обёртке) сверху.
+            content = (
+                page_obj.get("content") if "content" in page_obj else data.get("content")
+            )
+            if isinstance(content, str):
+                chunks.append(content)
+            nxt = data.get("nextCursor") if "nextCursor" in data else page_obj.get("nextCursor")
+            if nxt is None or nxt == "":
+                break
+            if str(nxt) in seen_cursors or str(nxt) == str(cursor):
+                complete = False
+                break
+            # Повтор того же чанка под новым cursor — зацикливание/дубль.
+            chunk_sig = repr((content if isinstance(content, str) else None,))
+            if chunk_sig in seen_chunk_sigs:
+                complete = False
+                break
+            seen_chunk_sigs.add(chunk_sig)
+            seen_cursors.add(str(nxt))
+            cursor = str(nxt)
+        if not complete:
+            raise PaginationIncompleteError(
+                f"kb_get_page {page_uuid}: pagination did not complete",
+                pages_read=len(raw_pages),
+                last_cursor=cursor,
+            )
+        assert base_raw is not None
+        created, _c1 = parse_meeting_datetime(base_raw.get("createdAt"))
+        updated, _c2 = parse_meeting_datetime(base_raw.get("updatedAt"))
+        if chunks:
+            content_markdown: str | None = "".join(chunks)
+        elif isinstance(base_raw.get("content"), str):
+            content_markdown = base_raw.get("content")
+        else:
+            content_markdown = _md_from_blocks(base_raw)
         return MeetingPage(
-            page_uuid=str(raw.get("id") or page_uuid),
-            title=raw.get("title"),
-            content_markdown=raw.get("content")
-            if isinstance(raw.get("content"), str)
-            else _md_from_blocks(raw),
-            raw=raw,
+            page_uuid=str(base_raw.get("id") or page_uuid),
+            title=base_raw.get("title"),
+            content_markdown=content_markdown,
+            created_at=created,
+            updated_at=updated,
+            raw=base_raw,
         )
 
     def get_board_events(
         self, board_uuid: str, since: datetime | None = None, until: datetime | None = None
     ) -> Result:
         # Y2 (probe15): get_event_history — только {start, end, filters, cursor};
-        # boardId недопустим («unknown arguments boardId»). Фильтр по доске не
-        # передаём (формат не подтверждён); фильтрация по boardId события/карточки
-        # выполняется на уровне нормализации — вне Y2 (зафиксировано).
+        # boardId недопустим. Мандат 0.2.5: фильтр по доске через filters.located
+        # (массив id, см. схему и yougile_backup.py); start/end всегда заданы.
         args: dict[str, Any] = {
-            "start": since.isoformat() if since is not None else EVENT_START_DEFAULT,
-            "end": until.isoformat() if until is not None else None,
-            "filters": None,
+            "start": _bound_iso(since, EVENT_START_DEFAULT),
+            "end": _bound_iso(until, _now_iso(self.clock)),
+            "filters": {"action": None, "createdBy": None, "located": [board_uuid]},
             "cursor": None,
         }
         res = self._paginate_tool(
@@ -910,17 +986,41 @@ class MCPSource(BaseSource):
             id_field="event_id",
             dedupe_key=_event_dedupe_key,
         )
-        norm = [normalize_event(e, source_name="mcp") for e in res.items]
+        # Сырые события сохраняются ДО нормализации отдельно.
+        raw_events = list(res.items)
+        res.raw_items = raw_events
+        project_uuid = getattr(self.config, "project_uuid", None)
+        norm = []
+        scope_errors = []
+        for raw in raw_events:
+            issue = _event_scope_issue(raw, board_uuid, project_uuid)
+            if issue is not None:
+                scope_errors.append(SchemaMismatchError(issue))
+                continue
+            norm.append(normalize_event(raw, source_name="mcp"))
+        if scope_errors:
+            res.complete = False
+            res.errors.extend(scope_errors)
         res.items = norm
         return res
 
-    def get_task_history(self, task_uuid: str) -> Result:
+    def get_task_history(
+        self,
+        task_uuid: str,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> Result:
         try:
-            # Y2 (probe15): get_task_history принимает {id, start, end, cursor},
-            # не taskId; history без диапазона — id + cursor.
+            # Y2 (probe15): get_task_history принимает {id, start, end, cursor}.
+            # Мандат 0.2.5: диапазон start/end явно ограничен всегда.
             res = self._paginate_tool(
                 "get_task_history",
-                {"id": task_uuid, "cursor": None},
+                {
+                    "id": task_uuid,
+                    "start": _bound_iso(since, EVENT_START_DEFAULT),
+                    "end": _bound_iso(until, _now_iso(self.clock)),
+                    "cursor": None,
+                },
                 ("events",),
                 id_field="event_id",
                 dedupe_key=_event_dedupe_key,
@@ -931,23 +1031,355 @@ class MCPSource(BaseSource):
             raise ItemUnavailableError(
                 f"task history {task_uuid} unavailable", item_id=task_uuid
             ) from e
-        norm = [normalize_event(e, source_name="mcp") for e in res.items]
+        raw_events = list(res.items)
+        res.raw_items = raw_events
+        norm = []
+        scope_errors = []
+        for raw in raw_events:
+            ev = normalize_event(raw, source_name="mcp")
+            # Не связывать события с чужой карточкой по похожему UUID.
+            if ev.task_uuid is not None and ev.task_uuid != task_uuid:
+                scope_errors.append(
+                    SchemaMismatchError(
+                        f"task history event belongs to another card: {ev.task_uuid}"
+                    )
+                )
+                continue
+            norm.append(ev)
+        if scope_errors:
+            res.complete = False
+            res.errors.extend(scope_errors)
         res.items = norm
         return res
 
+    def _fetch_task_data(self, task_uuid: str) -> dict[str, Any]:
+        """Полная выборка get_task_data по страницам nextCursor (мандат 0.2.5).
+
+        Страницы отдаются от новых к старым; внутри страницы сохраняется
+        исходный (хронологический) порядок. Результат объединяется без
+        повторов и потерь; конфликтующие дубли одного id — ошибка покрытия,
+        первая подтверждённая запись не исчезает. Пустой/неполный ответ не
+        считается успешной полной выборкой.
+        """
+        errors: list[str] = []
+
+        def add(code: str) -> None:
+            if code not in errors:
+                errors.append(code)
+
+        raw_pages: list[dict] = []
+        page_groups: list[tuple[str | None, list]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        seen_page_sigs: set[str] = set()
+        complete = True
+        total: int | None = None
+        total_invalid = False
+        total_mismatch = False
+        task_raw: dict | None = None
+        task_present = False
+        saw_messages_key = False
+        fetch_error: Exception | None = None
+        while True:
+            try:
+                data = self.call_tool("get_task_data", {"id": task_uuid, "cursor": cursor})
+            except self._TRANSIT_ERRORS as e:
+                fetch_error = e
+                add("card_unavailable" if not raw_pages else "chat_unavailable")
+                complete = False
+                break
+            except PaginationIncompleteError as e:
+                fetch_error = e
+                add("chat_pagination_incomplete")
+                complete = False
+                break
+            except (TotalDeclarationMismatchError, _DuplicateJSONKeyError) as e:
+                fetch_error = e
+                add("chat_pagination_incomplete")
+                complete = False
+                break
+            except SourceError as e:
+                fetch_error = e
+                add("card_unavailable" if not raw_pages else "chat_unavailable")
+                complete = False
+                break
+            if not isinstance(data, dict):
+                fetch_error = SchemaMismatchError("get_task_data: response is not an object")
+                add("card_response_invalid")
+                complete = False
+                break
+            raw_pages.append(data)
+            if "taskFullInfo" in data:
+                tf = data.get("taskFullInfo")
+                if isinstance(tf, dict):
+                    if tf:
+                        task_present = True
+                        if task_raw is None:
+                            task_raw = tf
+                elif tf is not None:
+                    add("card_response_invalid")
+                    complete = False
+            # Заявленный total (totalMessages / totalItems).
+            for key in ("totalMessages", "totalItems"):
+                if key in data and data.get(key) is not None:
+                    val = data.get(key)
+                    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                        if not total_invalid:
+                            add("chat_total_invalid")
+                        total_invalid = True
+                        complete = False
+                    elif total is not None and val != total:
+                        if not total_mismatch:
+                            add("chat_total_mismatch")
+                        total_mismatch = True
+                        complete = False
+                    elif total is None:
+                        total = val
+            # Сообщения страницы.
+            if "messages" in data:
+                saw_messages_key = True
+                msgs = data.get("messages")
+                if isinstance(msgs, list):
+                    page_groups.append((cursor, msgs))
+                else:
+                    add("chat_messages_invalid")
+                    complete = False
+            nxt = data.get("nextCursor")
+            if nxt is None or nxt == "":
+                break
+            if str(nxt) in seen_cursors or str(nxt) == str(cursor):
+                add("chat_cursor_repeated")
+                complete = False
+                break
+            sig_payload = [data.get("taskFullInfo"), data.get("messages")]
+            try:
+                page_sig = hashlib.sha256(
+                    json.dumps(sig_payload, sort_keys=True, ensure_ascii=False, default=str).encode()
+                ).hexdigest()
+            except TypeError:
+                page_sig = repr(sig_payload)
+            if page_sig in seen_page_sigs:
+                add("chat_page_repeated")
+                complete = False
+                break
+            seen_page_sigs.add(page_sig)
+            seen_cursors.add(str(nxt))
+            cursor = str(nxt)
+        if task_raw is None:
+            task_present = False
+            if not errors:
+                add("card_unavailable")
+            complete = False
+        # Объединение без повторов: дубли одного id с тем же содержимым
+        # пропускаются, конфликтующие — ошибка покрытия (первая запись остаётся).
+        confirmed_pages: list[list] = []
+        seen_msgs: dict[str, str] = {}
+        conflict = False
+        for _cur, msgs in page_groups:
+            out: list = []
+            for msg in msgs:
+                canon = json.dumps(msg, sort_keys=True, ensure_ascii=False, default=str)
+                mid = None
+                if isinstance(msg, dict):
+                    mid = msg.get("id") or msg.get("messageId") or msg.get("uuid")
+                key = (
+                    f"id:{mid}"
+                    if mid is not None and str(mid) != ""
+                    else "hash:" + hashlib.sha256(canon.encode()).hexdigest()
+                )
+                if key in seen_msgs:
+                    if seen_msgs[key] != canon and not conflict:
+                        add("message_duplicate_conflict")
+                        conflict = True
+                        complete = False
+                    continue
+                seen_msgs[key] = canon
+                out.append(msg)
+            confirmed_pages.append(out)
+        # Страницы пришли новыми→старыми; разворачиваем в хронологию.
+        messages = [msg for page in reversed(confirmed_pages) for msg in page]
+        if total is not None and not total_invalid and total != len(messages):
+            if not total_mismatch:
+                add("chat_total_mismatch")
+            total_mismatch = True
+            complete = False
+        if not saw_messages_key and total != 0:
+            add("chat_unavailable" if total is None else "chat_messages_missing")
+            complete = False
+        chat_bad_codes = {
+            "chat_unavailable",
+            "chat_pagination_incomplete",
+            "chat_total_invalid",
+            "chat_total_mismatch",
+            "chat_messages_invalid",
+            "chat_messages_missing",
+            "chat_cursor_repeated",
+            "chat_page_repeated",
+            "message_duplicate_conflict",
+        }
+        chat_available = (
+            task_present
+            and complete
+            and not any(c in errors for c in chat_bad_codes)
+            and (saw_messages_key or total == 0)
+            and not total_invalid
+            and not total_mismatch
+        )
+        return {
+            "task_raw": task_raw,
+            "task_present": task_present,
+            "messages": messages,
+            "raw_pages": raw_pages,
+            "complete": complete,
+            "chat_available": chat_available,
+            "errors": errors,
+            "total": total,
+            "total_invalid": total_invalid,
+            "total_mismatch": total_mismatch,
+            "fetch_error": fetch_error,
+            "page_count": len(raw_pages),
+        }
+
     def get_task(self, task_uuid: str) -> Task:
-        try:
-            # Y2 (probe15): get_task_data принимает {id, cursor}, не taskId.
-            data = self.call_tool("get_task_data", {"id": task_uuid, "cursor": None})
-        except self._TRANSIT_ERRORS:
-            raise  # тайм-аут/недоступность/лимит — не «задача отсутствует» (M3)
-        except SourceError as e:
-            raise ItemUnavailableError(f"task {task_uuid} unavailable", item_id=task_uuid) from e
-        raw = data.get("taskFullInfo")
+        fetch = self._fetch_task_data(task_uuid)
+        raw = fetch["task_raw"]
         if not isinstance(raw, dict):
+            err = fetch.get("fetch_error")
+            if isinstance(err, self._TRANSIT_ERRORS):
+                raise err
+            if isinstance(err, SourceError):
+                raise ItemUnavailableError(
+                    f"task {task_uuid} unavailable", item_id=task_uuid
+                ) from err
             raise SchemaMismatchError("get_task_data: response has no 'taskFullInfo' object")
         return normalize_task(
             raw, source_name="mcp", naive_tz=self._naive_tz, url_builder=self._url_builder
+        )
+
+    def read_card(
+        self,
+        card_uuid: str,
+        *,
+        since: datetime | None,
+        until: datetime | None,
+        board_uuid: str | None,
+        project_uuid: str | None,
+        header_version_available: bool = False,
+    ) -> CardData:
+        """Чтение одной карточки: карточка + чат + история + per-field coverage.
+
+        Ошибка этой карточки фиксируется в её CardCoverage.errors и не
+        выбрасывается наружу (не блокирует достоверный вывод по остальным).
+        """
+        cov = CardCoverage(card_uuid=card_uuid)
+        cov.header_version_available = bool(header_version_available)
+
+        def add(code: str) -> None:
+            if code not in cov.errors:
+                cov.errors.append(code)
+
+        fetch = self._fetch_task_data(card_uuid)
+        for code in fetch["errors"]:
+            add(code)
+        raw_pages = fetch["raw_pages"]
+        raw_task = fetch["task_raw"]
+        messages = fetch["messages"]
+        task: Task | None = None
+        if isinstance(raw_task, dict):
+            rid = raw_task.get("id") or raw_task.get("uuid")
+            if rid is not None and str(rid) != card_uuid:
+                add("card_id_mismatch")
+            else:
+                # Проверка принадлежности project/board (если поля есть в ответе).
+                board_vals, project_vals = _scope_ids(raw_task)
+                scope_ok = True
+                if board_uuid is not None and board_vals and board_uuid not in board_vals:
+                    add("card_scope_mismatch")
+                    scope_ok = False
+                if (
+                    project_uuid is not None
+                    and project_vals
+                    and project_uuid not in project_vals
+                ):
+                    add("card_scope_mismatch")
+                    scope_ok = False
+                if scope_ok:
+                    cov.card_fetched = True
+                    task = normalize_task(
+                        raw_task,
+                        source_name="mcp",
+                        naive_tz=self._naive_tz,
+                        url_builder=self._url_builder,
+                    )
+                    if isinstance(raw_task.get("description"), str):
+                        cov.description_available = True
+                    else:
+                        add("description_unavailable")
+        else:
+            add("card_unavailable")
+        cov.chat_available = bool(fetch["chat_available"] and cov.card_fetched)
+
+        # История карточки за явно ограниченный интервал.
+        interval_requested = since is not None and until is not None
+        if not interval_requested:
+            add("interval_not_requested")
+        events: list[BoardEvent] = []
+        raw_events: list[dict] = []
+        raw_history_pages: list[dict] = []
+        if cov.card_fetched:
+            try:
+                hres = self.get_task_history(card_uuid, since=since, until=until)
+            except self._TRANSIT_ERRORS:
+                add("history_unavailable")
+                hres = None
+            except PaginationIncompleteError:
+                add("history_pagination_incomplete")
+                hres = None
+            except SourceError:
+                add("history_unavailable")
+                hres = None
+            if hres is not None:
+                raw_history_pages = list(hres.raw_pages)
+                # Сырые события — ДО нормализации, отдельно от events.
+                raw_events = list(hres.raw_items) if hres.raw_items else list(hres.items)
+                events = [ev for ev in hres.items if isinstance(ev, BoardEvent)]
+                history_ok = bool(hres.complete)
+                if not hres.raw_pages:
+                    add("history_empty_response")
+                    history_ok = False
+                elif not hres.complete:
+                    add("history_pagination_incomplete")
+                cov.history_fetched = history_ok
+                # Проверка времени событий и попадания в запрошенный интервал.
+                if interval_requested and history_ok:
+                    since_utc = _to_utc(since)
+                    until_utc = _to_utc(until)
+                    outside = False
+                    unverified = False
+                    for ev in events:
+                        if ev.timestamp is None:
+                            unverified = True
+                            continue
+                        if since_utc is not None and ev.timestamp < since_utc:
+                            outside = True
+                        if until_utc is not None and ev.timestamp > until_utc:
+                            outside = True
+                    if unverified:
+                        add("event_time_unverified")
+                    if outside:
+                        add("event_outside_interval")
+                    cov.interval_covered = (
+                        cov.history_fetched and not unverified and not outside
+                    )
+        return CardData(
+            card_uuid=card_uuid,
+            task=task,
+            messages=messages,
+            events=events,
+            coverage=cov,
+            raw_card_pages=raw_pages,
+            raw_history_pages=raw_history_pages,
+            raw_events=raw_events,
         )
 
     def list_open_tasks(self) -> Result:
@@ -984,13 +1416,77 @@ class MCPSource(BaseSource):
         return res
 
 
-def _parse_ts(v: Any) -> datetime | None:
-    if not v:
+def _bound_iso(value: datetime | None, default: str) -> str:
+    """Явная граница интервала в ISO с offset (naive → Europe/Moscow)."""
+    if value is None:
+        return default
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            parsed, _ = parse_meeting_datetime(value.isoformat())
+            if parsed is not None:
+                value = parsed
+        return value.isoformat()
+    parsed, _ = parse_meeting_datetime(value)
+    return parsed.isoformat() if parsed is not None else str(value)
+
+
+def _now_iso(clock: Clock) -> str:
+    # AGENTS.md: время только через инжектируемый Clock; datetime.now напрямую
+    # запрещён hygiene-тестом вне clock-источников.
+    return clock.now().replace(microsecond=0).isoformat()
+
+
+def _to_utc(value: datetime | None) -> datetime | None:
+    if value is None:
         return None
-    try:
-        return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-    except ValueError:
+    if value.tzinfo is None:
+        parsed, _ = parse_meeting_datetime(value.isoformat())
+        if parsed is not None:
+            value = parsed
+    return value.astimezone(UTC) if value.tzinfo is not None else None
+
+
+def _scope_ids(obj: Any, _depth: int = 0) -> tuple[set[str], set[str]]:
+    """Явные boardId/projectId из ответа (рекурсивно, на небольшую глубину)."""
+    boards: set[str] = set()
+    projects: set[str] = set()
+    if _depth > 4 or not isinstance(obj, dict):
+        return boards, projects
+    for key, val in obj.items():
+        if key in ("boardId", "boardUuid", "board_uuid") and isinstance(val, str) and val:
+            boards.add(val)
+        elif (
+            key in ("projectId", "projectUuid", "project_uuid")
+            and isinstance(val, str)
+            and val
+        ):
+            projects.add(val)
+        elif isinstance(val, dict):
+            b, p = _scope_ids(val, _depth + 1)
+            boards |= b
+            projects |= p
+    return boards, projects
+
+
+def _event_scope_issue(
+    raw: dict, board_uuid: str, project_uuid: str | None
+) -> str | None:
+    if not isinstance(raw, dict):
         return None
+    boards, projects = _scope_ids(raw)
+    if boards and board_uuid not in boards:
+        return f"event belongs to another board: {sorted(boards)}"
+    if project_uuid is not None and projects and project_uuid not in projects:
+        return f"event belongs to another project: {sorted(projects)}"
+    return None
+
+
+def _parse_ts(raw: Any) -> datetime | None:
+    """Совместимость: единый верифицированный парсер timeparse."""
+    if not raw:
+        return None
+    dt, _ = parse_meeting_datetime(raw)
+    return dt
 
 
 def _md_from_blocks(raw: dict) -> str | None:

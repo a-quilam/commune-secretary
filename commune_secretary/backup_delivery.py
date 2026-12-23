@@ -21,12 +21,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .storage import Repo
-from .yougile_backup import BackupError, encode
+from .yougile_backup import SECRET_VALUE_RE, BackupError, encode
 
 KIND = "backup"
 DEFAULT_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
@@ -313,6 +314,18 @@ def _retry_after_seconds(exc: BaseException) -> int:
     return 30
 
 
+def _resolve_now(now: datetime | Callable[[], datetime]) -> datetime:
+    """Allow a callable clock so retry/not_before math sees the handling instant."""
+    value = now() if callable(now) else now
+    if not isinstance(value, datetime):
+        raise BackupError("invalid_now")
+    return _aware(value)
+
+
+def _secret_in_bytes(data: bytes) -> bool:
+    return bool(SECRET_VALUE_RE.search(data.decode("utf-8", errors="replace")))
+
+
 class BackupDelivery:
     """Durable ``sendDocument`` state machine for one weekly backup."""
 
@@ -467,13 +480,14 @@ class BackupDelivery:
         thread_id: int | None,
         pieces: list[dict[str, Any]],
         caption: str,
-        now: datetime,
+        now: datetime | Callable[[], datetime],
         deadline: datetime | None = None,
     ) -> dict[str, Any]:
         """Deliver only still-undelivered safe pieces; never retries ambiguity."""
         root = backup_action_key(cycle_date, chat_id, thread_id)
         protocol_mid = protocol_message_id(self.repo, cycle_date, chat_id, thread_id)
         for piece in pieces:
+            current = _resolve_now(now)
             key = piece_action_key(root, piece)
             row = self.repo.conn.execute(
                 "SELECT state, payload_hash, attempts, not_before, message_id"
@@ -487,29 +501,37 @@ class BackupDelivery:
             if state != "prepared":
                 continue
             if row["payload_hash"] != piece["sha256"]:
-                self._finish(key, "not_delivered", now, error="payload_hash_mismatch")
+                self._finish(key, "not_delivered", current, error="payload_hash_mismatch")
                 continue
             not_before = _parse_iso(str(row["not_before"] or "")) if row["not_before"] else None
-            if not_before is not None and _aware(not_before) > _aware(now):
+            if not_before is not None and _aware(not_before) > _aware(current):
                 continue
-            if deadline is not None and _aware(now) >= _aware(deadline):
-                self._finish(key, "not_delivered", now, error="delivery_deadline")
+            if deadline is not None and _aware(current) >= _aware(deadline):
+                self._finish(key, "not_delivered", current, error="delivery_deadline")
+                continue
+            # safe_group_copy semantics: only group chats receive the private backup.
+            if not isinstance(chat_id, int) or chat_id >= 0:
+                self._finish(key, "not_delivered", current, error="recipient_not_group_chat")
                 continue
             path = Path(str(piece.get("path") or ""))
             try:
                 data = path.read_bytes()
             except OSError:
-                self._finish(key, "not_delivered", now, error="missing_payload_file")
+                self._finish(key, "not_delivered", current, error="missing_payload_file")
                 continue
             if sha256_bytes(data) != piece["sha256"]:
-                self._finish(key, "not_delivered", now, error="payload_bytes_changed")
+                self._finish(key, "not_delivered", current, error="payload_bytes_changed")
+                continue
+            # Never send token/key material into a group even if bytes are valid.
+            if _secret_in_bytes(data):
+                self._finish(key, "not_delivered", current, error="secret_value_in_group_copy")
                 continue
             with self.repo.tx() as c:
                 cur = c.execute(
                     "UPDATE yougile_delivery SET state='sending', attempts=attempts+1,"
                     " owner_pid=?, updated_at=?, last_error=NULL, not_before=NULL"
                     " WHERE action_key=? AND state='prepared'",
-                    (os.getpid(), _py_iso(now), key),
+                    (os.getpid(), _py_iso(current), key),
                 )
                 claimed = cur.rowcount == 1
                 attempts_row = c.execute(
@@ -519,7 +541,7 @@ class BackupDelivery:
             if not claimed:
                 continue
             if self.api is None:
-                self._finish(key, "not_delivered", now, error="no_telegram_api")
+                self._finish(key, "not_delivered", current, error="no_telegram_api")
                 continue
             extra: dict[str, Any] = {}
             if protocol_mid is not None:
@@ -538,33 +560,40 @@ class BackupDelivery:
                 continue
             mid = response.get("message_id") if isinstance(response, dict) else None
             if isinstance(mid, int):
-                self._finish(key, "delivered", now, message_id=mid)
+                self._finish(key, "delivered", _resolve_now(now), message_id=mid)
             else:
-                self._finish(key, "delivery_unknown", now, error="missing_message_id")
+                self._finish(
+                    key, "delivery_unknown", _resolve_now(now), error="missing_message_id"
+                )
         return self.summary(cycle_date=cycle_date, chat_id=chat_id, thread_id=thread_id)
 
     def _on_send_error(
-        self, key: str, exc: BaseException, now: datetime, attempts: int
+        self,
+        key: str,
+        exc: BaseException,
+        now: datetime | Callable[[], datetime],
+        attempts: int,
     ) -> None:
+        at = _resolve_now(now)
         _, status = _classify_error(exc)
         if status == 429:
             if attempts >= self.max_attempts:
-                self._finish(key, "not_delivered", now, error="rate_limited")
+                self._finish(key, "not_delivered", at, error="rate_limited")
                 return
             delay = _retry_after_seconds(exc)
-            next_at = _aware(now) + timedelta(seconds=delay)
+            next_at = at + timedelta(seconds=delay)
             with self.repo.tx() as c:
                 c.execute(
                     "UPDATE yougile_delivery SET state='prepared', owner_pid=NULL,"
                     " not_before=?, last_error=?, updated_at=? WHERE action_key=? AND state='sending'",
-                    (_py_iso(next_at), "rate_limited", _py_iso(now), key),
+                    (_py_iso(next_at), "rate_limited", _py_iso(at), key),
                 )
             return
         if status is not None and 400 <= status < 500 and status != 408:
             code = f"http_{status}"
-            self._finish(key, "not_delivered", now, error=code)
+            self._finish(key, "not_delivered", at, error=code)
             return
         # 5xx, 408, timeout, connection error, unknown exception: outcome is
         # ambiguous, therefore never retry automatically.
         code = f"http_{status}" if status is not None else type(exc).__name__
-        self._finish(key, "delivery_unknown", now, error=code)
+        self._finish(key, "delivery_unknown", at, error=code)

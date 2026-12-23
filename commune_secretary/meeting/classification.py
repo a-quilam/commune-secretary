@@ -244,7 +244,9 @@ class Classifier:
             # доступная история не показывает…»); при неполной истории
             # отсутствие не доказано (None)
             prior_disposition = (
-                False if self.recon.coverage_complete_for(card.task_uuid) else None
+                False
+                if self.recon.task_events_coverage_complete_for(card.task_uuid)
+                else None
             )
         elif disposition_events:
             prior_disposition = True

@@ -285,7 +285,10 @@ def extract_from_description(
                 undated_marked = undated_marked or _has_decision_marker(para)
                 continue
             body_question = _looks_like_question(body)
-            if (body_question or _looks_like_question(para)) and not _has_decision_marker(para):
+            # Вопрос-параграф — не запись решения, даже если в нём встречается
+            # слово-маркер («Когда приняли бюджет?»): маркер без пунктуации
+            # не делает вопрос подтверждённым решением.
+            if body_question or _looks_like_question(para):
                 out.diagnostics.append(
                     "DECISION_NOT_FOUND: dated question statement is not a decision"
                 )
@@ -376,7 +379,7 @@ def extract_from_description(
             )
             out.diagnostics.extend(diag)
         else:
-            if _looks_like_question(para) and not _has_decision_marker(para):
+            if _looks_like_question(para):
                 out.diagnostics.append(
                     "DECISION_NOT_FOUND: question/context statement is not a decision"
                 )

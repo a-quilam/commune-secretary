@@ -135,6 +135,41 @@ class Reconstruction:
             return not cov.errors
         return self.inp.coverage_complete
 
+    # Коды ошибок чтения ЧАТА (chat-сообщения) — не источники событий
+    # перемещений. История перемещений приходит отдельным запросом
+    # (task-events) и может быть получена полностью даже при недоступном чате.
+    CHAT_SOURCE_ERROR_CODES = frozenset(
+        {
+            "chat_unavailable",
+            "chat_pagination_incomplete",
+            "chat_total_invalid",
+            "chat_total_mismatch",
+            "chat_messages_invalid",
+            "chat_messages_missing",
+            "chat_cursor_repeated",
+            "chat_page_repeated",
+            "message_duplicate_conflict",
+        }
+    )
+
+    def task_events_coverage_complete_for(self, task_uuid: str) -> bool:
+        """Полнота истории перемещений (task-events) карточки.
+
+        В отличие от coverage_complete_for, ошибки чтения чата не обнуляют
+        покрытие: они относятся к chat-сообщениям, а не к событиям карточки.
+        Ошибки карточки/истории/интервала по-прежнему делают покрытие неполным.
+        """
+        if self.inp.card_coverage:
+            cov = self.coverage_for(task_uuid)
+            if cov is None:
+                return self.inp.coverage_complete
+            if not cov.card_fetched or not cov.history_fetched or not cov.interval_covered:
+                return False
+            return not any(
+                err not in self.CHAT_SOURCE_ERROR_CODES for err in cov.errors
+            )
+        return self.inp.coverage_complete
+
     def card_source_unavailable(self, task_uuid: str, *reasons: str) -> bool:
         cov = self.coverage_for(task_uuid)
         if cov is None:
@@ -181,7 +216,7 @@ class Reconstruction:
                 history_all,
                 self.inp.start,
                 captured_at=captured_at,
-                coverage_complete=self.coverage_complete_for(task_uuid),
+                coverage_complete=self.task_events_coverage_complete_for(task_uuid),
                 value_of=lambda e: e.new_column_id,
             )
             if hv.proven:
@@ -210,7 +245,7 @@ class Reconstruction:
             # неполнота истории — только когда источник неполный; при полном
             # покрытии пустая история есть доказанное отсутствие событий
             # (ТЗ §18.5 п.3), а не дефект источника
-            if not self.coverage_complete_for(task_uuid):
+            if not self.task_events_coverage_complete_for(task_uuid):
                 tl.reconstruction_notes.append("TASK_HISTORY_INCOMPLETE: no events available")
             else:
                 tl.reconstruction_notes.append("TASK_HISTORY_EMPTY: no events in available history")
@@ -324,7 +359,7 @@ class Reconstruction:
             full_history,
             start,
             captured_at=self.inp.captured_at or self.inp.collection_boundary,
-            coverage_complete=self.coverage_complete_for(task_uuid),
+            coverage_complete=self.task_events_coverage_complete_for(task_uuid),
             value_of=lambda e: e.new_column_id,
         )
         if hv.proven and hv.reason != "OBJECT_NOT_EXISTING_AT_CUT":

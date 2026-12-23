@@ -31,7 +31,7 @@ from commune_secretary.backup_weekly import (
 from commune_secretary.clock import FakeClock
 from commune_secretary.storage import Repo, connect
 from commune_secretary.yougile_backup import BackupError, encode
-from tests.fake_env import FakeApi
+from tests.fake_env import FakeApi, TelegramError
 
 MSK = ZoneInfo("Europe/Moscow")
 PROJECT = "00000000-0000-4000-8000-000000000001"
@@ -606,3 +606,135 @@ async def test_schedule_from_pilot_uses_existing_runtime_single_task(tmp_path):
     # A still-running task is reused rather than spawning a second worker.
     pilot2 = SimpleNamespace()
     assert schedule_from_pilot(pilot2).__class__ is asyncio.Task
+
+
+def test_validate_detects_dangling_nested_page_cursor(tmp_path):
+    captured = _capture(tmp_path / "capture", FakeSource())
+    backup_path = Path(captured["backup_path"])
+    manifest_path = Path(captured["manifest_path"])
+    snapshot = json.loads(backup_path.read_text(encoding="utf-8"))
+    snapshot["boards"][1]["pages"][0]["nextCursor"] = "29978"
+    raw = encode(snapshot)
+    sha = hashlib.sha256(raw).hexdigest()
+    backup_path.write_bytes(raw)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["sha256"] = sha
+    manifest["size_bytes"] = len(raw)
+    for piece in manifest["delivery"]["pieces"]:
+        if piece["role"] == "backup":
+            piece["sha256"] = sha
+            piece["size"] = len(raw)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    report = validate_backup(manifest_path)
+    assert report["ok"] is True
+    assert report["complete"] is False
+    assert {
+        "stage": "page",
+        "entity": PAGE,
+        "code": "dangling_page_cursor",
+    } in report["diagnostics"]
+
+
+@pytest.mark.asyncio
+async def test_runner_refuses_personal_chat_without_sending(tmp_path):
+    repo = Repo(connect(str(tmp_path / "state.db")))
+    api = FakeApi()
+    clock = FakeClock(datetime(2026, 12, 23, 6, 5, tzinfo=MSK))
+    settings = SimpleNamespace(
+        target_chat_id=123456789,
+        target_thread_id=None,
+        yougile_artifacts_dir=str(tmp_path / "artifacts"),
+    )
+    runner = backup_weekly.WeeklyBackupRunner(
+        repo=repo,
+        api=api,
+        settings=settings,
+        clock=clock,
+        source_factory=lambda: FakeSource(),
+        base_dir=tmp_path / "artifacts" / "backup",
+        environ={"SECRETARY_YOUGILE_PROJECT_ID": PROJECT},
+    )
+    result = await runner.tick(clock.now(), cycle_date=CYCLE)
+    assert result["state"] == "not_delivered"
+    assert api.calls == []
+    row = repo.conn.execute(
+        "SELECT state, last_error FROM yougile_delivery"
+        " WHERE cycle_date=? AND kind='backup'",
+        (CYCLE,),
+    ).fetchone()
+    assert row["state"] == "not_delivered"
+    assert row["last_error"] == "recipient_not_group_chat"
+
+    again = await runner.tick(clock.now() + timedelta(minutes=1), cycle_date=CYCLE)
+    assert again["state"] == "not_delivered"
+    assert api.calls == []
+
+
+@pytest.mark.asyncio
+async def test_runner_refuses_piece_with_secret_bytes(tmp_path):
+    repo = Repo(connect(str(tmp_path / "state.db")))
+    api = FakeApi()
+    clock = FakeClock(datetime(2026, 12, 23, 6, 5, tzinfo=MSK))
+    settings = SimpleNamespace(
+        target_chat_id=-1009000000001,
+        target_thread_id=None,
+        yougile_artifacts_dir=str(tmp_path / "artifacts"),
+    )
+    source = FakeSource(description="password=synthetic-not-real-0000")
+    runner = backup_weekly.WeeklyBackupRunner(
+        repo=repo,
+        api=api,
+        settings=settings,
+        clock=clock,
+        source_factory=lambda: source,
+        base_dir=tmp_path / "artifacts" / "backup",
+        environ={"SECRETARY_YOUGILE_PROJECT_ID": PROJECT},
+    )
+    result = await runner.tick(clock.now(), cycle_date=CYCLE)
+    assert result["state"] == "not_delivered"
+    assert api.calls == []
+    row = repo.conn.execute(
+        "SELECT state, last_error, payload_hash FROM yougile_delivery"
+        " WHERE cycle_date=? AND kind='backup'",
+        (CYCLE,),
+    ).fetchone()
+    assert row["state"] == "not_delivered"
+    assert row["last_error"] == "secret_value_in_group_copy"
+    assert row["payload_hash"] == result["sha256"]
+
+
+@pytest.mark.asyncio
+async def test_runner_429_uses_fresh_clock_after_long_capture(tmp_path):
+    repo = Repo(connect(str(tmp_path / "state.db")))
+    api = FakeApi()
+    api.fail("sendDocument", TelegramError(429, "Too Many Requests", retry_after=30))
+    clock = FakeClock(datetime(2026, 12, 23, 6, 5, tzinfo=MSK))
+    settings = SimpleNamespace(
+        target_chat_id=-1009000000001,
+        target_thread_id=None,
+        yougile_artifacts_dir=str(tmp_path / "artifacts"),
+    )
+
+    def slow_factory():
+        clock.advance(seconds=600)
+        return FakeSource()
+
+    runner = backup_weekly.WeeklyBackupRunner(
+        repo=repo,
+        api=api,
+        settings=settings,
+        clock=clock,
+        source_factory=slow_factory,
+        base_dir=tmp_path / "artifacts" / "backup",
+        environ={"SECRETARY_YOUGILE_PROJECT_ID": PROJECT},
+    )
+    result = await runner.tick(clock.now(), cycle_date=CYCLE)
+    assert result["state"] == "retry"
+    row = repo.conn.execute(
+        "SELECT state, not_before FROM yougile_delivery"
+        " WHERE cycle_date=? AND kind='backup'",
+        (CYCLE,),
+    ).fetchone()
+    assert row["state"] == "prepared"
+    assert row["not_before"] == (clock.now() + timedelta(seconds=30)).isoformat()

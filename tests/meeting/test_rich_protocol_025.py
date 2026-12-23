@@ -7,6 +7,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
+from commune_secretary.meeting import rich_protocol as rich_protocol_module
 from commune_secretary.meeting.models import (
     Completeness,
     Decision,
@@ -45,7 +48,16 @@ TEAM_BASE = "https://yougile.com/team/syn-base"
 UUID_1 = "11111111-1111-4111-8111-111111111111"
 UUID_2 = "22222222-2222-4222-8222-222222222222"
 UUID_3 = "33333333-3333-4333-8333-333333333333"
+STICKER_STATUS_UUID = "aaaaaaaa-1111-4111-8111-111111111111"
+STICKER_OWNER_UUID = "bbbbbbbb-2222-4222-8222-222222222222"
 MSK = UTC  # datetime values are synthetic; only formatting matters here
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_sticker_mapping(monkeypatch):
+    # Тест не должен зависеть от реальных config-UUID стикеров проекта.
+    monkeypatch.setattr(rich_protocol_module, "STATUS_STICKER_UUID", STICKER_STATUS_UUID)
+    monkeypatch.setattr(rich_protocol_module, "OWNER_STICKER_UUID", STICKER_OWNER_UUID)
 
 
 def _coverage(uuid: str, **overrides) -> CardCoverage:
@@ -87,8 +99,8 @@ def _q1() -> Question:
         "Полив газона",
         description,
         stickers={
-            "e4602ef0-0728-4e72-a9f3-f4f3af31811d": "готово",
-            "067b1910-403f-481f-84a5-2bcc1438ca4d": "Иван",
+            STICKER_STATUS_UUID: "готово",
+            STICKER_OWNER_UUID: "Иван",
         },
     )
     return Question(
@@ -173,6 +185,18 @@ def _doc(*, questions=None, header=None, duties=None, coverage_complete=True):
         meeting=model,
         generated_from_version="0.2.5-synthetic",
     ), coverage
+
+
+def test_rich_protocol_025_wide_table_note_is_excluded_from_strict_text():
+    cols = "| " + " | ".join(f"К{i}" for i in range(21)) + " |"
+    sep = "| " + " | ".join("---" for _ in range(21)) + " |"
+    row = "| " + " | ".join(f"У{i}" for i in range(21)) + " |"
+    doc, coverage = _doc(duties=[DutyBlock(kind="table", text=cols + "\n" + sep + "\n" + row)])
+    strict = render_digest_strict_text(doc, coverage=coverage, team_base=TEAM_BASE)
+    assert "приложен файлом" not in strict
+    assert "К0" in strict and "У20" in strict
+    rich_text = visible_text(build_full_rich_message(doc, coverage=coverage, team_base=TEAM_BASE))
+    assert "20 столбцов" in rich_text
 
 
 def _all_nodes(message: dict):

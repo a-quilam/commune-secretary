@@ -266,11 +266,16 @@ def test_semantic_check_requires_decision_claim_for_decision_assertion():
     }
     assert validate_digest(output, ev)
     assert not semantic_check(output, ev)
+    negated_ev = [
+        SourceRecord(
+            id="c", text="Решение не принято; обсудили полив газона.", kind="context", provenance="current"
+        )
+    ]
     negated = {
         "summary": "Вопрос рассмотрен, решение не принято.",
-        "claims": [{"record_id": "c", "quote": ev[0].text, "kind": "context"}],
+        "claims": [{"record_id": "c", "quote": negated_ev[0].text, "kind": "context"}],
     }
-    assert semantic_check(negated, ev)
+    assert semantic_check(negated, negated_ev)
 
 
 def test_validate_rejects_fabricated_number_and_citation():

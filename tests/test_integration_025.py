@@ -14,7 +14,9 @@ from dataclasses import replace
 
 import pytest
 
+from commune_secretary.clock import FakeClock
 from commune_secretary.meeting import digest as digest_mod
+from commune_secretary.yougile.mcp_source import MCPSource
 from commune_secretary.yougile.models import (
     BoardEvent,
     CardCoverage,
@@ -22,7 +24,7 @@ from commune_secretary.yougile.models import (
     EventType,
     Task,
 )
-from commune_secretary.yougile.source import Result
+from commune_secretary.yougile.source import Result, RetryPolicy
 from tests.fake_env import TelegramError
 from tests.test_yougile_pilot import (
     CHAT,
@@ -304,6 +306,104 @@ async def test_backup_hook_exception_does_not_block_protocol(tmp_path, monkeypat
     await p.tick(msk(2026, 12, 23, 6, 0))
     assert p._cycle_row()["protocol_state"] == "delivered"
     assert len([c for c in api.calls if c.method == "sendRichMessage"]) == 1
+
+
+def test_mcp_source_real_chat_shape_produces_full_card_coverage():
+    """Интеграция MCPSource -> CardData: реальная форма get_task_data.
+
+    Верхнеуровневые ключи taskFullInfo/nextCursor/totalMessages; сообщения
+    только внутри taskFullInfo.messages. Карточка должна получить чат
+    (chat_available=True) и не иметь chat_unavailable/TASK_HISTORY_INCOMPLETE.
+    """
+    board_id = "22222222-2222-4222-8222-222222222222"
+    project_id = "33333333-3333-4333-8333-333333333333"
+
+    class Transport:
+        def post(self, url, payload, headers, timeout):
+            method = payload.get("method")
+            if method == "initialize":
+                return (
+                    200,
+                    {"result": {"protocolVersion": "2025-06-18"}},
+                    {"mcp-session-id": "s1"},
+                    "",
+                )
+            if method == "notifications/initialized":
+                return 200, {"result": {}}, {}, ""
+            if method == "tools/list":
+                tools = [
+                    {"name": "get_task_data"},
+                    {"name": "get_task_history"},
+                ]
+                return 200, {"result": {"tools": tools}}, {}, ""
+            if method == "tools/call":
+                name = payload["params"]["name"]
+                args = payload["params"].get("arguments") or {}
+                if name == "get_task_data":
+                    if args.get("cursor") is None:
+                        messages = [
+                            {"id": "m2", "text": "Задача 1: сообщение 2"},
+                            {"id": "m3", "text": "Задача 1: сообщение 3"},
+                        ]
+                        nested_cursor = "older"
+                    else:
+                        messages = [
+                            {"id": "m0", "text": "Задача 1: сообщение 0"},
+                            {"id": "m1", "text": "Задача 1: сообщение 1"},
+                            {"id": "m2", "text": "Задача 1: сообщение 2"},
+                        ]
+                        nested_cursor = None
+                    body = {
+                        "taskFullInfo": {
+                            "id": UUID_Q,
+                            "title": "Задача 1",
+                            "description": "<p>Задача 1</p>",
+                            "boardId": board_id,
+                            "projectId": project_id,
+                            "messagesCount": 4,
+                            "messages": messages,
+                        },
+                        "nextCursor": nested_cursor,
+                        "totalMessages": 4,
+                    }
+                elif name == "get_task_history":
+                    body = {
+                        "events": [],
+                        "nextCursor": None,
+                        "pageSize": 100,
+                        "taskId": UUID_Q,
+                    }
+                else:
+                    raise AssertionError(f"unexpected tool {name}")
+                return (
+                    200,
+                    {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}},
+                    {},
+                    "",
+                )
+            raise AssertionError(f"unexpected method {method}")
+
+    src = MCPSource(
+        lambda: "token",
+        transport=Transport(),
+        retry=RetryPolicy(max_attempts=1, sleep=lambda s: None),
+        clock=FakeClock(msk(2026, 12, 22, 21, 0)),
+    )
+    src.initialize()
+    card = src.read_card(
+        UUID_Q,
+        since=msk(2026, 12, 15, 6, 0),
+        until=msk(2026, 12, 23, 6, 0),
+        board_uuid=board_id,
+        project_uuid=project_id,
+    )
+    assert card.coverage.card_fetched is True
+    assert card.coverage.chat_available is True
+    assert card.coverage.history_fetched is True
+    assert card.coverage.interval_covered is True
+    assert card.coverage.errors == []
+    assert [m["id"] for m in card.messages] == ["m0", "m1", "m2", "m3"]
+    assert card.task is not None and card.task.title == "Задача 1"
 
 
 def test_digest_contract_names(tmp_path):

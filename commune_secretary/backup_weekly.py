@@ -48,7 +48,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -66,7 +65,14 @@ from .backup_delivery import (
 )
 from .clock import SystemClock
 from .storage import Repo
-from .yougile_backup import BackupError, atomic_write, collect, encode, group_copy
+from .yougile_backup import (
+    SECRET_VALUE_RE,
+    BackupError,
+    atomic_write,
+    collect,
+    encode,
+    group_copy,
+)
 
 log = logging.getLogger(__name__)
 
@@ -77,12 +83,7 @@ MANIFEST_VERSION = 1
 ENV_PROJECT_NAMES = ("SECRETARY_YOUGILE_PROJECT_ID", "YOUGILE_PROJECT_ID")
 META_CAPTURED_PREFIX = "yougile_backup_captured:"
 
-_SECRET_VALUE_RE = re.compile(
-    r"(?i)(?:bearer\s+[a-z0-9._-]{8,}"
-    r"|\b\d{6,12}:[a-z0-9_-]{30,}\b"
-    r"|-----begin [a-z ]*private key-----"
-    r"|\b(?:token|password|secret|api[_-]?key)\s*[:=]\s*\S{6,})"
-)
+_SECRET_VALUE_RE = SECRET_VALUE_RE
 _PRIVATE_KEY_NAMES = {
     "email",
     "phone",
@@ -449,12 +450,21 @@ def validate_backup(manifest_path: Path | str) -> dict[str, Any]:
         raise BackupError("coverage_mismatch")
     if not isinstance(snapshot.get("boards"), list):
         raise BackupError("invalid_boards")
+    dangling_page_cursors: list[str] = []
+    diagnostics: list[dict[str, Any]] = []
     for board in snapshot["boards"]:
         if not isinstance(board, dict) or not isinstance(board.get("board"), dict):
             raise BackupError("invalid_board_entry")
         for field in ("tasks", "pages", "stickers", "events"):
             if not isinstance(board.get(field), list):
                 raise BackupError("invalid_board_" + field)
+        for page in board["pages"]:
+            if isinstance(page, dict) and page.get("nextCursor") is not None:
+                page_id = str(page.get("id") or "")
+                dangling_page_cursors.append(page_id)
+                diagnostics.append(
+                    {"stage": "page", "entity": page_id, "code": "dangling_page_cursor"}
+                )
 
     delivery = manifest["delivery"]
     pieces = delivery.get("pieces") if isinstance(delivery, dict) else None
@@ -497,10 +507,11 @@ def validate_backup(manifest_path: Path | str) -> dict[str, Any]:
         "ok": True,
         "cycle_date": manifest["cycle_date"],
         "sha256": manifest["sha256"],
-        "complete": bool(manifest["complete"]),
+        "complete": bool(manifest["complete"]) and not dangling_page_cursors,
         "coverage": manifest["coverage"],
         "multipart": bool(delivery.get("multipart")),
         "restore_instructions": manifest.get("restore_instructions"),
+        "diagnostics": diagnostics,
     }
 
 
@@ -673,6 +684,11 @@ class WeeklyBackupRunner:
                 "state": "not_configured",
                 "manifest_path": str(manifest_path),
             }
+        # Fresh time at each send/error-handling point: secs spent in capture or
+        # a long send must not be swallowed by the stale pre-capture `current`.
+        fresh_now: Callable[[], datetime] = (
+            self.clock.now if self.clock is not None else (lambda: current)
+        )
         try:
             awaited = self.delivery.ensure_plan(
                 cycle_date=cycle,
@@ -698,7 +714,7 @@ class WeeklyBackupRunner:
                 thread_id=thread_id,
                 pieces=pieces,
                 caption=backup_caption(cycle),
-                now=current,
+                now=fresh_now,
                 deadline=None,
             )
         except BackupError as exc:

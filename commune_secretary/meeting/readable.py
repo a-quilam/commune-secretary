@@ -37,6 +37,7 @@ _BLOCK_TAGS = {
     "pre",
 }
 _SKIP_TAGS = {"script", "style"}
+_CELL_TAGS = {"td", "th"}
 _KNOWN_TAGS = _BLOCK_TAGS | {
     "table",
     "td",
@@ -69,6 +70,9 @@ class _ReadableParser(HTMLParser):
         if self._skip_depth:
             return
         if t in _KNOWN_TAGS:
+            if t in _CELL_TAGS and self.parts and not self.parts[-1].endswith((" ", "\n", "\t")):
+                # Соседние ячейки таблицы не должны склеиваться в одно слово/число.
+                self.parts.append(" ")
             if t in _BLOCK_TAGS:
                 if self.parts and not self.parts[-1].endswith("\n"):
                     self.parts.append("\n")

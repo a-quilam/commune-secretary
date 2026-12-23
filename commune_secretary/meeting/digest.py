@@ -132,6 +132,7 @@ _NEGATED_DECISION_RE = re.compile(
     r"назначен\w*|запрещ\w*|разреш\w*)\b",
     re.I,
 )
+_NEGATION_RE = re.compile(r"(?<!\w)не(?!\w)", re.I)
 _FENCES_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
 _KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -260,7 +261,27 @@ def semantic_check(output: dict[str, Any], evidence: list[SourceRecord]) -> bool
         kinds = {c["kind"] for c in output["claims"]}
         if not kinds & {"current_decision", "recorded_decision"}:
             return False
-    return True
+    summary_outside = summary
+    quoted_negated = False
+    for claim in output["claims"]:
+        quote = _flat(claim["quote"])
+        if not quote:
+            continue
+        variants = [quote]
+        core = quote.strip(" .,:;!?…")
+        if core and core != quote:
+            variants.append(core)
+        for variant in variants:
+            pattern = re.compile(re.escape(variant), re.I)
+            if not pattern.search(summary_outside):
+                continue
+            if _NEGATION_RE.search(variant):
+                quoted_negated = True
+            summary_outside = pattern.sub(" ", summary_outside)
+            break
+    summary_negated = bool(_NEGATION_RE.search(summary_outside)) or quoted_negated
+    evidence_negated = any(_NEGATION_RE.search(record.text) for record in evidence)
+    return summary_negated == evidence_negated
 
 
 def extractive_digest(
@@ -577,7 +598,7 @@ def evidence_from_question(
         record = SourceRecord(id=f"dec{i}", text=text, kind=kind, provenance=provenance)
         candidates.append((text, record, 1))
 
-    prov_rank = {"current": 3, "unknown": 2, "historical": 1}
+    prov_rank = {"current": 3, "historical": 2, "unknown": 1}
     chosen: dict[str, tuple[int, SourceRecord, int]] = {}
     order: list[str] = []
     for key, record, is_decision in candidates:

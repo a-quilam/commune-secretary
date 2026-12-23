@@ -7,12 +7,23 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 
 Call = Callable[[str, dict], dict]
+
+# Token/key shapes prohibited in group-chat copies and outbound backup pieces.
+SECRET_VALUE_RE = re.compile(
+    r"(?i)(?:bearer\s+[a-z0-9._-]{8,}"
+    r"|\b\d{6,12}:[a-z0-9_-]{30,}\b"
+    r"|-----begin [a-z ]*private key-----"
+    r"|\b(?:token|password|secret|api[_-]?key)\s*[:=]\s*\S{6,})"
+)
+
+_PAGE_STABILITY_FIELDS = ("updatedAt", "title", "parentId")
 
 
 class BackupError(ValueError):
@@ -104,59 +115,80 @@ def get_task(call: Call, uid: str, project: str, board: str) -> dict:
     return first
 
 
+def _next_page_cursor(response: dict) -> str | None:
+    """Курсор следующего чанка kb_get_page в обеих формах ответа сервера.
+
+    Реальный сервер кладёт offset-курсор внутрь ``page.nextCursor`` для
+    больших страниц; пагинированная форма может дублировать его на верхнем
+    уровне. Разные непустые курсоры — противоречивый ответ, его не угадываем.
+    """
+    top = response.get("nextCursor")
+    page = response.get("page")
+    nested = page.get("nextCursor") if isinstance(page, dict) else None
+    if top is not None and nested is not None and top != nested:
+        raise BackupError("conflicting_page_cursors")
+    return top if top is not None else nested
+
+
 def get_page(call: Call, uid: str, project: str, board: str) -> dict:
     """Читает страницу KB; поддерживает обе формы ответа сервера.
 
-    Реальный MCP-сервер отвечает {page, structuredContent} без nextCursor
-    (страница одним куском); пагинированная форма ({page, nextCursor})
-    тоже валидна. Живая проба 23.12.2026 показала: только пагинированная
-    форма давала invalid_response на всех 49 страницах.
+    Одночастная форма: {page, structuredContent} без nextCursor. Пагинация:
+    верхнеуровневый nextCursor и/или page.nextCursor (живая форма больших
+    страниц, offset внутри page). Докручиваются оба курсора до null; смена
+    stability-полей страницы между чанками — ошибка.
     """
     first = None
     chunks = []
     response = call("kb_get_page", {"id": uid, "cursor": None})
-    if not isinstance(response, dict):
+    if not isinstance(response, dict) or response.get("isError"):
         raise BackupError("invalid_response")
-    if "nextCursor" not in response:
-        # одночастная форма: сервер вернул страницу целиком
-        p = response.get("page")
+    if not isinstance(response.get("page"), dict):
+        raise BackupError("invalid_response")
+    paginated = "nextCursor" in response or _next_page_cursor(response) is not None
+    responses = _iter_page_chunks(call, uid, response) if paginated else iter([response])
+    for item in responses:
+        p = item.get("page")
         if not isinstance(p, dict) or p.get("id") != uid or not isinstance(p.get("content"), str):
             raise BackupError("wrong_page")
         require_scope(p, project, board)
-        first = dict(p)
+        if first is None:
+            first = dict(p)
+        elif any(p.get(k) != first.get(k) for k in _PAGE_STABILITY_FIELDS):
+            raise BackupError("page_changed_during_read")
         chunks.append(p["content"])
-    else:
-        # пагинированная форма (как в фикстурах и в ЧЗ)
-        for response in _iter_page_chunks(call, uid, response):
-            p = response.get("page")
-            if not isinstance(p, dict) or p.get("id") != uid or not isinstance(p.get("content"), str):
-                raise BackupError("wrong_page")
-            require_scope(p, project, board)
-            if first is None:
-                first = dict(p)
-            elif any(p.get(k) != first.get(k) for k in ("updatedAt", "title", "parentId")):
-                raise BackupError("page_changed_during_read")
-            chunks.append(p["content"])
     if first is None:
         raise BackupError("empty_page")
     first["content"] = "".join(chunks)
+    if "nextCursor" in first:
+        # Курсор исчерпан этим чтением; висячий курсор в артефакте запрещён.
+        first["nextCursor"] = None
     return first
 
 
 def _iter_page_chunks(call: Call, uid: str, first_response: dict) -> Iterator[dict]:
-    """Итератор пагинированных chunk-ответов kb_get_page (ЧЗ-форма)."""
-    cursor = first_response.get("nextCursor")
+    """Итератор chunk-ответов kb_get_page: top-level и page.nextCursor."""
+    first_page = first_response.get("page")
+    if not isinstance(first_page, dict):
+        raise BackupError("invalid_response")
+    first_stable = tuple(first_page.get(k) for k in _PAGE_STABILITY_FIELDS)
     yield first_response
+    cursor = _next_page_cursor(first_response)
     seen: set[str] = set()
     while cursor is not None:
         if not isinstance(cursor, str) or not cursor or cursor in seen:
             raise BackupError("invalid_or_repeated_cursor")
         seen.add(cursor)
         obj = call("kb_get_page", {"id": uid, "cursor": cursor})
-        if not isinstance(obj, dict) or obj.get("isError") or "nextCursor" not in obj or "page" not in obj:
+        if not isinstance(obj, dict) or obj.get("isError") or "page" not in obj:
             raise BackupError("invalid_response")
+        p = obj.get("page")
+        if not isinstance(p, dict):
+            raise BackupError("invalid_response")
+        if tuple(p.get(k) for k in _PAGE_STABILITY_FIELDS) != first_stable:
+            raise BackupError("page_changed_during_read")
         yield obj
-        cursor = obj["nextCursor"]
+        cursor = _next_page_cursor(obj)
 
 
 

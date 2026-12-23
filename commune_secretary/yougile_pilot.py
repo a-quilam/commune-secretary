@@ -1566,6 +1566,16 @@ class YougilePilot:
             keys.append(f"{base}:attachment")
         return keys
 
+    def _settle_protocol_strict_text(self, now: datetime, base: str, target: str) -> None:
+        """Close a leftover :strict_text row when the cycle is already terminal."""
+        with self.repo.tx() as c:
+            c.execute(
+                "UPDATE yougile_delivery SET state=?, last_error=COALESCE(last_error, ?),"
+                " owner_pid=NULL, claimed_key=NULL, updated_at=?"
+                " WHERE action_key=? AND state IN ('prepared','retry','sending')",
+                (target, "protocol_closed", _py_iso(now), base + ":strict_text"),
+            )
+
     def _sync_protocol_state_from_ledger(self, now: datetime) -> None:
         row = self._cycle_row()
         if row is None:
@@ -1576,6 +1586,11 @@ class YougilePilot:
         thread_id = getattr(self.settings, "target_thread_id", None)
         base = action_key("protocol", self.pilot_date, f"{chat_id}:{thread_id}")
         current = row["protocol_state"] or ""
+        if current in ("delivered", "delivery_unknown", "rich_rejected"):
+            self._settle_protocol_strict_text(
+                now, base, "not_delivered" if current == "rich_rejected" else current
+            )
+            return
         if current not in ("ready", "sending", "retry", "not_delivered"):
             return
         try:
@@ -1608,14 +1623,17 @@ class YougilePilot:
                         return
                 else:
                     target = "delivered"
+                self._settle_protocol_strict_text(now, base, target)
                 if current != target:
                     self._update_cycle(now, protocol_state=target)
                 return
             if fb["state"] == "delivery_unknown":
+                self._settle_protocol_strict_text(now, base, "delivery_unknown")
                 if current != "delivery_unknown":
                     self._update_cycle(now, protocol_state="delivery_unknown")
                 return
             if fb["state"] in ("not_delivered", "rich_rejected"):
+                self._settle_protocol_strict_text(now, base, "not_delivered")
                 if current != "not_delivered":
                     self._update_cycle(now, protocol_state="not_delivered")
                 return
@@ -1632,6 +1650,8 @@ class YougilePilot:
             )
         }
         if not rows:
+            if current == "not_delivered":
+                self._settle_protocol_strict_text(now, base, "not_delivered")
             return
         states = [rows.get(k) for k in keys]
         if all(s == "delivered" for s in states):
@@ -1643,7 +1663,13 @@ class YougilePilot:
         elif any(s == "not_delivered" for s in states):
             target = "not_delivered"
         else:
+            if current == "not_delivered":
+                self._settle_protocol_strict_text(now, base, "not_delivered")
             return
+        if target == "rich_rejected":
+            self._settle_protocol_strict_text(now, base, "not_delivered")
+        else:
+            self._settle_protocol_strict_text(now, base, target)
         if current != target:
             self._update_cycle(now, protocol_state=target)
 
@@ -5069,7 +5095,13 @@ class YougilePilot:
             return "unavailable"
         now = self._fresh_now(now)
         if now > self.bounds["protocol_retry_until"]:
-            self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+            self._finish_action(
+                key,
+                now,
+                state="not_delivered",
+                error="protocol_window_closed",
+                from_states=("prepared", "retry", "sending"),
+            )
             return "not_delivered"
         if not self._claim_action(key, now):
             lrow = self.repo.conn.execute(
@@ -5080,7 +5112,13 @@ class YougilePilot:
             return "delivery_unknown"
         now = self._fresh_now(now)
         if now > self.bounds["protocol_retry_until"]:
-            self._finish_action(key, now, state="not_delivered", error="protocol_window_closed")
+            self._finish_action(
+                key,
+                now,
+                state="not_delivered",
+                error="protocol_window_closed",
+                from_states=("prepared", "retry", "sending"),
+            )
             return "not_delivered"
         try:
             if len(text) <= 4000:

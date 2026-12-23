@@ -327,6 +327,12 @@ def rewind_field(
     if before:
         return HistoricalValue(_value_key(before[-1]), True, "REWIND_VERIFIED")
 
+    if created_after:
+        # доказанный add после cut: объект ещё не существовал (проверяется
+        # раньше after-move, иначе first.previous_column_id вернул бы колонку
+        # карточки, которой на момент cut ещё не было)
+        return HistoricalValue(None, True, "OBJECT_NOT_EXISTING_AT_CUT")
+
     after = [
         ev
         for ev in ordered
@@ -338,8 +344,5 @@ def rewind_field(
         if prev is not None:
             return HistoricalValue(prev, True, "REWIND_VERIFIED")
         return HistoricalValue(None, False, "HISTORY_COVERAGE_UNKNOWN")
-    if created_after:
-        # доказанный add после cut: объект ещё не существовал
-        return HistoricalValue(None, True, "OBJECT_NOT_EXISTING_AT_CUT")
     # между cut и captured_at переходов нет: при полном охвате значение = текущее
     return HistoricalValue(current, True, "REWIND_VERIFIED")

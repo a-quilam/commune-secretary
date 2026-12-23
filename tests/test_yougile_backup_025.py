@@ -153,6 +153,47 @@ class BackupTests(unittest.TestCase):
 
         self.assertEqual([m["id"] for m in get_task(f, T, P, B)["messages"]], [1, 2])
 
+    def test_task_data_real_shape_messages_inside_task_full_info(self):
+        """Реальная форма get_task_data: messages только в taskFullInfo.messages.
+
+        Верхнеуровневые ключи — taskFullInfo/nextCursor/totalMessages; отдельного
+        top-level messages нет (probe 16.12).
+        """
+        pid = "11111111-1111-4111-8111-111111111111"
+        bid = "22222222-2222-4222-8222-222222222222"
+        tid = "33333333-3333-4333-8333-333333333333"
+
+        def f(k, a):
+            self.assertEqual(k, "get_task_data")
+            newer = a["cursor"] is None
+            messages = (
+                [
+                    {"id": "m2", "text": "Задача 1: сообщение 2"},
+                    {"id": "m3", "text": "Задача 1: сообщение 3"},
+                ]
+                if newer
+                else [
+                    {"id": "m0", "text": "Задача 1: сообщение 0"},
+                    {"id": "m1", "text": "Задача 1: сообщение 1"},
+                ]
+            )
+            return {
+                "taskFullInfo": task(
+                    id=tid,
+                    projectId=pid,
+                    boardId=bid,
+                    title="Задача 1",
+                    messagesCount=4,
+                    messages=messages,
+                ),
+                "nextCursor": "older" if newer else None,
+                "totalMessages": 4,
+            }
+
+        got = get_task(f, tid, pid, bid)
+        self.assertEqual([m["id"] for m in got["messages"]], ["m0", "m1", "m2", "m3"])
+        self.assertEqual(got["messagesCount"], 4)
+
     def test_chat_count_mismatch(self):
         with self.assertRaises(BackupError):
             get_task(
@@ -195,6 +236,87 @@ class BackupTests(unittest.TestCase):
             return {
                 "nextCursor": "next" if a["cursor"] is None else None,
                 "page": doc(updatedAt=str(a["cursor"])),
+            }
+
+        with self.assertRaises(BackupError):
+            get_page(f, D, P, K)
+
+    def test_page_follows_top_level_and_nested_cursors(self):
+        pid = "11111111-1111-4111-8111-111111111111"
+        bid = "22222222-2222-4222-8222-222222222222"
+        did = "44444444-4444-4444-8444-444444444444"
+        seen = []
+
+        def f(k, a):
+            assert k == "kb_get_page" and a["id"] == did
+            cursor = a["cursor"]
+            seen.append(cursor)
+            base = {
+                "id": did,
+                "projectId": pid,
+                "boardId": bid,
+                "updatedAt": "2026-12-23T06:00:00+03:00",
+            }
+            if cursor is None:
+                return {
+                    "nextCursor": "top-2",
+                    "page": {**base, "content": "A", "nextCursor": "top-2"},
+                }
+            if cursor == "top-2":
+                return {
+                    "nextCursor": None,
+                    "page": {**base, "content": "B", "nextCursor": "nested-3"},
+                }
+            assert cursor == "nested-3"
+            return {
+                "page": {**base, "content": "C", "nextCursor": None},
+                "structuredContent": {},
+            }
+
+        got = get_page(f, did, pid, bid)
+        self.assertEqual(got["content"], "ABC")
+        self.assertIsNone(got["nextCursor"])
+        self.assertEqual(seen, [None, "top-2", "nested-3"])
+
+    def test_page_nested_cursor_change_detected(self):
+        pid = "11111111-1111-4111-8111-111111111111"
+        bid = "22222222-2222-4222-8222-222222222222"
+        did = "44444444-4444-4444-8444-444444444444"
+
+        def f(k, a):
+            if a["cursor"] is None:
+                return {
+                    "nextCursor": None,
+                    "page": {
+                        "id": did,
+                        "projectId": pid,
+                        "boardId": bid,
+                        "content": "A",
+                        "updatedAt": "t1",
+                        "nextCursor": "29978",
+                    },
+                }
+            assert a["cursor"] == "29978"
+            return {
+                "nextCursor": None,
+                "page": {
+                    "id": did,
+                    "projectId": pid,
+                    "boardId": bid,
+                    "content": "B",
+                    "updatedAt": "t2",
+                    "nextCursor": None,
+                },
+            }
+
+        with self.assertRaises(BackupError):
+            get_page(f, did, pid, bid)
+
+    def test_page_conflicting_cursors_rejected(self):
+        def f(k, a):
+            return {
+                "nextCursor": "top",
+                "page": {**doc(content="A"), "nextCursor": "nested"},
             }
 
         with self.assertRaises(BackupError):

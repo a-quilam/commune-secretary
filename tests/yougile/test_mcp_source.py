@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
+from commune_secretary.clock import FakeClock, msk
 from commune_secretary.yougile.config import YouGileConfig
 from commune_secretary.yougile.errors import (
     AuthRequiredError,
@@ -192,10 +193,36 @@ class PagedTransport(FakeTransport):
         return super().post(url, payload, headers, timeout)
 
 
-def _src(transport, token="tok"):
+def _src(transport, token="tok", clock=None):
     return MCPSource(
-        lambda: token, transport=transport, retry=RetryPolicy(max_attempts=1, sleep=lambda s: None)
+        lambda: token,
+        transport=transport,
+        retry=RetryPolicy(max_attempts=1, sleep=lambda s: None),
+        clock=clock,
     )
+
+
+class _ScriptedTransport(FakeTransport):
+    """Переопределяет ответы отдельных tools/call (без сети)."""
+
+    def __init__(self, responses):
+        super().__init__()
+        self.responses = responses
+
+    def post(self, url, payload, headers, timeout):
+        if payload.get("method") == "tools/call":
+            name = payload["params"]["name"]
+            if name in self.responses:
+                args = payload["params"].get("arguments") or {}
+                spec = self.responses[name]
+                body = spec(args) if callable(spec) else spec
+                return (
+                    200,
+                    {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}},
+                    {},
+                    "",
+                )
+        return super().post(url, payload, headers, timeout)
 
 
 def test_initialize_and_tool_discovery():
@@ -1462,3 +1489,160 @@ def test_h12_repeated_cursor_pagination_is_incomplete_not_silent():
     res = s.list_open_tasks()
     assert res.complete is False
     assert res.errors
+
+
+TASK_ID = "11111111-1111-4111-8111-111111111111"
+BOARD_ID = "22222222-2222-4222-8222-222222222222"
+PROJECT_ID = "33333333-3333-4333-8333-333333333333"
+
+
+def _msg(mid, text):
+    return {
+        "id": mid,
+        "text": text,
+        "timestamp": "2026-12-22T10:00:00+03:00",
+        "userId": "44444444-4444-4444-8444-444444444444",
+    }
+
+
+def _real_task_full_info(messages):
+    return {
+        "id": TASK_ID,
+        "title": "Задача 1",
+        "boardId": BOARD_ID,
+        "projectId": PROJECT_ID,
+        "messages": messages,
+    }
+
+
+def test_task_data_reads_messages_inside_task_full_info_real_shape():
+    # probe 16.12: top-level keys taskFullInfo/nextCursor/totalMessages,
+    # верхнеуровневого messages нет; сообщения только в taskFullInfo.messages.
+    def get_task_data(args):
+        if args.get("cursor") is None:
+            return {
+                "taskFullInfo": _real_task_full_info([
+                    _msg("m2", "Задача 1: сообщение 2"),
+                    _msg("m3", "Задача 1: сообщение 3"),
+                ]),
+                "nextCursor": "page-2",
+                "totalMessages": 4,
+            }
+        return {
+            "taskFullInfo": _real_task_full_info([
+                _msg("m0", "Задача 1: сообщение 0"),
+                _msg("m1", "Задача 1: сообщение 1"),
+                _msg("m1", "Задача 1: сообщение 1"),
+            ]),
+            "nextCursor": None,
+            "totalMessages": 4,
+        }
+
+    t = _ScriptedTransport({"get_task_data": get_task_data})
+    s = _src(t, clock=FakeClock(msk(2026, 12, 22, 12, 0)))
+    s.initialize()
+    res = s._fetch_task_data(TASK_ID)
+    assert res["complete"] is True
+    assert res["chat_available"] is True
+    assert res["total"] == 4
+    assert [m["id"] for m in res["messages"]] == ["m0", "m1", "m2", "m3"]
+    assert res["errors"] == []
+
+
+def test_task_data_top_level_messages_wins_over_empty_task_full_info_messages():
+    body = {
+        "taskFullInfo": _real_task_full_info([]),
+        "messages": [
+            _msg("m1", "Задача 1: сообщение 1"),
+            _msg("m2", "Задача 1: сообщение 2"),
+        ],
+        "nextCursor": None,
+        "totalMessages": 2,
+    }
+    t = _ScriptedTransport({"get_task_data": body})
+    s = _src(t, clock=FakeClock(msk(2026, 12, 22, 12, 0)))
+    s.initialize()
+    res = s._fetch_task_data(TASK_ID)
+    assert res["complete"] is True
+    assert res["chat_available"] is True
+    assert res["total"] == 2
+    assert [m["id"] for m in res["messages"]] == ["m1", "m2"]
+    assert res["errors"] == []
+
+
+def test_task_data_top_level_messages_has_priority_over_non_empty_task_full_info():
+    body = {
+        "taskFullInfo": _real_task_full_info([_msg("inner", "Задача 1: внутреннее")]),
+        "messages": [_msg("top", "Задача 1: верхнее")],
+        "nextCursor": None,
+        "totalMessages": 1,
+    }
+    t = _ScriptedTransport({"get_task_data": body})
+    s = _src(t, clock=FakeClock(msk(2026, 12, 22, 12, 0)))
+    s.initialize()
+    res = s._fetch_task_data(TASK_ID)
+    assert res["complete"] is True
+    assert [m["id"] for m in res["messages"]] == ["top"]
+
+
+def test_task_data_mixed_message_shapes_across_pages():
+    def get_task_data(args):
+        if args.get("cursor") is None:
+            return {
+                "taskFullInfo": _real_task_full_info([]),
+                "messages": [_msg("m2", "Задача 1: сообщение 2")],
+                "nextCursor": "page-2",
+                "totalMessages": 3,
+            }
+        return {
+            "taskFullInfo": _real_task_full_info([
+                _msg("m0", "Задача 1: сообщение 0"),
+                _msg("m1", "Задача 1: сообщение 1"),
+            ]),
+            "nextCursor": None,
+            "totalMessages": 3,
+        }
+
+    t = _ScriptedTransport({"get_task_data": get_task_data})
+    s = _src(t, clock=FakeClock(msk(2026, 12, 22, 12, 0)))
+    s.initialize()
+    res = s._fetch_task_data(TASK_ID)
+    assert res["complete"] is True
+    assert res["chat_available"] is True
+    assert res["total"] == 3
+    assert [m["id"] for m in res["messages"]] == ["m0", "m1", "m2"]
+    assert res["errors"] == []
+
+
+def test_event_history_next_cursor_only_without_events_or_total_is_incomplete():
+    t = _ScriptedTransport({"get_event_history": {"nextCursor": None}})
+    s = _src(t, clock=FakeClock(msk(2026, 12, 22, 12, 0)))
+    s.initialize()
+    res = s.get_board_events(BOARD_ID)
+    assert res.complete is False
+    assert any(isinstance(e, PaginationIncompleteError) for e in res.errors)
+    assert any("events_key_missing" in str(e) for e in res.errors)
+
+
+def test_task_history_next_cursor_only_without_events_or_total_is_incomplete():
+    t = _ScriptedTransport({"get_task_history": {"nextCursor": None}})
+    s = _src(t, clock=FakeClock(msk(2026, 12, 22, 12, 0)))
+    s.initialize()
+    res = s.get_task_history(TASK_ID)
+    assert res.complete is False
+    assert any(isinstance(e, PaginationIncompleteError) for e in res.errors)
+    assert any("events_key_missing" in str(e) for e in res.errors)
+
+
+def test_event_history_empty_events_with_cursor_null_is_valid():
+    for body in (
+        {"events": [], "nextCursor": None, "total": 0},
+        {"events": [], "nextCursor": None},
+    ):
+        t = _ScriptedTransport({"get_event_history": body})
+        s = _src(t, clock=FakeClock(msk(2026, 12, 22, 12, 0)))
+        s.initialize()
+        res = s.get_board_events(BOARD_ID)
+        assert res.complete is True
+        assert res.errors == []
+        assert res.items == []

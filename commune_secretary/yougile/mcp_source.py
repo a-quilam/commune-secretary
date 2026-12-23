@@ -621,6 +621,7 @@ class MCPSource(BaseSource):
         *,
         id_field: str = "id",
         dedupe_key: Callable[[dict], str] | None = None,
+        missing_list_code: str | None = None,
     ) -> Result:
         """Обход курсорной пагинации инструмента (ТЗ §10.1).
 
@@ -646,6 +647,7 @@ class MCPSource(BaseSource):
         complete = True
         page_errors: list = []
         total: int | None = None  # Q5 §B: заявленный источником totalItems
+        saw_total_decl = False
 
         # Мандат 0.2.5: без молчаливого лимита MAX_PAGES — идём до null
         # nextCursor; защита от зацикливания — повтор cursor/страницы.
@@ -671,6 +673,8 @@ class MCPSource(BaseSource):
                 complete = False
                 break
             raw_pages.append(data)
+            if any(key in data and data.get(key) is not None for key in ("totalItems", "total", "totalMessages")):
+                saw_total_decl = True
             decls: list[int] = []
             invalid_decl = False
             for key in ("totalItems", "total"):
@@ -720,6 +724,24 @@ class MCPSource(BaseSource):
                     break
             if page is None:
                 if nxt in ("", None):
+                    if missing_list_code is not None and not saw_total_decl:
+                        # Ответ без ключа списка и без заявленного total —
+                        # не легальный пустой успех, а неполная выборка.
+                        page_errors.append(
+                            PaginationIncompleteError(
+                                f"{logical}: {missing_list_code}: missing list key ({', '.join(list_keys)})",
+                                pages_read=len(raw_pages),
+                                last_cursor=None,
+                            )
+                        )
+                        return Result(
+                            items=items,
+                            complete=False,
+                            errors=page_errors,
+                            raw_pages=raw_pages,
+                            total=total,
+                            pages=len(raw_pages),
+                        )
                     if total is not None and total > 0:
                         # заявлено >0 элементов, но ключа списка нет — не пустой успех
                         page_errors.append(
@@ -985,6 +1007,7 @@ class MCPSource(BaseSource):
             ("events",),
             id_field="event_id",
             dedupe_key=_event_dedupe_key,
+            missing_list_code="events_key_missing",
         )
         # Сырые события сохраняются ДО нормализации отдельно.
         raw_events = list(res.items)
@@ -1024,6 +1047,7 @@ class MCPSource(BaseSource):
                 ("events",),
                 id_field="event_id",
                 dedupe_key=_event_dedupe_key,
+                missing_list_code="events_key_missing",
             )
         except self._TRANSIT_ERRORS:
             raise  # тайм-аут/недоступность/лимит — не «история отсутствует» (M3)
@@ -1135,10 +1159,21 @@ class MCPSource(BaseSource):
                         complete = False
                     elif total is None:
                         total = val
-            # Сообщения страницы.
+            # Сообщения страницы: реальный сервер (probe 16.12) кладёт их только
+            # внутрь taskFullInfo.messages, но поддерживаем и top-level messages
+            # (приоритет top-level, fallback в taskFullInfo).
+            had_messages_key = False
+            msgs: Any = None
             if "messages" in data:
-                saw_messages_key = True
+                had_messages_key = True
                 msgs = data.get("messages")
+            elif "taskFullInfo" in data:
+                tf_page = data.get("taskFullInfo")
+                if isinstance(tf_page, dict) and "messages" in tf_page:
+                    had_messages_key = True
+                    msgs = tf_page.get("messages")
+            if had_messages_key:
+                saw_messages_key = True
                 if isinstance(msgs, list):
                     page_groups.append((cursor, msgs))
                 else:
@@ -1151,7 +1186,13 @@ class MCPSource(BaseSource):
                 add("chat_cursor_repeated")
                 complete = False
                 break
-            sig_payload = [data.get("taskFullInfo"), data.get("messages")]
+            sig_payload = [
+                data.get("taskFullInfo"),
+                data.get("messages"),
+                (data.get("taskFullInfo") or {}).get("messages")
+                if isinstance(data.get("taskFullInfo"), dict)
+                else None,
+            ]
             try:
                 page_sig = hashlib.sha256(
                     json.dumps(sig_payload, sort_keys=True, ensure_ascii=False, default=str).encode()

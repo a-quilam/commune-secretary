@@ -20,6 +20,7 @@ from commune_secretary.backup_delivery import (
     protocol_message_id,
     reassemble_parts,
 )
+from commune_secretary.clock import FakeClock
 from commune_secretary.storage import Repo
 from commune_secretary.yougile_backup import BackupError, encode
 from tests.fake_env import FakeApi, TelegramError
@@ -196,10 +197,11 @@ async def test_rate_limit_retries_only_prepared_after_not_before(tmp_path, tmp_r
     api = FakeApi()
     api.fail("sendDocument", TelegramError(429, "Too Many Requests", retry_after=30))
     now = _now()
+    clock = FakeClock(now)
     pieces, raw = _write_pieces(tmp_path, _snapshot(), max_bytes=500_000)
     delivery = _delivery(tmp_repo, api)
     delivery.ensure_plan(
-        cycle_date=CYCLE, chat_id=CHAT, thread_id=THREAD, pieces=pieces, now=now
+        cycle_date=CYCLE, chat_id=CHAT, thread_id=THREAD, pieces=pieces, now=clock.now()
     )
     summary = await delivery.deliver(
         cycle_date=CYCLE,
@@ -207,7 +209,7 @@ async def test_rate_limit_retries_only_prepared_after_not_before(tmp_path, tmp_r
         thread_id=THREAD,
         pieces=pieces,
         caption=backup_caption(CYCLE),
-        now=now,
+        now=clock.now,
     )
     assert summary["state"] == "retry"
     key = piece_action_key(backup_action_key(CYCLE, CHAT, THREAD), pieces[0])
@@ -216,28 +218,30 @@ async def test_rate_limit_retries_only_prepared_after_not_before(tmp_path, tmp_r
     ).fetchone()
     assert row["state"] == "prepared"
     assert row["attempts"] == 1
-    assert row["not_before"] is not None
+    assert row["not_before"] == (clock.now() + timedelta(seconds=30)).isoformat()
     assert len(api.calls) == 0
 
     # Before not_before: no network call.
+    clock.advance(seconds=10)
     early = await delivery.deliver(
         cycle_date=CYCLE,
         chat_id=CHAT,
         thread_id=THREAD,
         pieces=pieces,
         caption=backup_caption(CYCLE),
-        now=now + timedelta(seconds=10),
+        now=clock.now,
     )
     assert early["state"] == "retry"
     assert len(api.calls) == 0
 
+    clock.advance(seconds=21)
     done = await delivery.deliver(
         cycle_date=CYCLE,
         chat_id=CHAT,
         thread_id=THREAD,
         pieces=pieces,
         caption=backup_caption(CYCLE),
-        now=now + timedelta(seconds=31),
+        now=clock.now,
     )
     assert done["state"] == "delivered"
     assert len(api.calls) == 1
@@ -456,3 +460,98 @@ def test_no_permanent_hash_drift_when_plan_exists(tmp_path, tmp_repo):
         delivery.ensure_plan(
             cycle_date=CYCLE, chat_id=CHAT, thread_id=THREAD, pieces=other, now=now
         )
+
+
+@pytest.mark.asyncio
+async def test_429_not_before_uses_fresh_time_after_long_send(tmp_path, tmp_repo):
+    clock = FakeClock(_now())
+
+    class Slow429Api:
+        async def send_document(self, *args, **kwargs):
+            clock.advance(seconds=600)
+            raise TelegramError(429, "Too Many Requests", retry_after=30)
+
+    pieces, _ = _write_pieces(tmp_path, _snapshot(), max_bytes=500_000)
+    delivery = BackupDelivery(tmp_repo, Slow429Api(), stale_seconds=120)
+    delivery.ensure_plan(
+        cycle_date=CYCLE, chat_id=CHAT, thread_id=THREAD, pieces=pieces, now=clock.now()
+    )
+    summary = await delivery.deliver(
+        cycle_date=CYCLE,
+        chat_id=CHAT,
+        thread_id=THREAD,
+        pieces=pieces,
+        caption=backup_caption(CYCLE),
+        now=clock.now,
+    )
+    assert summary["state"] == "retry"
+    key = piece_action_key(backup_action_key(CYCLE, CHAT, THREAD), pieces[0])
+    row = tmp_repo.conn.execute(
+        "SELECT not_before FROM yougile_delivery WHERE action_key=?", (key,)
+    ).fetchone()
+    assert row["not_before"] == (clock.now() + timedelta(seconds=30)).isoformat()
+    assert row["not_before"] != (_now() + timedelta(seconds=30)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_delivery_refuses_personal_chat_without_sending(tmp_path, tmp_repo):
+    api = FakeApi()
+    now = _now()
+    personal_chat = 123456789
+    pieces, raw = _write_pieces(tmp_path, _snapshot(), max_bytes=500_000)
+    delivery = _delivery(tmp_repo, api)
+    delivery.ensure_plan(
+        cycle_date=CYCLE,
+        chat_id=personal_chat,
+        thread_id=THREAD,
+        pieces=pieces,
+        now=now,
+    )
+    summary = await delivery.deliver(
+        cycle_date=CYCLE,
+        chat_id=personal_chat,
+        thread_id=THREAD,
+        pieces=pieces,
+        caption=backup_caption(CYCLE),
+        now=now,
+    )
+    assert summary["state"] == "not_delivered"
+    assert len(api.calls) == 0
+    key = piece_action_key(backup_action_key(CYCLE, personal_chat, THREAD), pieces[0])
+    row = tmp_repo.conn.execute(
+        "SELECT state, last_error, payload_hash FROM yougile_delivery WHERE action_key=?",
+        (key,),
+    ).fetchone()
+    assert row["state"] == "not_delivered"
+    assert row["last_error"] == "recipient_not_group_chat"
+    assert row["payload_hash"] == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_delivery_refuses_secret_value_in_piece_bytes(tmp_path, tmp_repo):
+    api = FakeApi()
+    now = _now()
+    snapshot = _snapshot(task_title="password=synthetic-not-real-0000")
+    pieces, raw = _write_pieces(tmp_path, snapshot, max_bytes=500_000)
+    delivery = _delivery(tmp_repo, api)
+    delivery.ensure_plan(
+        cycle_date=CYCLE, chat_id=CHAT, thread_id=THREAD, pieces=pieces, now=now
+    )
+    summary = await delivery.deliver(
+        cycle_date=CYCLE,
+        chat_id=CHAT,
+        thread_id=THREAD,
+        pieces=pieces,
+        caption=backup_caption(CYCLE),
+        now=now,
+    )
+    assert summary["state"] == "not_delivered"
+    assert len(api.calls) == 0
+    key = piece_action_key(backup_action_key(CYCLE, CHAT, THREAD), pieces[0])
+    row = tmp_repo.conn.execute(
+        "SELECT state, last_error, payload_hash FROM yougile_delivery WHERE action_key=?",
+        (key,),
+    ).fetchone()
+    assert row["state"] == "not_delivered"
+    assert row["last_error"] == "secret_value_in_group_copy"
+    assert row["payload_hash"] == hashlib.sha256(raw).hexdigest()

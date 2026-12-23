@@ -680,7 +680,11 @@ def render_digest_strict_text(
     lines.append(DUTY_TITLE)
     if model.duties:
         for block in _compact._duty_blocks(model.duties):
-            lines.extend(visible_text(block).splitlines())
+            lines.extend(
+                line
+                for line in visible_text(block).splitlines()
+                if line.strip() != _compact._WIDE_TABLE_NOTE
+            )
     else:
         lines.append("Дежурные пункты не записаны")
     lines.append("")
